@@ -9,6 +9,7 @@ deterministic command sequence in tests.
 
 from __future__ import annotations
 
+import inspect
 import math
 import time
 from collections.abc import Callable
@@ -300,8 +301,16 @@ class FixedWingVtolExecutor:
         waiter = getattr(receiver_owner, "wait_command_ack", None)
         if callable(waiter):
             try:
+                params = inspect.signature(waiter).parameters.values()
+                takes_after = any(p.name == "after_ns" or p.kind is inspect.Parameter.VAR_KEYWORD
+                                  for p in params)
+            except (TypeError, ValueError):
+                takes_after = False
+            # Legacy two-argument waiters keep their old call; a TypeError raised inside
+            # a waiter must not be retried without the send-time cutoff.
+            if takes_after:
                 ack = waiter(int(spec.command), max(0.0, timeout_s), after_ns=sent_ns)
-            except TypeError:
+            else:
                 ack = waiter(int(spec.command), max(0.0, timeout_s))
             if ack is None:
                 return type(
