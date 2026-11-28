@@ -169,3 +169,19 @@ def test_stage_command_preserves_admission_environment(tmp_path, monkeypatch):
         env = kwargs["env"]
         assert env["RTF_MATRIX_START_LOAD_MAX"] == "70" and env[gate.FLIGHT_LOCK_FD_ENV] == "12"
         assert kwargs["pass_fds"] == (12,)
+
+
+def test_opt_in_cases_are_judged_only_when_they_ran():
+    from scripts.run_x1_closed_loop_suite import CASES
+
+    assert any(case.opt_in for case in CASES)
+    summary = fixture_summary()
+    opt_in = {case.id for case in CASES if case.opt_in}
+    summary["cases"] = [row for row in summary["cases"] if row["case"]["id"] not in opt_in]
+    _, cases, _, _ = gate.evaluate_suite(summary, gate.load_profile(gate.PROFILE))
+    ids = {row["case_id"] for row in cases}
+    assert ids == {case.id for case in CASES if not case.opt_in}
+    # An opt-in case that did run is still judged.
+    ran = fixture_summary()
+    _, cases, _, _ = gate.evaluate_suite(ran, gate.load_profile(gate.PROFILE))
+    assert opt_in <= {row["case_id"] for row in cases}

@@ -86,7 +86,8 @@ def evaluate_suite(summary, profile):
     aggregate = dict(summary.get("metrics", {}))
     aggregate.update(latency_counts(aggregate))
     cases = []
-    for case in CASES:
+    # Opt-in cases (long-range, corridor) are not part of the default gate; judge them only when they ran.
+    for case in (case for case in CASES if not case.opt_in or case.id in by_case):
         row = by_case.get(case.id, {})
         counts = {**row.get("metrics", {}), **row.get("observed", {})}
         for key in ("quiet_ticks", "unnecessary_actions"):
