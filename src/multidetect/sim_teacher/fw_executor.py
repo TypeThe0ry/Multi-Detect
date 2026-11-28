@@ -290,13 +290,19 @@ class FixedWingVtolExecutor:
             or getattr(receiver_owner, "target_component", None)
             or 1
         )
+        sent_ns = time.monotonic_ns()
         sender(target_system, target_component, int(spec.command), 0, *spec.params)
         # A link that is already drained by a reader thread must not be polled with
         # recv_match (the reader would swallow the ACK); such owners expose
-        # wait_command_ack(command, timeout_s) backed by the reader's state.
+        # wait_command_ack(command, timeout_s, after_ns=...) backed by the reader's
+        # state.  The cutoff is the send time so a fast ACK the reader cached before
+        # the waiter starts is accepted, while an older ACK is still rejected.
         waiter = getattr(receiver_owner, "wait_command_ack", None)
         if callable(waiter):
-            ack = waiter(int(spec.command), max(0.0, timeout_s))
+            try:
+                ack = waiter(int(spec.command), max(0.0, timeout_s), after_ns=sent_ns)
+            except TypeError:
+                ack = waiter(int(spec.command), max(0.0, timeout_s))
             if ack is None:
                 return type(
                     "CommandResult",
