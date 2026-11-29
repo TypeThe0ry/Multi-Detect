@@ -1,0 +1,427 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "X1 incomplete flight-controller and simulation electrical evidence",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "id",
+    "basis",
+    "motor_electrical",
+    "gazebo",
+    "px4_runtime_ulog",
+    "px4_defaults_image",
+    "provenance",
+    "derived_design_points",
+    "sweep"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "id": {
+      "const": "x1-motor-electrical-params"
+    },
+    "basis": {
+      "const": "INCOMPLETE_FC_SIM_EVIDENCE"
+    },
+    "motor_electrical": {
+      "type": "object",
+      "properties": {
+        "motor_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "kv_rpm_per_v": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "rm_ohm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "i0_a": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "esc_eff": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "esc_max_current_a": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "pack_internal_resistance_ohm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "pack_max_discharge_c": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "pack": {
+          "type": "object",
+          "properties": {
+            "cells": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "parallel": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "capacity_mah_per_pack": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "nominal_cell_v": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "full_cell_v": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "empty_cell_v": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          },
+          "required": [
+            "cells",
+            "parallel",
+            "capacity_mah_per_pack",
+            "nominal_cell_v",
+            "full_cell_v",
+            "empty_cell_v"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "motor_count",
+        "kv_rpm_per_v",
+        "rm_ohm",
+        "i0_a",
+        "esc_eff",
+        "esc_max_current_a",
+        "pack_internal_resistance_ohm",
+        "pack_max_discharge_c",
+        "pack"
+      ],
+      "additionalProperties": false
+    },
+    "gazebo": {
+      "type": "object",
+      "required": [
+        "motorConstant",
+        "momentConstant",
+        "maxRotVelocity"
+      ],
+      "properties": {
+        "motorConstant": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "momentConstant": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "maxRotVelocity": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "required": [
+        "motor_count",
+        "kv_rpm_per_v",
+        "rm_ohm",
+        "i0_a",
+        "esc_eff",
+        "esc_max_current_a",
+        "pack_internal_resistance_ohm",
+        "pack_max_discharge_c",
+        "pack.capacity",
+        "pack.cells",
+        "pack.empty_cell_v",
+        "pack.full_cell_v",
+        "pack.nominal_cell_v",
+        "pack.parallel_split"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/provenance"
+      }
+    },
+    "derived_design_points": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/provenance"
+          },
+          {
+            "type": "object",
+            "required": [
+              "value"
+            ],
+            "properties": {
+              "value": {
+                "type": "number"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "sweep": {
+      "type": "object",
+      "required": [
+        "basis",
+        "reference",
+        "axes",
+        "grid_axes"
+      ],
+      "properties": {
+        "basis": {
+          "const": "ASSUMED_PARAMS_SWEEP"
+        },
+        "reference": {
+          "type": "object",
+          "properties": {
+            "kv_rpm_per_v": {
+              "type": "number"
+            },
+            "rm_ohm": {
+              "type": "number"
+            },
+            "i0_a": {
+              "type": "number"
+            },
+            "esc_eff": {
+              "type": "number"
+            },
+            "pack_internal_resistance_ohm": {
+              "type": "number"
+            },
+            "moment_constant_m": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "kv_rpm_per_v",
+            "rm_ohm",
+            "i0_a",
+            "esc_eff",
+            "pack_internal_resistance_ohm",
+            "moment_constant_m"
+          ],
+          "additionalProperties": false
+        },
+        "axes": {
+          "type": "object",
+          "properties": {
+            "kv_rpm_per_v": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "uniqueItems": true
+            },
+            "rm_ohm": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "uniqueItems": true
+            },
+            "i0_a": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "uniqueItems": true
+            },
+            "esc_eff": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "uniqueItems": true
+            },
+            "pack_internal_resistance_ohm": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "uniqueItems": true
+            },
+            "moment_constant_m": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "kv_rpm_per_v",
+            "rm_ohm",
+            "i0_a",
+            "esc_eff",
+            "pack_internal_resistance_ohm",
+            "moment_constant_m"
+          ],
+          "additionalProperties": false
+        },
+        "grid_axes": {
+          "type": "object",
+          "properties": {
+            "kv_rpm_per_v": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "uniqueItems": true
+            },
+            "rm_ohm": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "uniqueItems": true
+            },
+            "i0_a": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "uniqueItems": true
+            },
+            "esc_eff": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "uniqueItems": true
+            },
+            "pack_internal_resistance_ohm": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "uniqueItems": true
+            },
+            "moment_constant_m": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "kv_rpm_per_v",
+            "rm_ohm",
+            "i0_a",
+            "esc_eff",
+            "pack_internal_resistance_ohm",
+            "moment_constant_m"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  },
+  "$defs": {
+    "provenance": {
+      "type": "object",
+      "required": [
+        "value_kind",
+        "basis",
+        "source",
+        "derivation"
+      ],
+      "properties": {
+        "value_kind": {
+          "enum": [
+            "direct",
+            "derived",
+            "prior",
+            "unknown"
+          ]
+        },
+        "basis": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "derivation": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "value_kind": {
+                "const": "derived"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "basis": {
+                "const": "ASSUMED_FROM_SIM_CONFIG"
+              },
+              "derivation": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

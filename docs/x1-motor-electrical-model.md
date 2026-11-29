@@ -1,4 +1,4 @@
-# X1 电机电气模型（框架，参数待 TT 提供）
+# X1 电机电气模型（框架与飞控参数取证）
 
 状态：`ASSUMED_SIM` 纯计算框架。**尚未接入 Gazebo/PX4，未改任何安全判定、配置、任务包或机架 profile。**
 代码：`src/multidetect/sim_teacher/x1_motor_electrical.py`
@@ -14,7 +14,7 @@
 - Gazebo 模型只有 4×`MulticopterMotorModel` 与 `LiftDrag`，没有 `LinearBatteryPlugin`；
 - PX4 `battery_simulator` 只按 `SIM_BAT_DRAIN` 计时降低 SOC。
 
-因此 `REPORT-power.md` 的推力/转速反推是唯一有物理依据的功率证据层。本模块把转速/轴扭矩显式映射到电机电流、母线功率、母线电流、SOC 与限值，为 TT 提供电机参数后做离线复算和后续仿真接线做准备。
+因此 `REPORT-power.md` 的推力/转速反推是唯一有物理依据的功率证据层。本模块把转速/轴扭矩显式映射到电机电流、母线功率、母线电流、SOC 与限值，供电气参数有依据时做离线复算；本次飞控取证见第 9 节。
 
 ## 2. 硬件事实与参数表
 
@@ -26,16 +26,16 @@
 | 满电/空电单体 | 4.2 V / 3.3 V（16.8 V / 13.2 V 整包） | 可配置设计值 |
 | ESC 持续电流上限 | **80 A（每个电调/电机）** | **TT 给定** |
 | 电机数量 | 4 | **TT 给定** |
-| 电机 KV | `kv_rpm_per_v = None` | **待 TT 提供** |
-| 相电阻等效 | `rm_ohm = None` | **待 TT 提供** |
-| 空载电流 | `i0_a = None` | **待 TT 提供** |
-| 电调效率 | `esc_eff = None`（0..1） | **待 TT 提供** |
-| 电池内阻 | `pack_internal_resistance_ohm = None` | **待 TT 提供** |
-| 电池持续放电倍率 | `pack_max_discharge_c = None` | **待 TT 提供**；缺省只报 C 率，不判越限 |
+| 电机 KV | `kv_rpm_per_v = None` | **未识别；见第 9 节** |
+| 相电阻等效 | `rm_ohm = None` | **未识别；见第 9 节** |
+| 空载电流 | `i0_a = None` | **未识别；见第 9 节** |
+| 电调效率 | `esc_eff = None`（0..1） | **未识别；见第 9 节** |
+| 电池内阻 | `pack_internal_resistance_ohm = None` | **未识别；见第 9 节** |
+| 电池持续放电倍率 | `pack_max_discharge_c = None` | **未识别；见第 9 节**；缺省只报 C 率，不判越限 |
 | Gazebo 推力常数 | `motorConstant = 1.3388429752066115e-5 N/(rad/s)²` | 仓库 `model.sdf`，非 TT 硬件实测 |
 | Gazebo 扭矩常数 | `momentConstant = 0.025 m` | 仓库 `model.sdf`，非 TT 硬件实测 |
 
-约定：所有“待 TT 提供”的参数默认 `None`。任何必需参数缺失时，模型抛出
+约定：所有未识别的参数默认 `None`。任何必需参数缺失时，模型抛出
 `ValueError("missing required motor electrical parameter(s): ...")`，**不使用默认猜测值**。
 需要做敏感性分析时只能调用显式 sweep 接口，结果标记为 `ASSUMED_PARAMS_SWEEP`，不得写成实测。
 
@@ -176,7 +176,7 @@ PYTHONPATH=src python scripts/analyze_x1_battery_capacity_impact.py
 
 ## 8. 参数到位后的操作步骤
 
-1. 把 TT 提供的 Kv、Rm、i0、ESC 效率、电池内阻、持续 C 率写入独立 JSON（不要写进安全配置/任务包）。示例键见脚本 docstring。
+1. 把有证据支持的 Kv、Rm、i0、ESC 效率、电池内阻和已知持续 C 率写入独立 JSON（不要写进安全配置/任务包）。示例键见脚本 docstring。
 2. 先跑离线回放，确认量纲与量级：
    ```bash
    PYTHONPATH=src python scripts/analyze_x1_fw_power_electrical.py \
@@ -186,3 +186,62 @@ PYTHONPATH=src python scripts/analyze_x1_battery_capacity_impact.py
 4. 对不确定参数做显式敏感性 sweep（`sweep_bus_metrics`，结果标 `ASSUMED_PARAMS_SWEEP`），只用于排序敏感性，不得写成实测。
 5. 若决定采纳 6600 mAh 或接入仿真，按第 6 节清单单独提改动，重新生成 SHA 绑定，并跑全量 X1/任务包/真实世界测试。
 6. 若采用方案 B，先离线回放与插件输出逐样本对齐（转速、电流、母线功率），再验证 PX4 `battery_status`/`esc_status` 日志，最后才评估 failsafe 影响。
+
+## 9. 从飞控/仿真配置取得的参数与重算结果
+
+**结论：飞控能确定仿真转速、推力映射和电池配置，不能提供一套完整的电气模型参数。** 因此没有写入 `configs/simulation/x1-motor-electrical-params.json`，也没有发布单点电功率。独立的 [证据 JSON](evidence/x1-motor-electrical-params.evidence.json) 保留空值，且只在独立 `sweep` 区定义显式扫描假设；把它直接交给普通回放入口会以退出码 2 拒绝出数。没有改 FW 腿证明功率（仍为 **500 W**）或任何其他任务证明、门限和配置。前文的 3.3 V 是原框架默认，不是本次 PX4 回放的空电配置。
+
+### 来源层级与运行值
+
+| 来源 | 查得的参数和含义 |
+|---|---|
+| 仓库两套 4050/4051 | `simulation/px4/airframes/4050_gz_delta_tailsitter:16–58,84–100,114–120`；`airframes-main/4050_gz_delta_tailsitter:18–60,86–102,117–123`：4 电机、零舵面，`BAT1_N_CELLS=4`、`CAPACITY=6600`。`CA_ROTOR0…3` 的 `(PX,PY,PZ;KM)` 依次为 `(.141,.6,-.041;+.025)`、`(-.159,-.6,-.041;+.025)`、`(.141,-.6,-.041;-.025)`、`(-.159,.6,-.041;-.025)`；轴 `(0,0,-1)`、`CT=6.5` 来自默认，不是 SDF 的物理推力系数。`SIM_GZ_EC_FUNC1…4=101…104`，`MIN=0`、`MAX=1100`；`THR_MDL_FAC=1`，`MPC_THR_HOVER/MIN/MAX=.44/.12/1`；`FW_THR_TRIM/MAX/MIN/IDLE=.32/.8/.05/.05`，`VT_F_TRANS_THR=.25`、`VT_FW_DIFTHR_EN=7`。两套 4051 均在 `:4–18` 加载 4050、再启用云台，不另设电气参数。`scripts/run_simulator_docker.py:913–934` 可覆盖镜像内置机架。 |
+| 现存 SITL 镜像与编译元数据 | `fwrtl-53afcc82-r1`（本地 manifest `sha256:6ef7805c139866d61a2f20c7c260a789179aff984522654069e273ab3ab8aa79`）的 `etc/extras/parameters.json.xz` 从本地 OCI 层直接读取，与构建 overlay、install 副本同哈希 `36d4e1d1aa422c9a0ecfe0b202ee536303d9be36e54e773d54ce9aacca25dc54`。编译默认 `BAT1_N_CELLS/CAPACITY=0/-1`，候选镜像内置 4050 是 `4/5000`。`V_CHARGED/EMPTY=4.20/3.60 V/芯`、`R_INTERNAL=-1`、`SOURCE=0`、`I_OVERWRITE=0`、`BAT_AVRG_CURRENT=15 A`；`BAT_LOW/CRIT/EMERGEN_THR=.15/.07/.05`。归档父镜像 `gz-rendering-830-r1-gimbal-horizon4`（元数据 SHA-256 `1016f682dc5f136de2b6740a9e24ee11274fe36a3a5714723fef7dfc38d85640`）的满电默认是 **4.05 V/芯**；不能用它替代本批实际值。编译默认 `CA_ROTOR_COUNT=0`、`CT=6.5`、`KM=.05`；Gazebo 通道默认 `FUNC/MIN/MAX=0/0/1000`；`THR_MDL_FAC=0`、`MPC_THR_HOVER=.50`、`FW_THR_TRIM/MAX/MIN/IDLE=.60/1/0/0`。元数据和 ULog 均没有 `BAT1_V_LOAD_DROP`、`CA_ROTOR*_KT`、`DSHOT_*`。`PWM_MAIN_FUNC1…16=0`、`PWM_MAIN_REV=0`；没有 `PWM_MAIN_MIN/MAXn`，没有可用的硬件 ESC 电气配置，`ESC_TEMP_WARN_TH=90` 是温度告警。 |
+| 实际 ULog（pyulog） | 取 `flight/episodes/*/container-evidence/px4-ulog/*.ulg`，不重复计算 `flight/jobs` 副本。matrix2 **38** 份、matrix1 **32** 份，合计 **70 个不同 SHA-256**；`ver_sw=53afcc82b2a51a90424ff7e2c35583e491587eb5`。相关的 257 个初始字段两批一致：实际 `BAT1_N_CELLS/CAPACITY=4/5000`、`V_CHARGED/EMPTY=4.2/3.6`、`R_INTERNAL=-1`，四通道及 `CA_ROTOR0…3` 与上面的机架映射一致；`SIM_BAT_DRAIN/MIN_PCT=60 s/50%`，逐组 `SIM_BAT{1,2,3}_{DRAIN,MIN_PCT}=-1`。`changed_parameters` 另记录 `SIM_BAT_DRAIN=1800 s`、`SIM_BAT1_DRAIN=600/1800 s`、`SIM_BAT1_MIN_PCT=50%`；逐组正值覆盖全局放电时间，不等于实际电流或续航。两批 `battery_status.current_a=-1`、`current_average_a=15`、`discharged_mah=0`；四路 ESC V/I/P 恒为 0。 |
+| Gazebo 外形与动力 | `simulation/gazebo/models/delta_tailsitter/model.sdf:235–245,273–290,330–347,387–404,444–461`：4×`MulticopterMotorModel`；`motorConstant=1.3388429752066115e-5 N/(rad/s)²`、`momentConstant=.025 m`、`maxRotVelocity=1100 rad/s`；升/降时间常数 `.0125/.025 s`；`rotorDragCoefficient=8.06428e-5`、`rollingMomentCoefficient=1e-6`、`rotorVelocitySlowdownSim=10`；转子各 `.018 kg`，惯量对角 `7.25805e-5/7.25805e-5/1.45161e-4 kg·m²`，交叉项为 0。`0/1=CCW`，`2/3=CW`。相机包装模型、广域/分割覆盖复用基础动力；无机型 `LinearBatteryPlugin` 或电气 ESC 耦合。 |
+| 机架 profile 与设计报告 | `configs/airframes/delta_tailsitter_gimbal.json:108–118,130–137`：`endurance` 的 97.68 Wh、20% 储备、悬停/巡航/盘旋/爬升/下降 `500/160/172/750/420 W`、过渡 `6 Wh`、滑翔下沉 `2 m/s`、风裕度 `3 m/s` 都是 profile 输入，不是遥测；**没有 `propulsion` 键**。`provenance.power` 记载两块 4S 3300 mAh 并联。设计报告 `md-scratch/px4-upstream/delta_tailsitter_design_report.txt:194–221,258–289,534` 是旧选型，列 880 KV、4S 5000 mAh、40 A ESC、选型建议至少 25C，以及四个 4S 台架点，不是当前装机 BOM。 |
+
+### 电气模型槽覆盖表
+
+| 槽 | 取值 | 证据与推导边界 |
+|---|---:|---|
+| `motor_count` | 4 | 直读 `CA_ROTOR_COUNT`，SDF 四电机一致。 |
+| `kv_rpm_per_v` | 880（设计标称） | `DIRECT_DESIGN_REPORT`，设计报告 `:194,258`；飞控/SDF 不直接给 KV。`ASSUMED_FROM_SIM_CONFIG`：若硬件能在不超过 16.8 V 时达到 1100 rad/s，则理想无压降最低要求为 `1100×60/(2π×16.8)=625.25 rpm/V`。带负载需要更大的 KV；这是条件**下界**，不是上界。 |
+| `rm_ohm` | `None` | 台架 1650 gf / 27.2 A / 403 W 的电流是电池侧，转速、电机端电压和绕组电流未知。用 SDF 强行共点时，`T=16.2 N`、`τ=.025×16.2=.405 N·m`，`τω=445.5 W` 已高于 403 W 输入（`ASSUMED_FROM_SIM_CONFIG`），不能把两套工况拼成相电阻。 |
+| `i0_a` | `None` | 无空载测试或电流遥测。 |
+| `esc_eff` | `None` | 无损耗模型、无 ESC V/I/P；旧反推 `η=.75` 是综合效率，不是 ESC 效率。 |
+| `pack_internal_resistance_ohm` | `None` | `BAT1_R_INTERNAL=-1` 意味不指定固定每芯内阻。PX4 同提交 `battery.h:225`、`battery.cpp:320–326` 给每芯估算初值 `5 mΩ`，两批 ULog 的 `battery_status.internal_resistance_estimate` 恒等该值。`ASSUMED_FROM_SIM_CONFIG`：4S 对应 `4×5 mΩ=.020 Ω` 的整包**估算器初值**，可作扫描中心，不能用作识别值。 |
+| `pack_max_discharge_c` | `None` | `≥25C` 是旧选型建议，不是当前电池已查证的额定值。场景比较如要用 15/25/35C，按 `6.6 Ah × C` 对照 `99/165/231 A`；改变 C 门限不会改变模型功率、电流或续航，不能据此给出是否越限的实机结论。 |
+| `esc_max_current_a` | 80 A/路 | 现有 TT/模型门槛，不是 PX4 读回；旧报告列 40 A，不能混用。母线总电流超过 80 A 与任一路 ESC 超过 80 A 是两件事。 |
+| `pack.cells` / `parallel` / `capacity_mah_per_pack` | `4 / 2 / 3300` | 4S 及 6600 mAh 直读当前 4050，回放使用新容量；实跑历史 5000 mAh。拆分 2×3300 来自 profile 记录，不是 FC 观测。 |
+| `pack.full_cell_v` / `empty_cell_v` / `nominal_cell_v` | `4.2 / 3.6 / 3.7 V` | 前两者为实际 PX4 充满/空电端点；`ASSUMED_FROM_SIM_CONFIG`：`97.68 Wh/(6.6 Ah×4)=3.7 V/芯`，空电端点乘容量是 `95.04 Wh` 的算术代理，不是测得能量。 |
+
+### CPU 离线敏感性回放（`ASSUMED_PARAMS_SWEEP`）
+
+采用 `scripts/analyze_x1_fw_power_electrical.py` 的速度/分相位/电气计算，由 `scripts/analyze_x1_motor_param_sweep.py` 对同一批时间序列作多组回放。候选 PX4 的 `GZMixingInterfaceESC.cpp:39–50,92–103,118–135` 订阅 `/command/motor_speed`，把 `Actuators.velocity` 写入名为 `esc_rpm` 的字段，不做单位转换；和 SDF 对照后显式用 **rad/s**，是**命令转速代理**，不是转子实测转速（未重建插件滞后）。分相位沿用原回放入口：空中有效有动力样本，FW 要求真空速≥8 m/s，巡航 `|vz|<0.5`，爬/降 `|vz|>1`，过渡含切换后 2 s；MC 悬停要求 `|vz|<0.5` 且地速<2 m/s。每架从假设 SOC=1 计算，并只在相邻分类采样间隔不超过 5 s 时积分，故峰值电流不是完整放电/任务峰值。
+
+扫描轴是**工程假设区间，不是实装典型范围的验证**：KV 700–1000 rpm/V、Rm .05–.15 Ω、空载电流 .1–1.5 A、ESC 效率 .90–.99、整包内阻 .005–.050 Ω、气动扭矩/推力比 .011–.025 m。两端点做 `2⁶=64` 个角点；另作 13 点单因素交叉检查。P50/P95/max 分别先按该相位汇总所有样本，再取参数组合间的最小/最大；三个区间端点未必出自同一个参数组。电池方程无实根的组合记为拒绝，不填零或静默丢样。满足电池方程的组合也可能要求电机端电压高于母线，应解读为**未限幅的需求**，不是实际可实现输出。
+
+| 相位 | matrix2 采样数 | 母线功率 P50 (W) | P95 (W) | max (W) |
+|---|---:|---:|---:|---:|
+| FW 巡航 | 24,360 | 85.2–311.7 | 161.9–607.7 | 390.0–1554.4 |
+| FW 爬升 | 1,261 | 209.4–795.8 | 400.5–1599.1 | 409.4–1638.5 |
+| FW 下降 | 1,661 | 58.2–215.8 | 147.2–549.9 | 274.8–1051.1 |
+| 过渡 | 6,751 | 253.8–942.2 | 309.6–1164.4 | 422.3–1693.3 |
+| MC 悬停 | 7,433 | 246.6–913.0 | 275.3–1029.7 | 320.8–1248.1 |
+| MC 爬升 | 11,621 | 251.8–933.0 | 257.1–953.3 | 358.5–1351.2 |
+| MC 下降 | 17,667 | 246.1–911.2 | 256.0–949.2 | 329.7–1266.9 |
+
+- **matrix2 / 38 份**：70,754 个分类样本。64 个角点中 5 个因电池方程无实根被拒；其余 59 个的峰值母线电流为 **25.4–132.6 A**，16/59 超过 80 A；单路电机峰值为 **13.2–43.9 A**，0/59 超过 80 A/路。59 个组合中 35 个在至少一个分类样本需要超过母线可用电压。只保留剩余 24 个时，峰值母线 **25.4–78.0 A**（0/24 超过 80 A），FW 巡航 P50/P95 为 **85.2–259.7 / 161.9–479.7 W**。这只排查了本模型的电压约束，不是硬件放行。
+- **6600 mAh 巡航续航算术值**：按持续巡航样本 P50，`60×97.68 Wh/P50` 为 **18.8–68.8 min**，留 20% 为 **15.0–55.0 min**（仅 24 个未见电压不足的组合为 **18.1–55.0 min**）；用 95.04 Wh 算术代理且留 20% 为 14.6–53.6 min。不包含任务段切换、载荷/航电耗电和完整电池放电，不能作飞行时长承诺。
+- **matrix1+2 / 70 份对照**：共 129,228 个分类样本；59 个有实根（5 个被拒），FW 巡航 P50/P95/max **85.3–312.2 / 165.6–622.4 / 390.0–1554.4 W**；母线峰值 25.4–134.6 A（17/59 超 80 A），0/59 单路超 80 A。
+- **与先前反推对照**：70 架次旧模型 `η=.75` 的巡航 P50/P95/max 是 **334/497/1114 W**（`REPORT-power.md`）。新包络的 P50 低于 334 W、全部有实根组合的 P95 区间覆盖 497 W；排除任何样本有电压不足的 38 份子集，P95 上沿约 480 W。旧法是分相位的气动/诱导功率反推后除总效率，新法是指令转速 + 电机等效损耗，且分类采样也不同。差异不证明旧口径错，也不支持将 500 W 证明值调低。
+
+复现（`matrix2` 为主结果；增加一个 `--source .../x1-fw-rtl.matrix1` 得到 70 份对照）：
+
+```bash
+PYTHONPATH=src python scripts/analyze_x1_motor_param_sweep.py \
+  --params-json docs/evidence/x1-motor-electrical-params.evidence.json \
+  --source /data/scratch/cx-wc-sampling/.tmp/x1-fw-rtl.matrix2 \
+  --omega-source esc_rpm --esc-rpm-unit rad_s --mode both --json-out /tmp/x1-motor-sweep.json
+```
