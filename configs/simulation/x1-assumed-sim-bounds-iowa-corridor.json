@@ -8,9 +8,9 @@
     "world_sha256": "4e09aa4febff6b78568201a94bc4552ac5bbc6420f2c128d0784e1845bb9999c",
     "dem_sha256": "4bb6d4a0d3bf3bd6adaf512af722135bbf99448907161a328326a0d620a97cae",
     "profile_sha256": "5e9609a9f32c216b204185d1ef56fdb59af3056eb76a28b85ad8306c3c80997c",
-    "base_mission_sha256": "de95ea9d9739b703ac48c4fe1cc81ae9aeb406f76664363bdadfffdf9f018445",
+    "base_mission_sha256": "8879f48eb22b6a1f6a0d80f05e911a3c9b6ba33f9cf13276a68d87a24bb41a28",
     "scenarios": {
-      "nominal": "288694a5aa8a8358916253650f931b5b446786fa9d42f4846afb9e1451342f22"
+      "nominal": "47cd257acef732f99c02d9de18081ce7e87d5ba6e23021fbe6593bebbb1f316f"
     }
   },
   "airborne_retask": {

@@ -51,9 +51,9 @@ ENVELOPE_KEYS = {"basis", "scope", "max_distance_from_home_m"}
 
 # Canonical plan and lowered motion scope of the nominal Iowa corridor-dogleg.
 # The old long-range route never authorizes this corridor template.
-CORRIDOR_BASE_SHA = "de95ea9d9739b703ac48c4fe1cc81ae9aeb406f76664363bdadfffdf9f018445"
+CORRIDOR_BASE_SHA = "8879f48eb22b6a1f6a0d80f05e911a3c9b6ba33f9cf13276a68d87a24bb41a28"
 CORRIDOR_SCOPES = {
-    "nominal": "288694a5aa8a8358916253650f931b5b446786fa9d42f4846afb9e1451342f22",
+    "nominal": "47cd257acef732f99c02d9de18081ce7e87d5ba6e23021fbe6593bebbb1f316f",
 }
 CORRIDOR_SCHEMA = "x1.corridor.v1"
 CORRIDOR_FW_LEG_PEAK_POWER_W = 500.0
