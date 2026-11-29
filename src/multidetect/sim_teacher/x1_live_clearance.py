@@ -23,6 +23,11 @@ from multidetect.autonomy.x1_motion_proof import (
 from multidetect.autonomy.x1_perception_tools import soc_energy_interval
 from multidetect.autonomy.x1_contingency_state import require_token
 from multidetect.autonomy.x1_wind_estimate import WindReading
+from multidetect.autonomy.x1_sitl_policy import matches_package
+from multidetect.autonomy.x1_visible_calibration import (
+    BASIS, BatteryProof, SitlBatteryProducer, VisibleFrameCapture, VisibleFrameProof,
+    derive_visible_package_constants,
+)
 from multidetect.target_geolocation import wgs84_forward_from_ned
 
 from .x1_fw_native_rtl import FwRtlBounds
@@ -278,11 +283,20 @@ class LiveContinueEvidence:
     """
 
     def __init__(self, package, profile, terrain, steps, *, scope, assumed_sim=None,
-                 corridor: X1CorridorLowering | None = None, mission_first_enabled=False):
+                 corridor: X1CorridorLowering | None = None, mission_first_enabled=False,
+                 visible_provider=None, mission_first_capability=None):
         self.assumed_sim = assumed_sim
         if mission_first_enabled and (corridor is None or package.mode != "sim" or assumed_sim is None):
             raise ValueError("mission-first evidence requires a scoped SITL corridor")
         self.mission_first_enabled = mission_first_enabled
+        if visible_provider is not None and (
+            not mission_first_enabled or not callable(visible_provider)
+            or not matches_package(mission_first_capability, package)
+        ):
+            raise ValueError("ASSUMED_SIM visible proof needs the admitted SITL mission-first capability")
+        self.visible_provider = visible_provider
+        self._visible_capability = mission_first_capability
+        self._visible_battery_producer = None
         self.corridor = corridor
         self._corridor_rtl = None
         self._corridor_hold_exits = {}
@@ -427,17 +441,55 @@ class LiveContinueEvidence:
         used = max(self.consumption_high_water.values())
         return max(0.0, min(budget_cap - used - counter_error, from_soc))
 
-    def mission_first_inputs(self, row, *, battery_quality, clock_quality, boot_ms):
+    def capture_visible_proof(self, *, state, now_ns, boot_ms, point, global_boot_ms, index):
+        """The installed host adapter returns one capture and its per-pack producer.
+
+        Called against the existing motion snapshot, never from a model/tool turn.
+        No default acquisition (including Docker shell reads) is performed.
+        """
+        if self.visible_provider is None or now_ns is None:
+            return None
+        captured = self.visible_provider(state=state, now_ns=now_ns, boot_ms=boot_ms, point=point, index=index)
+        if captured is None:
+            return None
+        capture, producer = captured
+        if not isinstance(capture, VisibleFrameCapture) or capture.scope.capability is not self._visible_capability:
+            return None
+        scope = capture.scope
+        stamp = scope.frame
+        if stamp.frame_id != str(now_ns) or stamp.received_us != now_ns // 1000:
+            return None
+        if scope.position is not None and (point is None or global_boot_ms is None
+                or scope.position.source_us // 1000 != global_boot_ms
+                or scope.position.fix_ne_m != point[:2]):
+            scope = replace(scope, position=None)
+            capture = replace(capture, scope=scope)
+        constants = derive_visible_package_constants(self.builder.package, self.builder.profile, self.corridor, scope)
+        if constants.basis != BASIS:
+            return VisibleFrameProof(capture, constants, BatteryProof(Quality.INVALID, "unverified_scope_or_readback"))
+        if (not isinstance(producer, SitlBatteryProducer) or producer.identity != scope.readback
+                or (self._visible_battery_producer is not None and producer is not self._visible_battery_producer)):
+            return VisibleFrameProof(capture, constants, BatteryProof(Quality.INVALID, "battery_anchor_changed"))
+        self._visible_battery_producer = producer
+        battery = producer.produce(stamp, scope.parameters, capture.raw_battery)
+        return VisibleFrameProof(capture, constants, battery)
+
+    def mission_first_inputs(self, row, *, battery_quality, clock_quality, boot_ms, visible_proof=None):
         """Capture provenance before the legacy lower-bound call updates its high-water marks."""
-        battery = self._mission_battery(row, battery_quality)
+        battery = self._mission_battery(row, battery_quality, visible_proof=visible_proof)
         plan = None
         if clock_quality is Quality.VERIFIED:
             # PX4 uptime charges the plan budget; it is NOT a hard deadline.
             remaining = max(0, Fraction(self.budget["time_s"]) - Fraction(boot_ms, 1000))
             plan = Bounds(_rounded(remaining, -math.inf), _rounded(remaining, math.inf))
-        return MotionInputs(battery=battery, plan_remaining_s=plan, quality=clock_quality)
+        return MotionInputs(battery=battery, plan_remaining_s=plan, quality=clock_quality,
+                            visible_proof=visible_proof)
 
-    def _mission_battery(self, row, quality):
+    def _mission_battery(self, row, quality, *, visible_proof=None):
+        if self.visible_provider is not None:
+            # No fallback to the legacy percent after an opted-in proof fails.
+            return (visible_proof.battery_proof.battery if visible_proof is not None
+                    else Battery(None, None, self.budget.get("battery_capacity_wh"), quality=Quality.MISSING))
         capacity = self.budget.get("battery_capacity_wh")
         if quality is not Quality.VERIFIED:
             return Battery(None, None, capacity, quality=quality)

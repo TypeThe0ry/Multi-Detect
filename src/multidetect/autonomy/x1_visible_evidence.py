@@ -11,6 +11,8 @@ from sys import float_info
 from typing import TYPE_CHECKING
 
 from .x1_contingency_state import GROUPS, require_token
+from .x1_request_wire import negotiate_x1_wire_version
+from .x1_visible_battery import BASIS, battery_from_visible_wh
 from .x1_mission_first import (
     Action,
     Battery,
@@ -74,6 +76,12 @@ class VisiblePackageConstants:
     power_upper_factor: float | None = None
     transition_max_s: float | None = None
     land_now_max_s: float | None = None
+    basis: str | None = None
+    scope: str | None = None
+    battery_capacity_wh: float | None = None
+    energy_reserve_wh: float | None = None
+    continue_step_ids: frozenset[str] = frozenset()
+    terminal_mc_step_id: str | None = None
 
 
 def _object(value: object) -> Mapping:
@@ -251,8 +259,23 @@ def evidence_from_request(
     perception = _object(request.get("perception"))
     results = _array(perception.get("results", tool_results))
     endurance = profile.endurance
+    v2 = negotiate_x1_wire_version(request) == 2
+    scoped = constants.basis == BASIS and constants.scope == "SITL-only"
     capacity = _number(endurance.battery_wh, positive=True)
-    battery = _battery(progress, telemetry, capacity, constants, results)
+    if not v2 and scoped:
+        # A legacy request is never reinterpreted with PR2a calibrations.
+        constants = VisiblePackageConstants()
+    if v2:
+        # PR2a consumes only the frozen, visible Wh pair. A later tool result,
+        # legacy pct or progress field must not supersede a frozen v2 reading.
+        recovery = request.get("recovery")
+        battery = battery_from_visible_wh(
+            _object(recovery).get("b"), constants.battery_capacity_wh if scoped else None
+        )
+        if not isinstance(recovery, Mapping) or ("b" in recovery and recovery["b"] is None):
+            battery = Battery(None, None, battery.capacity_wh, quality=Quality.INVALID)
+    else:
+        battery = _battery(progress, telemetry, capacity, constants, results)
     powers = tuple(
         _number(p, positive=True)
         for p in (
@@ -283,6 +306,16 @@ def evidence_from_request(
     actions = _array(request.get("actions"))
     budget = _rounded(_number(progress.get("remaining_time_s")), upper=True)
     reserve = (capacity or 0) * (_number(endurance.reserve_fraction) or 0)
+    if v2 and scoped:
+        reserve = _number(constants.energy_reserve_wh) or reserve
+    # These are scoped route cost envelopes, not new action or landing approvals.
+    fw_slice = (v2 and scoped and installed and mode == "fw" and phase == "cruise"
+                and progress.get("primitive") == "fw_goto_waypoint"
+                and progress.get("step_id") in constants.continue_step_ids
+                and _object(progress.get("hold")).get("active") is False)
+    terminal_mc = (v2 and scoped and installed and mode == "mc" and phase == "approach"
+                   and progress.get("primitive") == "mc_return_to_home"
+                   and progress.get("step_id") == constants.terminal_mc_step_id)
     environment = (
         Environment()
     )  # Point samples, AGL, hold refs and absence of conflict prove no sweep.
@@ -290,11 +323,12 @@ def evidence_from_request(
     candidates = {}
     for action in _ACTIONS:
         demand, duration = _UNKNOWN, _UNKNOWN
-        if action in (Action.CONTINUE, Action.RETURN):
+        route_applicable = not v2 or (fw_slice if action is Action.CONTINUE else terminal_mc)
+        if action in (Action.CONTINUE, Action.RETURN) and route_applicable:
             demand, duration = _route_bounds(
                 action, progress, phase, mode, profile, constants, watts
             )
-        elif action is Action.LAND_NOW and immediate.applicable:
+        elif action is Action.LAND_NOW and immediate.applicable and route_applicable:
             land_s = _number(constants.land_now_max_s, positive=True)
             if (land_time := _rounded(land_s, upper=True)) is not None:
                 duration = Bounds(0, land_time)
@@ -330,7 +364,7 @@ def evidence_from_request(
             authorized=installed
             if action is Action.CONTINUE
             else action in constants.authorized_actions,
-            action_valid=action.value in actions and applicable,
+            action_valid=action.value in actions and applicable and (not v2 or route_applicable),
             installed_continue=installed,
             emergency=emergency,
             quality=Quality.VERIFIED if complete else Quality.MISSING,

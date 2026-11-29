@@ -348,6 +348,11 @@ class DecisionTick:
                                              remaining_plan_sha256=self.plan_digest if event_due else remaining_sha,
                                              mission_progress=progress,
                                              ticket_kind="event" if event_due else "cadence")
+        visible_proof = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
+        if visible_proof is not None:
+            key = tuple(request[k] for k in (
+                "request_id", "event_id", "mission_id", "revision", "remaining_plan_sha256"))
+            self.record({"message_type": "scenario_visible_pr2a", **visible_proof.ledger(request_key=key)})
         if self.audit is not None:
             _emit_audit(self.audit, kind="request_opened", request_id=request["request_id"], request=request)
         if event_due:
