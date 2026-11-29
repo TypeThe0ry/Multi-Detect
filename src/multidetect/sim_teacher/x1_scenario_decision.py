@@ -386,6 +386,8 @@ class DecisionTick:
                 capture = visible_proof.capture
                 path_ledger = asdict(preview)
                 flight_ledger = path_ledger.pop("flight")
+                if path_ledger.get("native_route_sha256") is None:
+                    path_ledger.pop("native_route_sha256", None)
                 recovery = preview.recovery()
                 self.record({"message_type": "scenario_visible_pr2b", "basis": "ASSUMED_SIM",
                              "scope": "SITL-only", "producer_id": PRODUCER_ID, "confidence": "T+D",
@@ -475,6 +477,8 @@ class DecisionTick:
                 if 'mission_progress' in request:
                     request['mission_progress'] = {**request['mission_progress'],
                         'remaining_plan_sha256': preview.installed_suffix_sha256}
+            if preview.native_route_sha256 is not None:
+                request = {**request, 'remaining_plan_sha256': preview.native_route_sha256}
             if any(path.j[-1] & JMask.ACTION_EXECUTABLE for path in preview.paths):
                 flags |= 2
             if fragments.get('u', [None])[0] == 2:
@@ -499,7 +503,8 @@ class DecisionTick:
             if request['remaining_plan_sha256'] != offer.previous_suffix_sha256:
                 raise ValueError('retask suffix not confirmed by the ticket path producer')
             self.pending_retask = replace(offer, key=(*offer.key[:4], offer.previous_suffix_sha256))
-        if not flags & 1 and request.get('trigger') != 'cadence':
+        if (not flags & 1 and request.get('trigger') != 'cadence'
+                and (preview is None or preview.native_route_sha256 is None)):
             request = {**request, 'remaining_plan_sha256': None}
         if flags & 1 and 'mission_progress' not in request and progress is not None:
             phases = ('takeoff', 'transition', 'cruise', 'hold', 'approach')

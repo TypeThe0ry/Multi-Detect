@@ -220,6 +220,8 @@ class RecoveryPreview:
     gaps: tuple[tuple[str, str], ...]
     alternates: tuple[AlternateLandingPreview, ...] = ()
     flight: FlightPreview | None = None
+    # Binding for a native preview is not a verified continue envelope.
+    native_route_sha256: str | None = None
 
     def recovery(self):
         paths = {path.action: path for path in self.paths}

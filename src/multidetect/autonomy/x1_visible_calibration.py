@@ -18,7 +18,7 @@ from .serialization import canonical_sha256, strict_json_loads
 from .x1_corridor import X1CorridorLowering
 from .x1_mission import FW_PASS_MAX_STEP_M, MC_RETURN_SPEED_MPS, POSITION_MARGIN_M
 from .x1_mission_first import Action, Battery, Quality
-from .x1_sitl_policy import SITLMissionFirstPolicy, is_issued, matches_package
+from .x1_sitl_policy import MC_BATTERY_PROFILE_ID, SITLMissionFirstPolicy, is_issued, matches_package
 from .x1_visible_battery import BASIS, _round_float, _scalar, battery_from_visible_wh
 
 if TYPE_CHECKING:
@@ -174,6 +174,10 @@ class VerifiedSITLScope:
         cap, readback = self.capability, self.readback
         try:
             self.parameters.model()
+            battery_state = (self.parameters.drain_s, self.parameters.floor_pct, self.frame.fault_generation)
+            nominal = battery_state == (1800, 50, 0)
+            injected = (is_issued(cap) and cap.profile_id == MC_BATTERY_PROFILE_ID
+                        and battery_state == (1, 17, 1) and self.parameters.generation == 1)
             return bool(
                 is_issued(cap) and readback == self.frame.identity
                 and readback.image_id == cap.image_id and readback.px4_revision == PX4_PIN
@@ -185,8 +189,7 @@ class VerifiedSITLScope:
                 and readback.bridge_sha256 == self.expected_bridge_sha256
                 and sha256(self.template_bytes).hexdigest() == cap.template_sha256
                 and sha256(self.profile_bytes).hexdigest() == cap.airframe_profile_sha256
-                and self.parameters.drain_s == 1800 and self.parameters.floor_pct == 50
-                and type(self.frame.fault_generation) is int and self.frame.fault_generation == 0
+                and (nominal or injected) and type(self.frame.fault_generation) is int
                 and self.frame.age(source_us=self.frame.hrt_us, received_us=self.frame.received_us,
                                    timebase=self.frame.timebase) == 0
                 and type(self.frame.parameter_generation) is int
@@ -197,10 +200,10 @@ class VerifiedSITLScope:
 
 
 def derive_visible_package_constants(
-    package: MissionPackage, profile: AirframeProfile, compiled: X1CorridorLowering,
+    package: MissionPackage, profile: AirframeProfile, compiled: X1CorridorLowering | None,
     scope: VerifiedSITLScope,
 ) -> VisiblePackageConstants:
-    """Bind the C1 table to the real package, profile, lowering and readback.
+    """Bind scoped constants to the real package, profile, lowering and readback.
 
     Route constants describe candidate shapes, not an action admission or a
     collision survey. Distance stays missing without a per-ticket position gate.
@@ -209,8 +212,26 @@ def derive_visible_package_constants(
 
     empty = VisiblePackageConstants()
     cap = scope.capability
-    if (not scope.verified() or not matches_package(cap, package)
-            or type(compiled) is not X1CorridorLowering or len(compiled.legs) != 3
+    if not scope.verified() or not matches_package(cap, package):
+        return empty
+    if cap.profile_id == MC_BATTERY_PROFILE_ID:
+        if compiled is not None or package.document["budget"].get("battery_capacity_wh") != 95.04:
+            return empty
+        profile_doc = strict_json_loads(scope.profile_bytes, name="airframe profile")
+        pinned_profile = AirframeProfile.from_mapping(profile_doc)
+        # PR145's matched package authorizes native MC paths, not the C1 FW
+        # suffix or its route formulas. Only scoped, frame-derived bounds.
+        if profile != pinned_profile:
+            return empty
+        wind_ok = (type(scope.wind_upper_mps) in (int, float)
+                   and 0 <= scope.wind_upper_mps <= profile.endurance.wind_margin_mps)
+        return VisiblePackageConstants(
+            authorized_actions=frozenset({Action.RETURN, Action.LAND_NOW}),
+            distance_error_m=assumed_sim_distance_error(scope.frame, scope.position) if wind_ok else None,
+            max_ground_speed_mps=21 if wind_ok else None, battery_capacity_wh=float(_CAPACITY),
+            basis=BASIS, scope="SITL-only",
+        )
+    if (type(compiled) is not X1CorridorLowering or len(compiled.legs) != 3
             or compiled.standoff_gate_enabled or package.document["budget"].get("battery_capacity_wh") != 95.04):
         return empty
     pinned_profile = AirframeProfile.from_mapping(strict_json_loads(scope.profile_bytes, name="airframe profile"))

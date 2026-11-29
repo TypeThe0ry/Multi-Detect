@@ -842,8 +842,17 @@ def make_scenario(args, mission, steps, record):
                 corridor_options["mission_first_enabled"] = True
                 if mc_battery:
                     corridor_options["mission_first_capability"] = capability
-                if mission.get("visible_proof_provider") is not None:
-                    corridor_options.update(visible_provider=mission["visible_proof_provider"],
+                provider = mission.get("visible_proof_provider")
+                if visible_wire and provider is None and "visible_template_bytes" in mission:
+                    from multidetect.sim_teacher.x1_visible_provider import SitlVisibleProvider
+
+                    provider = SitlVisibleProvider(
+                        capability, mission["visible_template_bytes"], PROFILE.read_bytes(),
+                        terrain=mission["terrain"], revision=mission["scenario_revision"],
+                        home=package.document["home"], pad=package.document["x1_live_evidence"]["landing_pad"],
+                    )
+                if provider is not None:
+                    corridor_options.update(visible_provider=provider,
                                             mission_first_capability=capability,
                                             visible_site_bounds=mission.get("visible_site_bounds"),
                                             visible_dynamics_sha256=mission.get("visible_dynamics_sha256"))
@@ -964,6 +973,29 @@ def fly(args, collector_plan, steps, mission, record):
                                                  **({"x1_scenario": scenario} if scenario is not None else {}))
 
 
+
+def _mc_visible_gaps(markers):
+    """Report actual outbound facts, not potential fields or a static gap placeholder."""
+    from multidetect.autonomy.x1_visible_evidence import select_v2
+
+    request = next((row["request"] for row in reversed(markers)
+                    if row.get("message_type") == "scenario_decision_request"
+                    and row.get("request", {}).get("wire_v") == 2), None)
+    if request is None:
+        return {"reason": "no_same_frame_visible_ticket", "distance_error_m": None,
+                "battery_interval_wh": None, "recovery_paths": None, "pad_contact": None}
+    if select_v2(request).key is not None:
+        return None  # Flight/actuation checks still independently gate the report.
+    facts = request["recovery"]
+    pr2a = next((row for row in reversed(markers) if row.get("message_type") == "scenario_visible_pr2a"
+                 and (row.get("request_key") or [None])[0] == request["request_id"]), {})
+    return {"reason": "oracle_abstained", "distance_error_m": pr2a.get("distance_error_m"),
+            "battery_interval_wh": facts.get("b"),
+            "recovery_paths": {k: facts[k] for k in "cln" if k in facts} or None,
+            "pad_contact": True if facts.get("n", [0])[-1] & 128 else None,
+            "hard_clock": facts.get("h"), "uncontrolled_flight": facts.get("u"),
+            "battery_reason": pr2a.get("battery_reason")}
+
 def finish_flight(episode, steps, record):
     from scripts.smoke_airframe_flight import _jsonl, _mav_value
 
@@ -1076,6 +1108,8 @@ def finish_flight(episode, steps, record):
                 "by_reason": summary["by_reason"],
             }
         record["contingency_scenario"]["markers"] = scenario_rows
+        if "visible_evidence_gaps" in record["contingency_scenario"]:
+            record["contingency_scenario"]["visible_evidence_gaps"] = _mc_visible_gaps(scenario_rows)
     native = _native_outcome(mavlink, markers, positions,
                              names[len(prefix_rows):] if not replacements else (), record)
     return_home = bool(observed.get("mc_return_to_home")) or bool(native and native["return_home"])
@@ -1212,7 +1246,7 @@ def run(args, *, post, launch=fly):
                 record["contingency_scenario"].update(
                     basis="ASSUMED_SIM", mission_first_profile=MC_BATTERY_PROFILE_ID,
                     visible_evidence_gaps={
-                        "reason": "no_calibrated_same_frame_provider", "distance_error_m": None,
+                        "reason": "no_same_frame_visible_ticket", "distance_error_m": None,
                         "battery_interval_wh": None, "recovery_paths": None, "pad_contact": None,
                     },
                 )
@@ -1382,6 +1416,8 @@ def run(args, *, post, launch=fly):
                     mission["visible_site_bounds"] = {k: bounds[k] for k in (
                         "scope_sha256", "dem_sha256", "base_mission_sha256", "obstacle_coverage", "obstacles")}
                     record["contingency_scenario"]["mission_first_profile"] = capability.profile_id
+                    if getattr(args, "decision_wire_v2", False):
+                        mission["visible_template_bytes"] = assumed_path.read_bytes()
             generated_path = args.output / "mission-package.json"
             write_result(generated_path, package.document)
             record["mission_package_sha256"] = canonical_sha256(package.document)

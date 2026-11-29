@@ -1,0 +1,619 @@
+"""Collector-owned v2 readbacks for the sealed Iowa PX4/Gazebo deployment.
+
+ASSUMED_SIM only. The flight thread supplies its existing motion snapshot;
+this module does not fetch telemetry synchronously, poll a tool, or issue an
+actuator command. Untimed MAVLink battery messages do not become HRT samples.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import subprocess
+import time
+from contextlib import contextmanager
+from hashlib import file_digest
+from pathlib import Path, PurePosixPath
+from threading import Event, Lock, Thread
+
+from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
+from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_PROFILE_ID, is_issued
+from multidetect.autonomy.x1_visible_calibration import (
+    BASIS,
+    MAX_AGE_US,
+    PX4_PIN,
+    BatteryReadback,
+    FrameStamp,
+    PositionObservation,
+    RawBatterySample,
+    SitlBatteryProducer,
+    SitlIdentity,
+    VerifiedSITLScope,
+    VisibleFrameCapture,
+)
+from multidetect.autonomy.x1_visible_recovery import (
+    CLOCK_SOURCES,
+    ClockReadback,
+    ClockRule,
+    PathReadback,
+)
+
+from .streams import MavlinkReader
+from .x1_native_handoff import px4_mode
+
+_PX4 = "/opt/px4-gazebo/bin/px4"
+# Archived executable (includes the GZ bridge), independently pinned to this image.
+_PX4_SHA = "0bdc62d6292c2e64bd0529a77c3934050b4a8b79660d16936da451387cbb8162"
+_WORLD = "/opt/px4-gazebo/share/gz/worlds/default.sdf"
+_MODELS = "/opt/multidetect-gazebo-models"
+_MODEL_PINS = {
+    f"{_MODELS}/delta_tailsitter/model.sdf": (
+        "8f27813d30d5630af661ef9d8de62499f115949ae09e09f8bc9e7d07e6b09d04"
+    ),
+    f"{_MODELS}/delta_tailsitter_gimbal_cam/model.sdf": (
+        "55a64bfc7b0d1dcc836617ffb0b09d018915aba959beb2339a0f724419c10b48"
+    ),
+}
+_BATTERY_PINS = {
+    "BAT1_CAPACITY": 6600,
+    "BAT1_N_CELLS": 4,
+    "BAT1_V_EMPTY": 3.6,
+    "BAT1_V_CHARGED": 4.05,
+    "BAT1_SOURCE": 0,
+    "BAT1_I_OVERWRITE": 0,
+    "SYS_AUTOSTART": 4051,
+}
+_MENU = (
+    "abort-transition",
+    "continue",
+    "gimbal-retarget",
+    "land-now",
+    "loiter",
+    "retask",
+    "return",
+)
+_READ_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError)
+
+
+def _sha(path):
+    with Path(path).open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def _mounted_source(mounts, path):
+    target = PurePosixPath(path)
+    choices = [
+        (PurePosixPath(m["Destination"]), m)
+        for m in mounts
+        if target.is_relative_to(m["Destination"])
+    ]
+    prefix, row = max(choices, key=lambda item: len(item[0].parts))
+    if row["Type"] != "bind" or row["RW"] is not False:
+        raise ValueError("visible input is not an owned read-only bind mount")
+    return Path(row["Source"]) / target.relative_to(prefix)
+
+
+def _inspect(docker, container, world, cap, peer, command):
+    (info,) = json.loads(
+        subprocess.check_output([docker, "container", "inspect", container], text=True, timeout=4)
+    )
+    if info["Image"] != cap.image_id or not info["State"]["Running"]:
+        raise ValueError("visible container image or running state mismatch")
+    boot = info["Id"] + "/" + info["State"]["StartedAt"]
+    mounts = info["Mounts"]
+    if _mounted_source(mounts, _WORLD).resolve() != Path(world).resolve():
+        raise ValueError("visible world mount mismatch")
+    # Resolve the exact read-only staged model selected by the collector, not an
+    # image default that the collector may shadow. Compare on both sides.
+    if {p: _sha(_mounted_source(mounts, p)) for p in _MODEL_PINS} != _MODEL_PINS:
+        raise ValueError("visible host model bytes not pinned")
+    actual = {}
+    for line in command("sha256sum", _PX4, _WORLD, *_MODEL_PINS).splitlines():
+        digest, path = line.split()
+        actual[path] = digest
+    (revision,) = re.findall(
+        r"(?m)^\s*PX4 git-hash:\s*([a-f0-9]{40})\s*$", command(_PX4 + "-ver", "all")
+    )
+    model_sha = canonical_sha256({p: actual[p] for p in _MODEL_PINS})
+    return (
+        SitlIdentity(
+            info["Image"],
+            revision,
+            actual[_WORLD],
+            model_sha,
+            actual[_PX4],
+            "isolated-sitl",
+            cap.run_nonce,
+            boot,
+            *peer,
+        ),
+        canonical_sha256(_MODEL_PINS),
+    )
+
+
+def _listener(text, keys):
+    """One instance, one notification; reject missing or duplicate fields."""
+    fields = {}
+    for line in text.splitlines():
+        key, _, value = line.strip().partition(":")
+        if key in keys:
+            if key in fields:
+                raise ValueError(f"duplicate uORB field {key}")
+            tokens = value.strip().split()
+            if not tokens:
+                raise ValueError(f"empty uORB field {key}")
+            fields[key] = tokens[0]
+    if fields.keys() != keys:
+        raise ValueError("missing uORB field")
+    return fields
+
+
+def _mav(state, name, peer, now_ns, *, max_age_us=MAX_AGE_US):
+    message, ns = state.get(name), state.received_monotonic_ns.get(name)
+    if message is None or type(ns) is not int or not 0 <= now_ns - ns <= max_age_us * 1000:
+        return None, None
+    row = MavlinkReader._mapping(message)
+    if (row.get("_source_system"), row.get("_source_component")) != peer:
+        return None, None
+    return row, ns // 1000
+
+
+def _time_us(row, name, scale=1):
+    value = row.get(name) if row else None
+    return value * scale if type(value) is int and 0 < value * scale < 2**32 * 1000 else None
+
+
+class SitlVisibleProvider:
+    """One instance and one monotonic battery producer per owned collection run."""
+
+    def __init__(self, capability, template_bytes, profile_bytes, *, terrain, revision, home, pad):
+        if not is_issued(capability):
+            raise ValueError("visible provider requires issued SITL mission-first policy")
+        self.cap = capability
+        self.template = template_bytes
+        self.profile = profile_bytes
+        self.terrain = terrain
+        self.revision = revision
+        self.home = (*home, terrain.sample_local(*home).elevation_m)
+        self.pad_error = pad["elevation_error_m"]
+        self.mc_battery = capability.profile_id == MC_BATTERY_PROFILE_ID
+        self.native = strict_json_loads(template_bytes, name="visible template")[
+            "px4_native_parameters"
+        ]["value"]
+        self.lock, self.stop = Lock(), Event()
+        self.identity = self.producer = self.thread = None
+        self.parameters = self.sample = self.reset_state = self.watchdog = None
+        self.guards = None
+        self.generation = 0
+        self._last_wire = None
+        self._last_counts = {}
+        self._bad_pack = self._armed_once = False
+        self._watchdog_margin_s = None
+
+    def prepare(
+        self,
+        *,
+        docker,
+        container,
+        world,
+        peer,
+        command,
+        get_param,
+        record,
+        still_air,
+        watchdog,
+        watchdog_margin_s,
+    ):
+        """Acquire static bindings once, before arming. A refusal does not abort SITL."""
+        self.watchdog, self._watchdog_margin_s = watchdog, watchdog_margin_s
+        try:
+            identity, model_sha = _inspect(docker, container, world, self.cap, peer, command)
+            if (
+                identity.px4_revision,
+                identity.bridge_sha256,
+                identity.world_sha256,
+                identity.model_sha256,
+            ) != (PX4_PIN, _PX4_SHA, self.cap.world_sha256, model_sha):
+                raise ValueError("visible SITL executable, world or model mismatch")
+            self.guards = {
+                k: get_param(k)
+                for k in (
+                    *_BATTERY_PINS,
+                    *self.native,
+                    "COM_LOW_BAT_ACT",
+                    "BAT_LOW_THR",
+                    "BAT_CRIT_THR",
+                    "BAT_EMERGEN_THR",
+                )
+            }
+            if any(self.guards[k] != v for k, v in _BATTERY_PINS.items()):
+                raise ValueError("visible battery source or electrical parameters mismatch")
+            parameters = self._parameters(get_param)
+            parameters.model()
+            self.parameters = parameters
+            self.identity = identity
+            self.model_sha = model_sha
+            self.still_air = still_air
+            self.peer = peer
+            self.producer = SitlBatteryProducer(
+                identity, identity.boot + "/episode-arm", allow_battery_fault=self.mc_battery
+            )
+            self.thread = Thread(
+                target=self._poll, args=(command,), name="x1-visible-uorb", daemon=True
+            )
+            self.thread.start()
+        except _READ_ERRORS as exc:
+            record(
+                {
+                    "message_type": "scenario_visible_provider",
+                    "basis": BASIS,
+                    "status": "unavailable",
+                    "reason": str(exc),
+                }
+            )
+        else:
+            record(
+                {
+                    "message_type": "scenario_visible_provider",
+                    "basis": BASIS,
+                    "status": "bound",
+                    "parameter_sha256": parameters.parameter_sha256,
+                    "image_id": identity.image_id,
+                    "world_sha256": identity.world_sha256,
+                    "model_sha256": model_sha,
+                    "bridge_sha256": identity.bridge_sha256,
+                }
+            )
+
+    def _parameters(self, read):
+        values = {**self.guards, **{k: read(k) for k in ("SIM_BAT_DRAIN", "SIM_BAT_MIN_PCT")}}
+        return BatteryReadback(
+            self.generation,
+            canonical_sha256(values),
+            values["SIM_BAT_DRAIN"],
+            values["SIM_BAT_MIN_PCT"],
+            int(values["BAT1_CAPACITY"]),
+            int(values["BAT1_N_CELLS"]),
+            values["BAT1_V_EMPTY"],
+            values["BAT1_V_CHARGED"],
+            True,
+            values["BAT1_I_OVERWRITE"] == 0,
+            True,
+        )
+
+    @contextmanager
+    def battery_change(self, get_param):
+        """Fence off both parameter writes and all in-flight polls during a fault edge."""
+        if self.producer is None:
+            yield
+            return
+        with self.lock:
+            self.generation += 1
+            self.parameters = self.sample = None
+        yield
+        try:
+            parameters = self._parameters(get_param)
+            parameters.model()
+        except _READ_ERRORS:
+            return
+        with self.lock:
+            self.parameters = parameters
+
+    def _poll(self, command):
+        # Rate-limited, bounded one-shot reads; no container process survives close.
+        battery_keys = {"timestamp", "voltage_v", "connected", "current_a"}
+        reset_keys = {
+            "timestamp",
+            "xy_reset_counter",
+            "z_reset_counter",
+            "vxy_reset_counter",
+            "vz_reset_counter",
+        }
+        while not self.stop.is_set():
+            with self.lock:
+                params = self.parameters
+            if params is not None:
+                try:
+                    before = time.monotonic_ns()
+                    b = _listener(
+                        command(_PX4 + "-listener", "battery_status", "-i", "0", "-n", "1"),
+                        battery_keys,
+                    )
+                    after = time.monotonic_ns()
+                    hrt = int(b["timestamp"])
+                    voltage = float(b["voltage_v"])
+                    if (
+                        not 0 < hrt < 2**32 * 1000
+                        or not 0 < voltage < 65
+                        or b["connected"].lower() not in {"true", "1"}
+                        or float(b["current_a"]) != -1
+                    ):
+                        raise ValueError("not the pinned simulator battery publication")
+                    self._store_battery(params, hrt, before, after, voltage)
+                except _READ_ERRORS:
+                    pass  # Last successful read still expires on both clocks.
+                if self.stop.is_set():
+                    break
+                try:
+                    reset = _listener(
+                        command(_PX4 + "-listener", "vehicle_local_position", "-i", "0", "-n", "1"),
+                        reset_keys,
+                    )
+                    source = int(reset.pop("timestamp"))
+                    counts = tuple(int(reset[key]) for key in sorted(reset))
+                    if 0 < source < 2**32 * 1000 and all(0 <= count <= 255 for count in counts):
+                        with self.lock:
+                            ns = time.monotonic_ns()
+                            prior = self.reset_state
+                            if prior is None or prior[0] < source:
+                                # Wait a full freshness window after a reset.
+                                stable = prior[3] if prior and prior[2] == counts else source
+                                self.reset_state = source, ns, counts, stable
+                except _READ_ERRORS:
+                    pass
+            self.stop.wait(0.08)
+
+    def _store_battery(self, params, hrt, before, after, voltage):
+        with self.lock:
+            if self.parameters is not params:
+                return
+            prior = self.sample
+            if prior is not None and hrt < prior[0]:
+                self._bad_pack = True
+            if prior is None or hrt > prior[0]:
+                # The first sample after an edge can still describe the previous
+                # generation. Do not certify until we observe a later integration.
+                self.sample = (hrt, before, after, voltage, None if prior is None else prior[0])
+
+    def close(self):
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join(timeout=4.5)
+
+    def __call__(self, *, state, now_ns, boot_ms, point, index):
+        if self.producer is None:
+            return None
+        with self.lock:
+            params, sample, resets = self.parameters, self.sample, self.reset_state
+            if params is None:
+                return None
+            stamp = FrameStamp(
+                self.identity,
+                str(now_ns),
+                boot_ms * 1000,
+                now_ns // 1000,
+                params.generation,
+                params.parameter_sha256,
+                params.generation,
+            )
+            hb, _ = _mav(state, "HEARTBEAT", self.peer, now_ns, max_age_us=1_500_000)
+            battery = self._battery(state, now_ns, stamp, hb, sample)
+            position, path = self._position(state, now_ns, stamp, point, hb, resets)
+        scope = VerifiedSITLScope(
+            self.cap,
+            self.template,
+            self.profile,
+            self.identity,
+            self.model_sha,
+            _PX4_SHA,
+            params,
+            stamp,
+            0.0 if self.still_air else None,
+            position,
+        )
+        clock = None
+        if (
+            hb is not None
+            and self.watchdog is not None
+            and self._watchdog_margin_s is not None
+            and self.watchdog(boot_ms, now_ns, self._watchdog_margin_s)
+        ):
+            clock = ClockReadback(
+                stamp,
+                stamp.hrt_us,
+                stamp.received_us,
+                stamp.timebase,
+                canonical_sha256(
+                    [
+                        self.cap.scope_sha256,
+                        params.parameter_sha256,
+                        self._watchdog_margin_s,
+                        boot_ms,
+                        now_ns,
+                        _MENU,
+                    ]
+                ),
+                CLOCK_SOURCES,
+                True,
+                ClockRule.NONE,
+                tuple((action, ClockRule.NONE) for action in _MENU),
+            )
+        # No propulsion-cutoff/terminal loss readback in this pin. PR2c must not
+        # infer u from low charge, or from the Gazebo motor power upper bound.
+        return VisibleFrameCapture(scope, battery, clock=clock, path=path), self.producer
+
+    def _battery(self, state, now_ns, stamp, hb, sample):
+        mode = hb.get("base_mode") if hb else None
+        armed = type(mode) is int and bool(mode & 128)
+        if hb is not None and not armed and self._armed_once:
+            self._bad_pack = True  # The pinned simulator recharges on disarm.
+        if not armed:
+            return None
+        self._armed_once = True
+        row, wire_us = _mav(state, "BATTERY_STATUS", self.peer, now_ns)
+        if row is None or row.get("id") != 0:
+            return None
+        counts = tuple(row.get(k) for k in ("current_consumed", "energy_consumed"))
+        if wire_us != self._last_wire:
+            for index, count in enumerate(counts):
+                if type(count) is int and count >= 0:
+                    self._bad_pack |= count < self._last_counts.get(index, count)
+                    self._last_counts[index] = max(count, self._last_counts.get(index, count))
+                elif (
+                    index in self._last_counts
+                ):  # Sentinel after a real count is a loss of continuity.
+                    self._bad_pack = True
+            self._last_wire = wire_us
+        # In this exact image 0 mAh with unknown current is not an independent
+        # calibrated meter, and -1 hJ is an unknown. Never normalize either to Wh.
+        if (
+            self._bad_pack
+            or counts != (0, -1)
+            or row.get("current_battery") != -1
+            or sample is None
+        ):
+            return None
+        hrt, before, after, volts, previous_hrt = sample
+        if (
+            previous_hrt is None
+            or after > now_ns
+            or stamp.age(source_us=hrt, received_us=before // 1000, timebase=stamp.timebase) is None
+        ):
+            return None
+        wire_ms = state.received_vehicle_ms.get("BATTERY_STATUS")
+        if type(wire_ms) is not int or not 0 <= stamp.hrt_us - wire_ms * 1000 <= MAX_AGE_US:
+            return None
+        pack = row.get("voltages")
+        if (
+            not isinstance(pack, (list, tuple))
+            or len(pack) != 10
+            or any(type(v) is not int for v in pack)
+            or not 0 < pack[0] < 65535
+            or any(v != 65535 for v in pack[1:])
+        ):
+            return None
+        # The wire and uORB observations may sample different instants. Use
+        # uORB for the actual HRT interval but reject conflicts, including an
+        # old nominal voltage paired with the new low-battery event.
+        drain = self.parameters.drain_s
+        max_delta = 1.8 * (MAX_AGE_US / 1_000_000) / drain + 0.004
+        if not 14398 <= pack[0] <= 16202 or abs(pack[0] / 1000 - volts) > max_delta:
+            return None
+        return RawBatterySample(
+            stamp.identity,
+            hrt,
+            before // 1000,
+            hrt,
+            0,
+            stamp.timebase,
+            stamp.parameter_generation,
+            stamp.parameter_sha256,
+            stamp.fault_generation,
+            self.producer.arm_epoch,
+            volts,
+            0.002,
+            0,
+            hrt,
+            row["id"],
+            row.get("charge_state"),
+            row.get("fault_bitmask"),
+            True,
+            False,
+            True,
+        )
+
+    def _position(self, state, now_ns, stamp, point, hb, resets):
+        fix, fix_us = _mav(state, "GPS_RAW_INT", self.peer, now_ns)
+        global_row, pos_us = _mav(state, "GLOBAL_POSITION_INT", self.peer, now_ns)
+        local, local_us = _mav(state, "LOCAL_POSITION_NED", self.peer, now_ns)
+        gps = _time_us(fix, "time_usec")
+        source = _time_us(global_row, "time_boot_ms", 1000)
+        local_source = _time_us(local, "time_boot_ms", 1000)
+        if (
+            point is None
+            or resets is None
+            or not fix
+            or type(fix.get("fix_type")) is not int
+            or fix["fix_type"] < 3
+            or None in (gps, source, local_source)
+            or max(source, gps, local_source) - min(source, gps, local_source) > MAX_AGE_US
+            or not 0 <= source - resets[3] - MAX_AGE_US
+            or stamp.age(
+                source_us=resets[0], received_us=resets[1] // 1000, timebase=stamp.timebase
+            )
+            is None
+        ):
+            return None, None
+        for source_us, received_us in ((source, pos_us), (gps, fix_us), (local_source, local_us)):
+            if (
+                stamp.age(source_us=source_us, received_us=received_us, timebase=stamp.timebase)
+                is None
+            ):
+                return None, None
+        # PR2a's fixed horizontal ASSUMED_SIM envelope, not MAVLink h_acc sigma.
+        position = PositionObservation(
+            stamp,
+            source,
+            pos_us,
+            stamp.timebase,
+            "iowa-dem-local-NE/AMSL",
+            True,
+            fix["fix_type"],
+            False,
+            8,
+            1,
+            1,
+            21,
+            point[:2],
+        )
+        # HEARTBEAT is a 1 Hz mode observation, not a time-stamped fix. The
+        # caller independently requires a current EXTENDED_SYS_STATE for paths.
+        mode = px4_mode(hb.get("custom_mode")) if hb else None
+        v = tuple(local.get(k) for k in ("vx", "vy", "vz"))
+        if mode is None or not all(type(x) in (float, int) and math.isfinite(x) for x in v):
+            return position, None
+        duration = max(stamp.hrt_us - local_source, stamp.received_us - local_us) / 1_000_000
+        speed = math.hypot(*v) + 2.0 * duration
+        # MC envelope uses the scoped GNSS/DEM datum, with a 2 m vertical fix
+        # allowance and certified maximum 3 m/s climb while the fix ages.
+        altitude_error = (
+            2.0 + 3.0 * max(stamp.hrt_us - source, stamp.received_us - pos_us) / 1_000_000
+        )
+        home, _ = _mav(state, "HOME_POSITION", self.peer, now_ns, max_age_us=3_000_000)
+        home_match = self._home(home, global_row)
+        native = tuple((key, self.guards[key]) for key in self.native)
+        actions = {"land-now"} if dict(native) == self.native and self.still_air else set()
+        if home_match and actions:
+            actions.add("return")
+        path = PathReadback(
+            stamp,
+            source,
+            pos_us,
+            stamp.timebase,
+            canonical_sha256(
+                [stamp.frame_id, point, local_source, v, home_match, stamp.parameter_sha256]
+            ),
+            mode,
+            point,
+            altitude_error,
+            speed,
+            revision=self.revision,
+            native_home_ne_amsl=self.home if home_match else None,
+            native_parameters=native,
+            verified_native_actions=frozenset(actions),
+        )
+        return position, path
+
+    def _home(self, home, global_row):
+        if not home:
+            return False
+        latitude, longitude, altitude, rel = (
+            home.get("latitude"),
+            home.get("longitude"),
+            home.get("altitude"),
+            global_row.get("relative_alt"),
+        )
+        if not all(type(x) is int for x in (latitude, longitude, altitude, rel)):
+            return False
+        if not (
+            -900_000_000 <= latitude <= 900_000_000 and -1_800_000_000 <= longitude <= 1_800_000_000
+        ):
+            return False
+        ne = self.terrain.local_from_wgs84(latitude / 1e7, longitude / 1e7)
+        return (
+            math.dist(ne, self.home[:2]) <= 1
+            and abs(altitude / 1000 - self.home[2]) <= 1
+            and self.pad_error >= 1
+            and abs(global_row["alt"] - rel - altitude) <= 1000
+        )

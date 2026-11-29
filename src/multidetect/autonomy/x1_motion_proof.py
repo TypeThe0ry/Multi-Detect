@@ -710,10 +710,11 @@ class X1MotionProofBuilder:
         return (box[5] - self.home_z <= self.area["max_altitude_m"]
                 and (leg.phase == "landing" or box[4] - self.home_z >= self.area["min_altitude_m"]))
 
-    def _pad_contains_contact(self, leg, box, pad, final_end, dem_low, dem_high):
+    def _pad_contains_contact(self, leg, box, pad, final_end, dem_low, dem_high, *, contact_radius_m=None):
         return (isinstance(pad, LandingPad) and _point(pad.point) and _number(pad.radius_m, 0.001)
                 and _number(pad.elevation_error_m, self.terrain_error_m) and _same(final_end, pad.point)
-                and all(math.dist(corner, pad.point[:2]) <= pad.radius_m for corner in _corners(box))
+                and (all(math.dist(corner, pad.point[:2]) <= pad.radius_m for corner in _corners(box))
+                     if contact_radius_m is None else 0 <= contact_radius_m <= pad.radius_m)
                 and pad.point[2] - pad.elevation_error_m <= dem_low
                 and dem_high <= pad.point[2] + pad.elevation_error_m
                 and leg.start[2] >= leg.end[2]
@@ -747,7 +748,7 @@ class X1MotionProofBuilder:
                 transition_agl.append(agl)
         return min(margins, default=0.0), min(transition_agl, default=None), landed
 
-    def _mission_terrain(self, legs, boxes, pad, conflict, turn_count, *, all_airborne):
+    def _mission_terrain(self, legs, boxes, pad, conflict, turn_count, *, all_airborne, contact_radius_m):
         slices, soft_margins = [], []
         complete, landing = True, False
         error = self.terrain_error_m
@@ -776,7 +777,8 @@ class X1MotionProofBuilder:
                     if leg.phase == "landing" and i == len(legs) - 1:
                         # The entire terminal footprint must be surveyed and its
                         # entry must be in the air. Earlier slices never get the exception.
-                        landing = (self._pad_contains_contact(leg, box, pad, leg.end, dem.lower, dem.upper)
+                        landing = (self._pad_contains_contact(leg, box, pad, leg.end, dem.lower, dem.upper,
+                                                          contact_radius_m=contact_radius_m)
                                    and leg.start[2] > leg.end[2]
                                    and leg.start[2] - leg.padding_alt_m > dem.upper)
                     section = TerrainSlice(altitude, dem, i >= turn_count, landing)
@@ -789,7 +791,7 @@ class X1MotionProofBuilder:
         return slices, complete, invalid, landing, check_agl, soft_margin
 
     def _mission_evidence(self, decision, frame, sweep, legs, hazard_legs, hazard_boxes,
-                          *, all_airborne, installed_continue, margins, bad_obstacles):
+                          *, all_airborne, installed_continue, margins, bad_obstacles, contact_radius_m):
         inputs = frame.mission_first_inputs
         certificate = sweep.mission_first if isinstance(sweep.mission_first, SweepEvidence) else SweepEvidence()
         invalid = (bad_obstacles or inputs.quality is Quality.INVALID
@@ -797,7 +799,7 @@ class X1MotionProofBuilder:
                    or type(certificate.obstacle_collision_proven) is not bool)
         slices, complete, bad_dem, landed, check_agl, agl = self._mission_terrain(
             hazard_legs, hazard_boxes, sweep.landing_pad, frame.terrain_conflict,
-            len(hazard_legs) - len(legs), all_airborne=all_airborne)
+            len(hazard_legs) - len(legs), all_airborne=all_airborne, contact_radius_m=contact_radius_m)
         obstacle = Clearance.UNKNOWN
         if certificate.obstacle_collision_proven is True:
             obstacle = Clearance.COLLISION
@@ -862,7 +864,7 @@ class X1MotionProofBuilder:
 
     def build(self, decision: Decision, frame: RuntimeFrame, sweep: ExecutionSweep | None,
               *, retask_anchors=None, installed_continue=False, native_fw_rtl=False,
-              preview_terminal=False, preview_turn_error_m=0.0) -> MotionProof:
+              preview_terminal=False, preview_turn_error_m=0.0, preview_contact_radius_m=None) -> MotionProof:
         closed = MotionProof(
             frame.frame_id, decision.digest, geofence_clear=False, obstacle_margin_m=None,
             terrain_margin_m=None, required_energy_wh=None, available_energy_wh=None,
@@ -883,6 +885,10 @@ class X1MotionProofBuilder:
                     128 if self._corridor is None else self._corridor.max_sweep_legs)):
             return closed
         legs = sweep.legs
+        if preview_contact_radius_m is not None and (
+                not self._mc_battery or decision.action != "land-now" or len(legs) != 1
+                or not _number(preview_contact_radius_m, 0.0)):
+            return closed
         if (not all(isinstance(x, SweptLeg) and isinstance(x.phase, str) and x.phase in _PHASES
                     and _point(x.start) and _point(x.end)
                     and _number(x.padding_ne_m, 0.0, 100_000) and _number(x.padding_alt_m, 0.0)
@@ -968,7 +974,7 @@ class X1MotionProofBuilder:
             sidecar = self._mission_evidence(
                 decision, frame, sweep, legs, hazard_legs, hazard_boxes,
                 all_airborne=all_airborne, installed_continue=installed_continue,
-                margins=margins, bad_obstacles=bad_obstacles)
+                margins=margins, bad_obstacles=bad_obstacles, contact_radius_m=preview_contact_radius_m)
 
         proof = replace(
             closed, geofence_clear=fence, obstacle_margin_m=obstacle, terrain_margin_m=terrain,
