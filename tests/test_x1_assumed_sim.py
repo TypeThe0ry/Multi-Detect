@@ -225,7 +225,8 @@ def test_suite_model_reaches_scoped_sim_boundary(iowa_base, tmp_path, monkeypatc
     schedule = demo.ROOT / case.schedule
     bounds = tmp_path / "iowa.site-bounds.json"
     audit = tmp_path / "decisions.jsonl"
-    base_args = dict(sentence=case.sentence, world=suite.SITE, scenario=scenario, mission_package=context,
+    base_args = dict(sentence=case.mission_sentence or case.sentence, decision_sentence=case.sentence,
+                     world=suite.SITE, scenario=scenario, mission_package=context,
                      slot=7, contingency_scenario=schedule, inject_fault=[case.fault], generate_live_evidence=True,
                      decision_port=9957, decision_cadence_s=case.cadence_s,
                      target_cadence_only=case.trigger == "cadence")

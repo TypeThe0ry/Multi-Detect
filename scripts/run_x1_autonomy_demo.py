@@ -30,7 +30,7 @@ from multidetect.autonomy.mission_planner import compile_mission_plan, plan_json
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads  # noqa: E402
 from multidetect.autonomy.x1_mission import AGL_MIN_M, X1PlanError, build_x1_mission_steps  # noqa: E402
 from multidetect.autonomy.x1_perception_tools import (  # noqa: E402
-    TOOL_SCHEMA, GimbalReading, PerceptionSources, RouteReading, ToolRunner,
+    TOOL_SCHEMA, BatteryReading, GimbalReading, PerceptionSources, RouteReading, ToolRunner,
 )
 from multidetect.autonomy.x1_plan import (  # noqa: E402
     X1_CAPABILITY, corridor_primitives_input, one_waypoint_primitives_input, x1_planner_context,
@@ -494,6 +494,44 @@ def load_assumed_sim(path, *, package, site, collector_plan, faults, site_bounds
                                 assumed_sim_corridor=bounds), assumed_bounds, state
 
 
+def bounded_battery_reading(package, snapshot):
+    """Derive the training-side bounded energy payload from the ticket snapshot.
+
+    ``remaining_wh`` is the nominal SOC conversion. ``absolute_error_wh`` is a
+    conservative additive bound: the SOC error in percentage points times the
+    capacity, plus the consumption error already expressed in Wh. Subtract or
+    add that bound for the lower or upper bound, respectively. Preserve the
+    MAVLink capture time so ToolRunner can reject an expired observation.
+    """
+    telemetry = snapshot.get("telemetry")
+    sample = telemetry.get("battery") if isinstance(telemetry, dict) else None
+    if not isinstance(sample, dict) or sample.get("source") != "mavlink":
+        return None
+    pct, age, snapshot_ms = sample.get("pct"), sample.get("age_ms"), snapshot.get("t_ms")
+    if (type(pct) is not int or not 0 <= pct <= 100
+            or type(age) is not int or type(snapshot_ms) is not int or not 0 <= age <= snapshot_ms):
+        return None
+    document = package.document
+    budget = document.get("budget")
+    evidence = document.get("x1_live_evidence")
+    battery = evidence.get("battery") if isinstance(evidence, dict) else None
+    capacity = budget.get("battery_capacity_wh") if isinstance(budget, dict) else None
+    if not isinstance(battery, dict):
+        return None
+    voltage = battery.get("max_voltage_v")
+    soc_error = battery.get("soc_error_pct")
+    consumption_error = battery.get("consumption_error_wh")
+    if any(
+        type(value) not in (int, float) or not math.isfinite(value) or value < 0
+        for value in (capacity, voltage, soc_error, consumption_error)
+    ) or capacity <= 0 or voltage <= 0:
+        return None
+    remaining_wh = pct / 100.0 * capacity
+    absolute_error_wh = soc_error / 100.0 * capacity + consumption_error
+    stamp = snapshot_ms - age
+    return BatteryReading(float(pct), stamp, remaining_wh, absolute_error_wh, stamp)
+
+
 def demo_perception(package, profile, dem, steps, *, max_calls=3):
     """Publish readbacks and labelled SIM fixtures, never collector vehicle ports."""
     from scripts.collect_sim_teacher_episodes import _gimbal_readback
@@ -537,6 +575,7 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3):
         current.gimbal = GimbalReading(received_ns // 1_000_000, readback, geometry.get("angle_range_deg"))
 
     return (ToolRunner(PerceptionSources(route=lambda: current.route, gimbal=lambda: current.gimbal,
+                                         battery_from_snapshot=lambda state: bounded_battery_reading(package, state),
                                          dem=dem, profile=profile,
                                          injected_target=lambda: current.injected_target), max_calls=max_calls), publish)
 
@@ -600,7 +639,9 @@ def make_scenario(args, mission, steps, record):
             def audit_sink(row):
                 with lock, audit_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(row, allow_nan=False) + "\n")
-        backend = (llama_decisions(args.decision_port, args.sentence, **({} if audit_sink is None else {"audit": audit_sink}))
+        decision_sentence = getattr(args, "decision_sentence", None) or args.sentence
+        backend = (llama_decisions(args.decision_port, decision_sentence,
+                                   **({} if audit_sink is None else {"audit": audit_sink}))
                    if fixture is None
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
         profile = load_airframe_profile(PROFILE)
@@ -1087,6 +1128,8 @@ def run(args, *, post, launch=fly):
 def main(argv=None, *, shared_post=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sentence", required=True)
+    parser.add_argument("--decision-sentence", metavar="TEXT",
+                        help="contingency task text sent to Altair (default: --sentence)")
     parser.add_argument("--world", required=True, help="site name, e.g. rw_farm_iowa_w6km")
     parser.add_argument("--scenario", required=True, type=lambda p: Path(p).resolve())
     parser.add_argument("--contingency-scenario", type=Path, help="opt in to X1 fault schedule JSON")

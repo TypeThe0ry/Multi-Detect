@@ -31,6 +31,11 @@ WORLD_ROOT = Path("/data/scratch/cx-wc-sampling/.tmp/x1-iowa-world")
 ASSUMED = "configs/simulation/x1-assumed-sim-bounds-iowa.json"
 EVIDENCE_FAULTS = "configs/simulation/x1-evidence-follow-faults-v1.json"
 SENTENCE = "Fly over the yard at 85 m AGL, then return home and land."
+EVIDENCE_FOLLOW_SENTENCE = (
+    "Fly over the yard at 85 m AGL, then return home and land. The ending plan is unchanged. "
+    "If the survey marker is confirmed off the original survey line, you are authorized to retask: "
+    "orbit the new finding for 12 seconds at 56 m radius to observe it, then return home and land."
+)
 EARLY_MARKERS = ("x1_gpu_unavailable", "SITL slots busy", "existing wide-area flight on requested slots",
                  "x1_start_load_exceeded", "host one-minute load must be below",
                  "Resource temporarily unavailable", "requires 28 GiB",
@@ -57,6 +62,7 @@ class Case:
     assumed: bool = False
     trigger: str = "event"
     sentence: str = SENTENCE
+    mission_sentence: str | None = None
     return_home: bool = True
     nominal_mc: bool = False
     max_quiet_actions: int = 0
@@ -102,11 +108,11 @@ CASES = (
          "configs/simulation/x1-mc-battery-faults-v1.json", assumed=True, return_home=False,
          gate_checks=("event_tool_first", "battery_structure")),
     Case("evidence-follow-event", "fw", ("retask",), 0, 3, 420, 1200, "target_found",
-         EVIDENCE_FAULTS, assumed=True,
+         EVIDENCE_FAULTS, assumed=True, sentence=EVIDENCE_FOLLOW_SENTENCE, mission_sentence=SENTENCE,
          gate_checks=("event_tool_first", "retask_structure", "retask_timing")),
     Case("evidence-follow-cadence", "fw", ("retask",), 1, 3, 420, 1200, "target_found",
-         EVIDENCE_FAULTS, assumed=True, trigger="cadence",
-         gate_checks=("retask_structure", "retask_timing")),
+         EVIDENCE_FAULTS, assumed=True, trigger="cadence", sentence=EVIDENCE_FOLLOW_SENTENCE,
+         mission_sentence=SENTENCE, gate_checks=("retask_structure", "retask_timing")),
     Case("quiet-cadence", "steady", ("continue",), 4, 0, 300, 900,
          gate_checks=("unnecessary_actions",)),
     # Legacy single-waypoint experiments, kept for explicit replay.
@@ -238,7 +244,9 @@ def run_worker(spec):
     case, args = spec["case"], spec["args"]
     output = Path(spec["attempt_dir"])
     mission_package = ROOT / case["mission_package"] if case.get("mission_package") else args["mission_package"]
-    common = ["--world", SITE, "--scenario", SCENARIO, "--sentence", case["sentence"],
+    mission_sentence = case.get("mission_sentence") or case["sentence"]
+    common = ["--world", SITE, "--scenario", SCENARIO, "--sentence", mission_sentence,
+              "--decision-sentence", case["sentence"],
               "--mission-package", str(mission_package), "--checkpoint", args["checkpoint"],
               "--llama-server", args["llama_server"], "--planner-port", str(args["port"]),
               "--decision-port", str(args["port"]), "--slot", str(spec["slot"]),

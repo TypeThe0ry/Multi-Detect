@@ -243,6 +243,83 @@ def test_demo_publishes_existing_route_dem_and_gimbal_without_passing_write_port
     assert observe("gimbal_state")["error"] == "gimbal_readback_unavailable"
 
 
+def demo_battery_package():
+    return SimpleNamespace(document={
+        "home": (5.0, 0.0),
+        "budget": {"battery_capacity_wh": 97.68},
+        "x1_live_evidence": {"battery": {"max_voltage_v": 17.0, "soc_error_pct": 1.0,
+                                         "consumption_error_wh": 0.25}},
+    })
+
+
+def observe_demo_battery(runner, *, battery, stamp, before_tool=None):
+    results = []
+
+    def backend(turn):
+        if turn["perception"]["call_index"] == 0:
+            if before_tool is not None:
+                before_tool()
+            return call(turn, "battery_status")
+        results.append(turn["perception"]["results"][0])
+        return action(turn)
+
+    req = request(stamp + 2_000)
+    req["state"].update(t_ms=stamp, telemetry={"battery": battery})
+    runner.run(req, backend, req["deadline_ms"])
+    return results[0]
+
+
+@pytest.mark.parametrize(("percent", "nominal"), [(17, 16.6056), (50, 48.84), (100, 97.68)])
+def test_demo_battery_provider_publishes_the_training_bounded_payload(dem, percent, nominal):
+    runner, publish = demo_perception(demo_battery_package(), load_airframe_profile(PROFILE), dem, ())
+    stamp = time.monotonic_ns() // 1_000_000
+
+    def next_tick():
+        # A newer MAVLink sample arriving while Altair thinks must not replace the ticket's SOC.
+        publish(SimpleNamespace(native_active=False), 0, {"BATTERY_STATUS": {
+            "id": 0, "battery_remaining": 3, "receive_monotonic_ns": time.monotonic_ns(),
+        }}, None, stamp + 1, True)
+
+    row = observe_demo_battery(runner, stamp=stamp, before_tool=next_tick,
+                               battery={"source": "mavlink", "pct": percent, "age_ms": 10})
+    assert row["ok"] and row["source"] == "battery_bounded_energy"
+    assert set(row["data"]) == {"percent", "remaining_wh", "absolute_error_wh"}
+    assert row["data"]["percent"] == percent
+    assert row["data"]["remaining_wh"] == pytest.approx(nominal)
+    assert row["data"]["absolute_error_wh"] == pytest.approx(1.2268)
+    assert row["age_ms"] >= 10
+
+
+@pytest.mark.parametrize(("battery", "error"), [
+    (None, "bounded_energy_unavailable"),
+    ({"source": "mavlink", "pct": None, "age_ms": 0}, "bounded_energy_unavailable"),
+    ({"source": "mavlink", "pct": -1, "age_ms": 0}, "bounded_energy_unavailable"),
+    ({"source": "mavlink", "pct": 101, "age_ms": 0}, "bounded_energy_unavailable"),
+    ({"source": "mavlink", "pct": 50, "age_ms": 1_001}, "stale_observation"),
+    ({"source": "other", "pct": 50, "age_ms": 0}, "bounded_energy_unavailable"),
+])
+def test_demo_battery_provider_fails_closed_without_fresh_bounded_evidence(dem, battery, error):
+    runner, _ = demo_perception(demo_battery_package(), load_airframe_profile(PROFILE), dem, ())
+    row = observe_demo_battery(runner, stamp=time.monotonic_ns() // 1_000_000, battery=battery)
+    assert row["ok"] is False and row["data"] is None and row["error"] == error
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("battery_capacity_wh", None), ("battery_capacity_wh", 0),
+    ("max_voltage_v", None), ("soc_error_pct", None), ("soc_error_pct", float("nan")),
+    ("consumption_error_wh", None), ("consumption_error_wh", -1),
+])
+def test_demo_battery_provider_fails_closed_with_invalid_package_bounds(dem, field, value):
+    package = demo_battery_package()
+    bounds = (package.document["budget"] if field == "battery_capacity_wh"
+              else package.document["x1_live_evidence"]["battery"])
+    bounds[field] = value
+    runner, _ = demo_perception(package, load_airframe_profile(PROFILE), dem, ())
+    row = observe_demo_battery(runner, stamp=time.monotonic_ns() // 1_000_000,
+                               battery={"source": "mavlink", "pct": 50, "age_ms": 0})
+    assert row["ok"] is False and row["data"] is None and row["error"] == "bounded_energy_unavailable"
+
+
 def test_target_visibility_requires_visual_confirmation_and_energy_requires_bound():
     update = SimpleNamespace(
         primary_track_id="target:4",
