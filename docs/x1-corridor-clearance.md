@@ -89,4 +89,23 @@ review notes). No judgement or margin was loosened. The other phases (takeoff/MC
 MC approach) are not covered by the corridor prover and are rejected as before; three `cadence_mode_changed`
 rejections are timing races at mode changes.
 Acceptance for this case is therefore "continue admitted in FW cruise on straight legs"; admission just after a
-vertex is a known gap and a candidate follow-up for a reviewed safety change.
+vertex was a known gap (see section 7 for the reviewed follow-up).
+
+## 7. 顶点后窗口（vertex turn-pad window）
+
+PR#111 的两次 `unverified_clearance` 都发生在刚过顶点之后：飞机仍在转弯圆盘内，却已不在新腿的 55 m 直筒内，而走廊
+`continue` 入口只按“当前腿 tube”判位置，于是被保守拒绝。本节记录对此窗口的定向放宽；**只放宽“位置必须在 tube 内”这一条**。
+
+- 判定改动：`X1MotionProofBuilder._position_in_leg` 现在接受 **当前腿 tube ∪ 当前腿起点顶点的圆形转弯 pad**。pad 半径
+  就是 `_corridor_turn_pad_m()`（`2*R_min + fly_through + fw_tracking + wind_drift`），与 `_in_corridor_union` 使用的
+  圆盘完全同源；仅对 `index > 1` 且 `vertex_turn_deg > 1e-6` 的真实顶点生效，首腿起点（home）没有 pad。
+- 实时入口：`LiveContinueEvidence._corridor_admits` 在 `1 <= index <= n` 时直接复用同一谓词，因此 SITL 入口与
+  motion proof 不会出现判定分叉。
+- 其余约束原样保留：围栏、DEM、障碍、能量、时间、逐片扫掠、`failure_revalidation_enforced`、空速界、不得跳腿。证明仍从
+  实际 fix 出发重新扫掠并逐片检查；pad 只影响“当前位置属于当前腿”这一入门条件，不改变几何、余量常数或危险框。
+- 无空窗：第 `i` 条腿接受“tube_i ∪ pad(V_{i-1})”，相邻腿在顶点附近由“上一腿 tube”和“本腿起点 pad”重叠覆盖，不会出现
+  “两条腿都不认”。stage 序号仍是 `index -> leg[index-1]`；未到达的后续腿不会被更早的 stage 接纳。
+- 回归口径：用 PR#111 被拒请求的 next-waypoint 238 m / 258 m 几何在 CPU 上复放——旧 tube-only 入口判否、新窗口判接纳，
+  且 pad 外、tube 外仍 closed，跳腿仍 closed；`corridor=None` 单航点黄金测试逐字节不变。
+- 适用边界：仅 `ASSUMED_SIM`/SITL 走廊模式。候选 1 的余量不变（最坏 DEM +0.325 m、储备后能量约 +5.7 Wh），本改动不
+  代表可泛化航程，也不改变起飞/MC、前过渡、`back_transition`、MC 返航等未覆盖阶段的拒绝行为。

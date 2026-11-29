@@ -449,3 +449,131 @@ def test_turn_pad_is_a_circle_not_a_square(terrain, profile):  # noqa: F811
             (_segment_distance(a, b, (centre[0] + offset, centre[1] + offset)), w) for a, b, w in segments))
     assert far_from_tubes
     assert builder._in_corridor_union((box,)) is False
+
+
+# C17b -- the vertex window: a continue just around a turn vertex is still in
+# the circular pad though outside the new leg's straight 55 m tube.
+CANDIDATE_PLACES = {
+    "poi:a": [-125.0, 216.50635094610968],
+    "poi:b": [-225.79787232537572, 43.76437881809082],
+}
+
+
+def _vertex_window_points(lowering):
+    """Reconstruct PR#111's two rejected continue windows.
+
+    Each live fix is inside the vertex turn pad (same radius as the corridor
+    union) but outside the current leg's 55 m tube, with the next waypoint
+    238 m / 258 m away. ``previous_*`` stay in the previous leg's tube as the
+    active stage advances; ``past_238`` is just beyond V1 on the old heading.
+    """
+    home = lowering.legs[0].start_ne
+    v1 = lowering.legs[0].end_ne
+    v2 = lowering.legs[1].end_ne
+    length = math.dist(home, v1)
+    u = ((v1[0] - home[0]) / length, (v1[1] - home[1]) / length)
+    perp = (-u[1], u[0])
+    previous_238 = (v1[0] - 30.0 * u[0] - 54.0 * perp[0],
+                    v1[1] - 30.0 * u[1] - 54.0 * perp[1])
+    lo, hi = 0.0, 200.0
+    for _ in range(80):
+        mid = (lo + hi) / 2.0
+        point = (v1[0] + mid * u[0], v1[1] + mid * u[1])
+        if math.dist(point, v2) < 238.0:
+            lo = mid
+        else:
+            hi = mid
+    past_238 = (v1[0] + lo * u[0], v1[1] + lo * u[1])
+    previous_258 = (258.0 * math.cos(math.radians(150.0)),
+                    258.0 * math.sin(math.radians(150.0)))
+    return previous_238, past_238, previous_258
+
+
+def _candidate_lowering(terrain, profile):  # noqa: F811
+    package = _package(CANDIDATE_PLACES)
+    return package, _lowering(package, [*CANDIDATE_PLACES, "home"], terrain, profile)
+
+
+@pytest.mark.parametrize("window", ["previous-238", "past-238", "previous-258"])
+def test_continue_admits_the_vertex_turn_pad_window(terrain, profile, window):  # noqa: F811
+    package, lowering = _candidate_lowering(terrain, profile)
+    builder = _builder(package, terrain, profile, lowering)
+    previous_238, past_238, previous_258 = _vertex_window_points(lowering)
+    point, index, next_m = {
+        "previous-238": (previous_238, 2, 238.0),
+        "past-238": (past_238, 2, 238.0),
+        "previous-258": (previous_258, 3, 258.0),
+    }[window]
+    leg = lowering.legs[index - 1]
+    tube = _segment_distance(leg.start_ne, leg.end_ne, point)
+    pad = builder._corridor_turn_pad_m()
+    assert tube > leg.tube_half_width_m + 1e-9  # the old tube-only gate rejects
+    assert math.dist(point, leg.start_ne) <= pad
+    assert math.dist(point, leg.end_ne) == pytest.approx(next_m, abs=0.1)
+    position = (*point, lowering.cruise_msl)
+    decision = _decision(package)
+    frame = _frame(package, position, index)
+    proof = builder.build(decision, frame, _sweep(lowering, terrain, decision, frame, point, index))
+    assert builder._position_in_leg(position, index) is True
+    assert proof.geofence_clear is True
+    assert proof.required_energy_wh is not None and proof.required_time_s is not None
+
+
+@pytest.mark.parametrize("window", ["previous-238", "past-238", "previous-258"])
+def test_continue_stays_closed_outside_the_turn_pad_and_tube(terrain, profile, window):  # noqa: F811
+    package, lowering = _candidate_lowering(terrain, profile)
+    builder = _builder(package, terrain, profile, lowering)
+    previous_238, past_238, previous_258 = _vertex_window_points(lowering)
+    point, index = {
+        "previous-238": (previous_238, 2),
+        "past-238": (past_238, 2),
+        "previous-258": (previous_258, 3),
+    }[window]
+    leg = lowering.legs[index - 1]
+    pad = builder._corridor_turn_pad_m()
+    away = math.dist(point, leg.start_ne)
+    outside = (leg.start_ne[0] + (point[0] - leg.start_ne[0]) * (pad + 30.0) / away,
+               leg.start_ne[1] + (point[1] - leg.start_ne[1]) * (pad + 30.0) / away)
+    assert math.dist(outside, leg.start_ne) > pad
+    assert _segment_distance(leg.start_ne, leg.end_ne, outside) > leg.tube_half_width_m
+    position = (*outside, lowering.cruise_msl)
+    decision = _decision(package)
+    frame = _frame(package, position, index)
+    proof = builder.build(decision, frame,
+                          _sweep(lowering, terrain, decision, frame, outside, index))
+    assert builder._position_in_leg(position, index) is False
+    assert proof.geofence_clear is False
+
+
+def test_vertex_pad_window_keeps_the_stage_order(terrain, profile):  # noqa: F811
+    package, lowering = _candidate_lowering(terrain, profile)
+    builder = _builder(package, terrain, profile, lowering)
+    previous_238, past_238, previous_258 = _vertex_window_points(lowering)
+
+    def admitted(point):
+        position = (*point, lowering.cruise_msl)
+        return [builder._position_in_leg(position, index)
+                for index in range(1, len(lowering.legs) + 1)]
+
+    # The previous leg's tube and the next leg's start pad both accept the
+    # same vertex neighbourhood: no stage is left with a blind spot.
+    assert admitted(previous_238) == [True, True, False]
+    assert admitted(previous_258) == [False, True, True]
+    # Just past V1, only the leg that starts at V1 (index 2) is admitted.
+    assert admitted(past_238) == [False, True, False]
+
+
+def test_vertex_pad_window_does_not_admit_an_unreached_later_leg(terrain, profile):  # noqa: F811
+    package, lowering = _candidate_lowering(terrain, profile)
+    builder = _builder(package, terrain, profile, lowering)
+    # A point on the last leg's tube, far from the vertex pads of V1/V2, must
+    # not be admitted by an earlier stage: the window never skips a leg.
+    point = _midpoint(lowering.legs[-1])
+    position = (*point, lowering.cruise_msl)
+    assert builder._position_in_leg(position, len(lowering.legs)) is True
+    for index in range(1, len(lowering.legs)):
+        assert builder._position_in_leg(position, index) is False
+        frame = _frame(package, position, index)
+        proof = builder.build(_decision(package), frame, _sweep(
+            lowering, terrain, _decision(package), frame, point, index))
+        assert proof.geofence_clear is False

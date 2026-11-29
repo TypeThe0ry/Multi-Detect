@@ -13,10 +13,12 @@ from multidetect.autonomy.mission_plan import validate_mission_plan
 from multidetect.autonomy.motion_intent import resolve_airframe_profile
 from multidetect.autonomy.x1_contingency_executor import Decision, RuntimeFrame, X1Envelope
 from multidetect.autonomy.x1_corridor import build_x1_corridor_steps
+from multidetect.autonomy.x1_plan import _segment_distance
 from multidetect.autonomy.x1_mission import X1_PROFILE_ID
 from multidetect.sim_teacher.x1_live_clearance import LiveContinueEvidence
 from multidetect.terrain_dem import load_local_dem_grid
 from scripts.run_x1_autonomy_demo import verified_assumed_corridor
+from test_x1_motion_proof_corridor import _vertex_window_points
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "configs/simulation/x1-assumed-sim-bounds-iowa-corridor.json"
@@ -183,3 +185,49 @@ def test_mission_adopts_candidate_1_geometry_and_names():
     assert "southeast" in suite.CORRIDOR_DOGLEG_SENTENCE
     assert "southwest" in suite.CORRIDOR_DOGLEG_SENTENCE
     assert "65 m AGL" in suite.CORRIDOR_DOGLEG_SENTENCE
+
+
+def _replay_at(route, index, point, *, airspeed=15.0, energy=84.4973083662209,
+               seconds=498.1950801578603):
+    evidence, envelope, _ = route
+    lowered, package = evidence.corridor, evidence.builder.package
+    local = dict(x=point[0], y=point[1], z=-lowered.height_m, vx=airspeed, vy=0.0, vz=0.0)
+    entered = evidence.check_entry(index, point, local)
+    decision = Decision("continue", "cpu", 1, package.mission_id, 1, "d" * 64, {})
+    frame = RuntimeFrame(1, 1000, package.mission_id, 1, 1, False, True, "fw", lowered.height_m,
+                         airspeed, True, {}, position_ne_amsl=entered, active_motion_index=index,
+                         remaining_energy_wh=energy, remaining_time_s=seconds)
+    proof = evidence.build_proof(decision, frame)
+    return proof, envelope.veto(decision, frame, proof, package)
+
+
+@pytest.mark.parametrize("window", ["previous-238", "past-238", "previous-258"])
+def test_pr111_vertex_window_is_admitted_after_tube_only_rejection(route, window):
+    """The two live PR#111 rejections were just around a vertex: next waypoint
+    238 m / 258 m away, inside the turn pad but outside the current 55 m tube.
+
+    The tube-only entry gate rejected them; the vertex-pad window now admits
+    the same geometry while the sweep is still rebuilt and proved slice by
+    slice. The candidate-1 DEM margin is unchanged (~+0.325 m).
+    """
+    evidence, _, original = route
+    if original:
+        pytest.skip("PR#111 flew candidate 1, not the 47 m reject-side control")
+    lowered = evidence.corridor
+    previous_238, past_238, previous_258 = _vertex_window_points(lowered)
+    point, index, next_m = {
+        "previous-238": (previous_238, 2, 238.0),
+        "past-238": (past_238, 2, 238.0),
+        "previous-258": (previous_258, 3, 258.0),
+    }[window]
+    leg = lowered.legs[index - 1]
+    # The old gate only accepted the current leg's tube; all three are outside.
+    assert _segment_distance(leg.start_ne, leg.end_ne, point) > leg.tube_half_width_m + 1e-9
+    assert math.dist(point, leg.end_ne) == pytest.approx(next_m, abs=0.1)
+    point3 = (*point, lowered.cruise_msl)
+    proof, veto = _replay_at(route, index, point3)
+    assert proof.geofence_clear and proof.landing_site_clear
+    assert proof.terrain_margin_m == pytest.approx(0.3247595264191432, abs=1e-6)
+    assert proof.obstacle_margin_m > 0
+    assert math.isfinite(proof.required_energy_wh)
+    assert veto is None

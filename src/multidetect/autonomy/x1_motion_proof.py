@@ -410,8 +410,17 @@ class X1MotionProofBuilder:
         return True
 
     def _position_in_leg(self, point, index):
-        leg = self._corridor.legs[index - 1]
-        return _segment_distance(leg.start_ne, leg.end_ne, point[:2]) <= leg.tube_half_width_m + 1e-9
+        corridor = self._corridor
+        leg = corridor.legs[index - 1]
+        if _segment_distance(leg.start_ne, leg.end_ne, point[:2]) <= leg.tube_half_width_m + 1e-9:
+            return True
+        # A continue just after a vertex is still in the turn pad but may be
+        # outside the new leg's straight tube. The same circular pad that the
+        # corridor union already uses at this vertex also admits the leg that
+        # starts there. Only legs after the first have a previous vertex; the
+        # sweep is still rebuilt and checked slice by slice from the live fix.
+        return (index > 1 and leg.vertex_turn_deg > 1e-6
+                and math.dist(point[:2], leg.start_ne) <= self._corridor_turn_pad_m() + 1e-9)
 
     def _route_matches_corridor(self, d, frame, sweep, boxes, *, native_fw_rtl=False):
         """Match a continue, Hold or native-RTL sweep against the corridor lowering."""
