@@ -85,7 +85,8 @@ from multidetect.sim_teacher.fw_gimbal_control import (
 
 from multidetect.sim_teacher.horizon_stabilization import (  # noqa: E402
     BRIDGE_STABILIZE_ENV, BRIDGE_STABILIZE_LABEL, BridgeHorizonTarget,
-    HorizonStabilizer, HostHorizonLoop, bridge_pose_readback,
+    READBACK_DIAGNOSTICS_ENV, HorizonStabilizer, HostHorizonLoop, ReadbackFailure,
+    bridge_pose_readback,
 )
 from multidetect.sim_teacher.target_tracking import (  # noqa: E402
     WorldTarget, pointing_error_deg, track_cli_argv, unit, world_target_direction,
@@ -4380,6 +4381,72 @@ def _stabilization_command_settled(result, mode):
     return not result["horizon_degraded"]
 
 
+def _host_horizon_sample_failure(attitude, body, received, stamp, now_ms, attitude_age,
+                                 feedback, feedback_received, feedback_age, max_age_s):
+    if (attitude is None or feedback is None
+            or None in (received, stamp, now_ms, feedback_received)):
+        return ReadbackFailure.PACKET_MISSING
+    if _field(feedback, "failure_flags", 0) or not all(map(math.isfinite, body.values())):
+        return ReadbackFailure.PACKET_INVALID
+    if feedback_age > 500_000_000 or not 0 <= attitude_age <= max_age_s:
+        return ReadbackFailure.READBACK_STALE
+    return None
+
+
+def _horizon_preflight_readback(stabilizer, reader, status, result, *, bridge, yaw_correction_deg,
+                                diagnostic=None):
+    ready = result is not None if bridge else _stabilization_command_settled(result, stabilizer.mode)
+    if not ready:
+        if diagnostic is not None:
+            now = reader.state.vehicle_time_boot_ms
+            stamp = _field(status, "time_boot_ms", None)
+            diagnostic.update(reason=(ReadbackFailure.PACKET_MISSING if status is None
+                                      else ReadbackFailure.COMMAND_UNSETTLED), command_ready=False,
+                              vehicle_boot_ms=now, device_boot_ms=stamp,
+                              readback_age_ms=now - stamp if now is not None and stamp is not None else None)
+        return None
+
+    readback = _gimbal_readback(
+        reader, status, dict.fromkeys(("roll", "pitch", "yaw"), 0.0) if bridge else result["joint_deg"],
+        gazebo_body_joints=True, yaw_correction_deg=yaw_correction_deg, diagnostic=diagnostic,
+    )
+    errors = readback["error_deg"]
+    stamp = readback["time_boot_ms"] if bridge else _field(status, "time_boot_ms", None)
+    now = reader.state.vehicle_time_boot_ms
+    if bridge:
+        if stamp is not None and now is not None and 0 <= now - stamp <= 200:
+            if stabilizer.frame_horizon_degraded(now * 1_000_000, result) is not None:
+                # Preserve decoder rejection provenance if FK cannot run.
+                if diagnostic is not None and readback["actual_deg"] is None:
+                    diagnostic["reason"] = (ReadbackFailure.POSE_PAIRING_FAILED
+                                            if diagnostic.get("pose_pairing_failed")
+                                            else ReadbackFailure.PACKET_INVALID)
+                matched = bridge_pose_readback(stabilizer, result, readback, diagnostic=diagnostic)
+                if matched is not None:
+                    return matched
+            elif diagnostic is not None:
+                diagnostic["reason"] = ReadbackFailure.BRIDGE_STATUS_MISSING
+    elif (errors is not None and max(errors.values()) <= 2.0 and stamp is not None
+          and now is not None and 0 <= now - stamp <= 200):
+        return readback
+
+    if diagnostic is not None:
+        age = now - stamp if stamp is not None and now is not None else None
+        if status is None or age is None:
+            reason = ReadbackFailure.PACKET_MISSING
+        elif not 0 <= age <= 200:
+            reason = ReadbackFailure.READBACK_STALE
+        elif errors is None:
+            reason = (ReadbackFailure.POSE_PAIRING_FAILED if diagnostic.get("pose_pairing_failed")
+                      else ReadbackFailure.PACKET_INVALID)
+        else:
+            reason = ReadbackFailure.ERROR_OVER_LIMIT
+        diagnostic.setdefault("reason", reason)
+        diagnostic.update(command_ready=True, vehicle_boot_ms=now, device_boot_ms=stamp,
+                          readback_age_ms=age, joint_error_deg=errors)
+    return None
+
+
 def _is_terminal_action(action: Any) -> bool:
     """Return whether a policy action terminates the primitive sequence."""
     return str(getattr(action, "kind", "")) == "stop"
@@ -5299,18 +5366,25 @@ def _gimbal_readback_command_flags(gazebo_body_joints: bool) -> int:
 
 
 def _gimbal_readback(reader: Any, status: Any, target: Mapping[str, float], *,
-                     yaw_correction_deg: float = 0.0, gazebo_body_joints: bool = False) -> dict[str, Any]:
+                     yaw_correction_deg: float = 0.0, gazebo_body_joints: bool = False,
+                     diagnostic: dict[str, Any] | None = None) -> dict[str, Any]:
     # Match full vehicle attitude to the device measurement time, rather than
     # mixing an older IMU sample with the newest body tilt during transition.
     sample_at = getattr(reader, "attitude_at", None)
     stamp = _field(status, "time_boot_ms", None)
     attitude = (sample_at(stamp) if callable(sample_at) and isinstance(stamp, (int, float))
                 else reader.state.get("ATTITUDE"))
+    if diagnostic is not None:
+        pose_stamp = _field(attitude, "time_boot_ms", None)
+        diagnostic.update(pose_boot_ms=pose_stamp,
+                          pose_skew_ms=abs(pose_stamp - stamp)
+                          if isinstance(pose_stamp, (int, float)) and isinstance(stamp, (int, float)) else None)
     yaw = _field(attitude, "yaw", None)
     return attitude_readback(
         status, target, vehicle_yaw_deg=math.degrees(float(yaw)) if yaw is not None else None,
         vehicle_attitude=attitude if gazebo_body_joints else None,
         yaw_correction_deg=yaw_correction_deg, gazebo_body_joints=gazebo_body_joints,
+        diagnostic=diagnostic,
     )
 
 
@@ -7740,6 +7814,8 @@ def run_episode(
                        if plan.gimbal_bridge_stabilize else {}),
                 )
 
+                readback_diagnostics = os.environ.get(READBACK_DIAGNOSTICS_ENV) == "1"
+
                 def sample():
                     state = _snapshot_mavlink_state(mav_reader.state)
                     attitude = state.get("ATTITUDE")
@@ -7751,10 +7827,13 @@ def run_episode(
                         if None not in (received, stamp, now_ms)
                         else math.inf
                     )
+                    attitude_age = age
                     feedback, feedback_received = session.latest_attitude or (None, None)
+                    feedback_age = (time.monotonic_ns() - feedback_received
+                                    if feedback_received is not None else None)
                     if (
                         feedback_received is None
-                        or time.monotonic_ns() - feedback_received > 500_000_000
+                        or feedback_age > 500_000_000
                         or _field(feedback, "failure_flags", 0)
                     ):
                         age = math.inf
@@ -7769,7 +7848,26 @@ def run_episode(
                         # Body-frame rates (rad/s) for the track-pose preview; unused outside eval.
                         sample_tail += (tuple(float(_field(attitude, k, math.nan))
                                               for k in ("rollspeed", "pitchspeed", "yawspeed")),)
-                    return (body, time.monotonic() - age,
+                    sampled_at = time.monotonic()
+                    if readback_diagnostics:
+                        reason = _host_horizon_sample_failure(
+                            attitude, body, received, stamp, now_ms, attitude_age,
+                            feedback, feedback_received, feedback_age, horizon_stabilizer.max_age_s,
+                        )
+                        if reason is not None:
+                            horizon_loop.sample_failure = {
+                                "reason": reason, "check_monotonic_ns": round(sampled_at * 1e9),
+                                "thread_wake_delay_ms": horizon_loop.wake_delay_ms,
+                                "attitude_boot_ms": stamp, "vehicle_boot_ms": now_ms,
+                                "attitude_received_monotonic_ns": received,
+                                "attitude_age_ms": (attitude_age * 1000
+                                                    if math.isfinite(attitude_age) else None),
+                                "device_boot_ms": _field(feedback, "time_boot_ms", None),
+                                "device_received_monotonic_ns": feedback_received,
+                                "device_host_age_ms": feedback_age / 1e6 if feedback_age is not None else None,
+                                "device_failure_flags": _field(feedback, "failure_flags", None),
+                            }
+                    return (body, sampled_at - age,
                             now_ms / 1000 if now_ms is not None else None, *sample_tail)
 
                 def send_quaternion(q, flags=GIMBAL_MANAGER_FLAGS_YAW_IN_VEHICLE_FRAME):
@@ -7863,6 +7961,7 @@ def run_episode(
                     session=session,
                     record=recorder.record_mavlink,
                     detector_loop=detector_loop,
+                    readback_diagnostics=readback_diagnostics,
                 )
                 gimbal_send_gate.before_close = horizon_loop.close
                 horizon_loop.start()
@@ -7880,6 +7979,7 @@ def run_episode(
                        if plan.gimbal_eval_fw_legs else {}),
                     "host_hz": 50.0,
                     "requested_attitude_interval_us": attitude_interval_us,
+                    **({"readback_diagnostics": True} if readback_diagnostics else {}),
                     "max_age_s": 0.2,
                     "max_rate_deg_s": 180.0,
                     "transport_flags": (horizon_stabilizer.transport_flags
@@ -7891,50 +7991,48 @@ def run_episode(
                 # Settle before the first transition; startup slew is not a
                 # horizon-lock acceptance window. Only measured feedback admits it.
                 deadline = time.monotonic() + 30.0
-                while time.monotonic() < deadline:
-                    episode_watchdog.check()
-                    horizon_loop.check()
-                    result = horizon_stabilizer.last_result
-                    status, _ = session.latest_attitude or (None, -1)
-                    if plan.gimbal_bridge_stabilize and result is not None:
-                        readback = _gimbal_readback(
-                            mav_reader, status, dict.fromkeys(("roll", "pitch", "yaw"), 0.0),
-                            gazebo_body_joints=True,
+                rejects = [] if readback_diagnostics else None
+                poll_due_ns = None
+                try:
+                    while time.monotonic() < deadline:
+                        check_ns = time.monotonic_ns() if rejects is not None else None
+                        episode_watchdog.check()
+                        horizon_loop.check()
+                        result = horizon_stabilizer.last_result
+                        status, received_ns = session.latest_attitude or (None, None)
+                        diagnostic = None
+                        if rejects is not None:
+                            observed_ns = time.monotonic_ns()
+                            diagnostic = {
+                                "check_monotonic_ns": check_ns,
+                                "thread_wake_delay_ms": (max(0, check_ns - poll_due_ns) / 1e6
+                                                         if poll_due_ns is not None else None),
+                                "host_loop_wake_delay_ms": horizon_loop.wake_delay_ms,
+                                "device_received_monotonic_ns": received_ns,
+                                "device_host_age_ms": ((observed_ns - received_ns) / 1e6
+                                                       if received_ns is not None else None),
+                                "device_boot_ms": _field(status, "time_boot_ms", None),
+                            }
+                        readback = _horizon_preflight_readback(
+                            horizon_stabilizer, mav_reader, status, result, bridge=plan.gimbal_bridge_stabilize,
                             yaw_correction_deg=simulation_gimbal_yaw_correction_deg or 0.0,
+                            diagnostic=diagnostic,
                         )
-                        stamp = readback["time_boot_ms"]
-                        now = mav_reader.state.vehicle_time_boot_ms
-                        if (stamp is not None and now is not None and 0 <= now - stamp <= 200
-                                and horizon_stabilizer.frame_horizon_degraded(now * 1_000_000, result) is not None):
-                            readback = bridge_pose_readback(horizon_stabilizer, result, readback)
-                            if readback is not None:
-                                recorder.meta["horizon_stabilization"]["initial_readback"] = readback
-                                break
-                    elif not plan.gimbal_bridge_stabilize and _stabilization_command_settled(result, horizon_stabilizer.mode):
-                        readback = _gimbal_readback(
-                            mav_reader,
-                            status,
-                            result["joint_deg"],
-                            gazebo_body_joints=True,
-                            yaw_correction_deg=simulation_gimbal_yaw_correction_deg or 0.0,
-                        )
-                        errors = readback["error_deg"]
-                        stamp = _field(status, "time_boot_ms", None)
-                        now = mav_reader.state.vehicle_time_boot_ms
-                        if (
-                            errors is not None
-                            and max(errors.values()) <= 2.0
-                            and stamp is not None
-                            and now is not None
-                            and 0 <= now - stamp <= 200
-                        ):
+                        if readback is not None:
                             recorder.meta["horizon_stabilization"]["initial_readback"] = readback
                             break
-                    time.sleep(0.02)
-                else:
-                    raise RuntimeError(
-                        f"{horizon_stabilizer.source} horizon stabilization did not settle with fresh readback"
-                    )
+                        if rejects is not None:
+                            rejects.append(diagnostic)
+                            poll_due_ns = time.monotonic_ns() + 20_000_000
+                        time.sleep(0.02)
+                    else:
+                        raise RuntimeError(
+                            f"{horizon_stabilizer.source} horizon stabilization did not settle with fresh readback"
+                        )
+                finally:
+                    if rejects is not None:
+                        for diagnostic in rejects:
+                            horizon_loop.record_readback_failure("preflight", diagnostic)
 
             def _video_tick(action_index: int, flight_stage: str, *, wall_due_s=None):
                 nonlocal next_video_sim_ns, next_video_request_s

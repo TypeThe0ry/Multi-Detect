@@ -148,8 +148,13 @@ def test_eval_lanes_exclude_duplicates_world_and_serial_flights(tmp_path):
         pass
 
 
-def test_eval_lane_launch_and_worker_use_separate_status_slot_and_lease(tmp_path, monkeypatch):
+@pytest.mark.parametrize("diagnostics", [False, True])
+def test_eval_lane_launch_and_worker_use_separate_status_slot_and_lease(tmp_path, monkeypatch, diagnostics):
     lane = "b"
+    if diagnostics:
+        monkeypatch.setenv(collect.READBACK_DIAGNOSTICS_ENV, "1")
+    else:
+        monkeypatch.delenv(collect.READBACK_DIAGNOSTICS_ENV, raising=False)
     monkeypatch.setattr(collect.resume, "LOCK", tmp_path / "flight.lock")
     monkeypatch.setattr(collect, "EVAL_OUTPUT", tmp_path)
     monkeypatch.setattr(collect, "eval_config", lambda **_: {"gimbal_eval": True})
@@ -171,6 +176,7 @@ def test_eval_lane_launch_and_worker_use_separate_status_slot_and_lease(tmp_path
     def launch(command):
         assert command[0] == "systemd-run"
         assert command[command.index("--unit") + 1] == "md-x1-gimbal-eval-b.service"
+        assert (f"--setenv={collect.READBACK_DIAGNOSTICS_ENV}=1" in command) is diagnostics
         assert command[-6:] == ["--gimbal-eval", "--lane", lane, "run", "--image-id", IMAGE]
         return "started"
 

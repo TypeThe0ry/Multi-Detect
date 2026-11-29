@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from scripts.realworld import x1_gpu  # noqa: E402
 from scripts.realworld import x1_resume as resume  # noqa: E402
 from scripts.realworld import x1_scenario_class as policy  # noqa: E402
 from scripts.realworld.x1_lock import flight_lane  # noqa: E402
+from multidetect.sim_teacher.horizon_stabilization import READBACK_DIAGNOSTICS_ENV  # noqa: E402
 
 MANIFEST = ROOT / "configs/simulation/x1-worlds.json"
 VARIANT_MANIFEST = MANIFEST.with_name("x1-variants.json")
@@ -426,6 +428,8 @@ def main(argv=None):
             print(resume.read_cmd(["systemd-run", "--unit", unit, "--collect", "--working-directory", str(ROOT),
                                    "--property", f"RequiresMountsFor={resume.NAS}",
                                    "--property", "KillMode=control-group", "--setenv", "PYTHONDONTWRITEBYTECODE=1",
+                                   *([f"--setenv={READBACK_DIAGNOSTICS_ENV}=1"]
+                                     if os.environ.get(READBACK_DIAGNOSTICS_ENV) == "1" else []),
                                    *(f"--setenv=MULTIDETECT_X1_{name}={config[key]}"
                                      for key, name in (("track_preview_s", "TRACK_PREVIEW_S"),
                                                        ("track_preview_max_deg", "TRACK_PREVIEW_MAX_DEG"))
