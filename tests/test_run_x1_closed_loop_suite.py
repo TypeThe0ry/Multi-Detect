@@ -527,3 +527,11 @@ def test_corridor_pass_requires_proved_cruise_continues_and_every_fw_passage():
     assert checks["expected_receipt"] and not checks["repeated_fw_continue_admitted"]
     result["flight"]["waypoints_reached"].remove("w_2")
     assert not suite.check_flight(case, result, trace)[0]["all_fw_legs_reached"]
+
+
+def test_horizon_stabilization_miss_before_takeoff_is_retried():
+    from scripts import run_x1_closed_loop_suite as suite
+
+    log = "RuntimeError: gazebo horizon stabilization did not settle with fresh readback"
+    assert suite.retryable({"flight": {}, "validator": {}}, log)
+    assert not suite.retryable({"flight": {}, "validator": {}}, "RuntimeError: something else")
