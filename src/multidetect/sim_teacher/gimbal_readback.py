@@ -32,6 +32,7 @@ def attitude_readback(
     status: Any, target: Mapping[str, float], *,
     vehicle_attitude: Any = None, vehicle_yaw_deg: float | None = None,
     yaw_correction_deg: float = 0.0, gazebo_body_joints: bool = False,
+    diagnostic: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return raw evidence and a comparison in one command reference frame.
 
@@ -51,6 +52,7 @@ def attitude_readback(
         "euler_order": "ZXY" if gazebo_body_joints else "ZYX",
         "pitch_convention": "positive up",
     }
+    pairing = False
     try:
         flags = int(_field(status, "flags", 0) or 0)
         if flags & YAW_IN_VEHICLE_FRAME and flags & YAW_IN_EARTH_FRAME:
@@ -77,9 +79,11 @@ def attitude_readback(
             raise ValueError("invalid yaw correction")
         body = None
         if vehicle_attitude is not None:
+            pairing = True
             body = {axis: float(_field(vehicle_attitude, axis)) for axis in ("roll", "pitch", "yaw")}
             if not all(math.isfinite(v) for v in body.values()):
                 raise ValueError("invalid vehicle attitude")
+            pairing = False
             vehicle_yaw_deg = math.degrees(body["yaw"])
             result["vehicle_attitude_deg"] = {axis: math.degrees(v) for axis, v in body.items()}
             result["vehicle_attitude_time_boot_ms"] = _field(vehicle_attitude, "time_boot_ms")
@@ -91,6 +95,7 @@ def attitude_readback(
         if gazebo_body_joints:
             if earth:
                 if body is None:
+                    pairing = True
                     raise ValueError("earth to body readback requires full vehicle attitude")
                 body_rotation = rpy_rotation(**{axis + "_rad": value for axis, value in body.items()})
                 rotation = _mat_mul(_mat_transpose(body_rotation), rotation)
@@ -117,4 +122,6 @@ def attitude_readback(
         result.update(actual_deg=actual, error_deg=errors)
     except (TypeError, ValueError, OverflowError) as exc:
         result["readback_error"] = str(exc)
+        if diagnostic is not None:
+            diagnostic.update(pose_pairing_failed=pairing, readback_error=str(exc))
     return result

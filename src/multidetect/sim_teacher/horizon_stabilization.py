@@ -14,6 +14,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Mapping
+from enum import Enum
 
 from multidetect.camera_mount import _mat_mul, _mat_transpose, rpy_rotation
 from .target_tracking import (
@@ -26,6 +27,18 @@ C11_LIMITS = {"roll": (-45.0, 45.0), "pitch": (-135.0, 45.0), "yaw": (-360.0, 36
 LOG = logging.getLogger(__name__)
 BRIDGE_STABILIZE_ENV = "MULTIDETECT_GIMBAL_BRIDGE_STABILIZE"
 BRIDGE_STABILIZE_LABEL = "org.multidetect.gimbal-bridge-stabilize"
+READBACK_DIAGNOSTICS_ENV = "MULTIDETECT_X1_GIMBAL_READBACK_DIAGNOSTICS"
+READBACK_FAILURE_MESSAGE = "host_horizon_readback_failure"
+
+
+class ReadbackFailure(str, Enum):
+    PACKET_MISSING = "packet_missing"
+    PACKET_INVALID = "packet_invalid"
+    READBACK_STALE = "readback_stale"
+    POSE_PAIRING_FAILED = "pose_pairing_failed"
+    ERROR_OVER_LIMIT = "error_over_limit"
+    COMMAND_UNSETTLED = "command_unsettled"
+    BRIDGE_STATUS_MISSING = "bridge_status_missing"
 
 
 def wrap_deg(value):
@@ -860,11 +873,14 @@ class BridgeHorizonTarget(HorizonStabilizer):
         return result
 
 
-def bridge_pose_readback(stabilizer, result, readback):
+def bridge_pose_readback(stabilizer, result, readback, *, diagnostic=None):
     """Require fresh measured pose before flight; compare by forward kinematics."""
     actual = readback.get("actual_deg")
     body = readback.get("vehicle_attitude_deg")
     if actual is None or body is None:
+        if diagnostic is not None:
+            diagnostic.setdefault("reason", ReadbackFailure.POSE_PAIRING_FAILED if body is None
+                                  else ReadbackFailure.PACKET_INVALID)
         return None
     measured = _mat_mul(rotation_deg(body), c11_rotation_deg(actual))
     mode = result["mode"]
@@ -878,6 +894,8 @@ def bridge_pose_readback(stabilizer, result, readback):
         trace = sum(a * b for a, b in zip(desired, measured, strict=True))
         error = math.degrees(math.acos(max(-1., min(1., (trace - 1.) / 2.))))
     if error > 2.0:
+        if diagnostic is not None:
+            diagnostic.update(reason=ReadbackFailure.ERROR_OVER_LIMIT, pose_error_deg=error)
         return None
     return {**readback, "comparison_frame": "earth_NED", "joint_readback_deg": actual,
             "actual_deg": earth_angles_deg(measured), "target_deg": earth_angles_deg(desired),
@@ -894,7 +912,7 @@ class HostHorizonLoop:
 
     def __init__(
         self, stabilizer, sample, send, *, session=None, record=None, clock=time.monotonic,
-        detector_loop=None
+        detector_loop=None, readback_diagnostics=False,
     ):
         self.stabilizer, self.sample, self.send = stabilizer, sample, send
         self.detector_loop = detector_loop
@@ -908,6 +926,19 @@ class HostHorizonLoop:
         self._pending_lock = False
         # First confirmed bridge send in the current uninterrupted lock run.
         self.lock_dispatch = None
+        self.readback_diagnostics = readback_diagnostics
+        self.wake_delay_ms = None
+        self.sample_failure = None
+
+    def record_readback_failure(self, stage, diagnostic):
+        if self.record is None:
+            return
+        try:
+            self.record({"message_type": READBACK_FAILURE_MESSAGE, "stage": stage,
+                         "source": self.stabilizer.source, **diagnostic})
+        except OSError:
+            # Diagnostic I/O must not become a transport or arming failure.
+            LOG.debug("Could not record horizon readback diagnostic", exc_info=True)
 
     def step(self):
         if self.session is not None:
@@ -967,14 +998,25 @@ class HostHorizonLoop:
 
     def start(self):
         def run():
+            due = None
             while not self.stop_event.is_set():
                 started = self.clock()
+                if self.readback_diagnostics:
+                    self.wake_delay_ms = None if due is None else max(0., (started - due) * 1000)
                 try:
                     self.step()
                 except Exception as exc:
                     self.error = exc
                     return
-                self.stop_event.wait(max(0, 0.02 - (self.clock() - started)))
+                finally:
+                    if self.sample_failure is not None:
+                        self.record_readback_failure("host_sample", self.sample_failure)
+                        self.sample_failure = None
+                now = self.clock()
+                wait = max(0, 0.02 - (now - started))
+                if self.readback_diagnostics:
+                    due = now + wait
+                self.stop_event.wait(wait)
 
         self.thread = threading.Thread(target=run, name="c11-horizon", daemon=False)
         self.thread.start()
