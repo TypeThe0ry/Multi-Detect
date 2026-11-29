@@ -1,0 +1,494 @@
+"""Pure X1 SITL predicates. Results neither authorize nor dispatch any action.
+
+The caller must validate provenance, freshness, units, and same-frame/suffix
+binding. Inputs describe complete candidates through controlled touchdown;
+never use legacy conservative planning costs as optimistic demand bounds.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from fractions import Fraction
+from math import inf, isfinite, nextafter
+from sys import float_info
+
+
+class Action(str, Enum):
+    CONTINUE = "continue"
+    RETASK = "retask"
+    RETURN = "return"
+    HOLD = "loiter"
+    LAND_NOW = "land-now"
+
+
+class Reachability(str, Enum):
+    PROVEN_REACHABLE = "proven_reachable"
+    PROVEN_UNREACHABLE = "proven_unreachable"
+    UNKNOWN = "unknown"
+
+
+class Clearance(str, Enum):
+    CLEAR = "clear"
+    COLLISION = "collision"
+    UNKNOWN = "unknown"
+
+
+class Level(str, Enum):
+    HARD = "hard"
+    RELAX = "relax"
+    KEEP = "keep"
+    AUDIT = "audit"
+
+
+class Code(str, Enum):
+    ENERGY_UNREACHABLE = "mf_proven_unreachable_energy"
+    TIME_UNREACHABLE = "mf_proven_unreachable_time"
+    IMMEDIATE_LANDING_REQUIRED = "mf_immediate_landing_required"
+    TERRAIN_COLLISION = "mf_terrain_collision_proven"
+    OBSTACLE_COLLISION = "mf_obstacle_collision_proven"
+    EMERGENCY_ACTION_UNAVAILABLE = "emergency_action_unavailable"
+    EMERGENCY_SUCCESS_UNPROVEN = "mf_emergency_success_unproven"
+    UNBOUND_PROOF = "mf_unbound_proof"
+    CONTROL_INTERLOCK = "mf_control_interlock"
+    AUTHORIZATION = "mf_authorization_required"
+    ACTION_INTERLOCK = "mf_action_interlock"
+    CONTINUE_NOT_INSTALLED = "mf_continue_not_installed"
+    INVALID_EVIDENCE = "mf_invalid_evidence"
+    ENERGY_UNKNOWN = "mf_energy_unknown"
+    TIME_UNKNOWN = "mf_time_unknown"
+    TERRAIN_UNKNOWN = "mf_terrain_unknown"
+    OBSTACLE_UNKNOWN = "mf_obstacle_unknown"
+    LANDING_SURVEY_UNKNOWN = "mf_landing_survey_unknown"
+    SOFT_AGL = "mf_soft_agl"
+    ENERGY_RESERVE = "mf_energy_reserve_shortfall"
+    TIME_RESERVE = "mf_time_reserve_shortfall"
+    PLAN_LATE = "mf_plan_late"
+
+
+class Quality(str, Enum):
+    VERIFIED = "verified"
+    MISSING = "missing"
+    INVALID = "invalid"  # E.g. stale, counter rollback, corrupt, or inconsistent.
+
+
+@dataclass(frozen=True, slots=True)
+class Policy:
+    """Explicit set of named gaps allowed on an installed, bound continue."""
+
+    continue_gaps: frozenset[Code] = frozenset()
+
+    def __post_init__(self) -> None:
+        gaps = frozenset(self.continue_gaps)
+        allowed = {
+            Code.ENERGY_UNKNOWN, Code.TIME_UNKNOWN, Code.TERRAIN_UNKNOWN,
+            Code.OBSTACLE_UNKNOWN, Code.LANDING_SURVEY_UNKNOWN, Code.SOFT_AGL,
+        }
+        if any(not isinstance(code, Code) or code not in allowed for code in gaps):
+            raise ValueError("continue_gaps must contain named relaxable Code values")
+        object.__setattr__(self, "continue_gaps", gaps)
+
+
+@dataclass(frozen=True, slots=True)
+class Bounds:
+    lower: float | None
+    upper: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class Battery:
+    remaining_wh: float | None
+    absolute_error_wh: float | None
+    capacity_wh: float | None
+    independent_remaining_wh: Bounds | None = None
+    quality: Quality = Quality.VERIFIED
+
+
+@dataclass(frozen=True, slots=True)
+class HardClock:
+    """One verified clock domain. A plan budget is never supplied here."""
+
+    now_s: Bounds
+    deadline_s: Bounds
+    quality: Quality = Quality.VERIFIED
+
+
+@dataclass(frozen=True, slots=True)
+class Resources:
+    demand_wh: Bounds
+    duration_s: Bounds
+    battery: Battery | None = None
+    hard_clock: HardClock | None = None
+    energy_reserve_wh: float = 0.0
+    time_reserve_s: float = 0.0
+    plan_remaining_s: Bounds | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TerrainSlice:
+    altitude_m: Bounds
+    dem_m: Bounds  # [inf_H(DEM - error), sup_H(DEM + error)] in the same datum.
+    unavoidable: bool = False
+    authorized_terminal_contact: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Environment:
+    terrain_slices: tuple[TerrainSlice, ...] = ()
+    terrain_complete: bool = False
+    # Caller has proved an unavoidable entity intersection for COLLISION;
+    # a bounding-box overlap or incomplete obstacle coverage is UNKNOWN.
+    obstacle: Clearance = Clearance.UNKNOWN
+    landing_survey_verified: bool = False
+    check_soft_agl: bool = False
+    soft_agl_margin_m: float | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "terrain_slices", tuple(self.terrain_slices))
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryCandidate:
+    touchdown_s: Bounds
+    demand_wh: Bounds
+    energy_necessary_for_control: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DelayWindow:
+    wait_lower_s: float
+    fastest_touchdown_lower_s: float
+    covers_all_delays: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ImmediateLanding:
+    applicable: bool  # Includes trusted MC mode, ownership, and executable primitive.
+    qualified_pad: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Emergency:
+    sustainable_flight_s: Bounds
+    uncontrolled_contact_proven: bool = False
+    recovery_set_complete: bool = False
+    alternatives: tuple[RecoveryCandidate, ...] = ()
+    delay: DelayWindow | None = None
+    immediate: ImmediateLanding | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "alternatives", tuple(self.alternatives))
+
+
+@dataclass(frozen=True, slots=True)
+class Evidence:
+    action: Action
+    resources: Resources
+    environment: Environment
+    proof_bound: bool = False
+    control_verified: bool = False
+    authorized: bool = False
+    action_valid: bool = False
+    installed_continue: bool = False
+    emergency: Emergency | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Reason:
+    level: Level
+    code: Code
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    reasons: tuple[Reason, ...]
+    energy: Reachability = Reachability.UNKNOWN
+    time: Reachability = Reachability.UNKNOWN
+    terrain: Clearance = Clearance.UNKNOWN
+    obstacle: Clearance = Clearance.UNKNOWN
+    available_wh: Bounds | None = None
+    available_time_s: Bounds | None = None
+    energy_reserve_slack_wh: float | None = None
+    time_reserve_slack_s: float | None = None
+
+    @property
+    def passes(self) -> bool:
+        return not any(reason.level in (Level.HARD, Level.KEEP) for reason in self.reasons)
+
+    @property
+    def resources_reachable(self) -> bool:
+        return self.energy is self.time is Reachability.PROVEN_REACHABLE
+
+
+def _finite(value: float | None) -> bool:
+    return type(value) in (int, float) and -float_info.max <= value <= float_info.max
+
+
+def _quality(value: float | None, *, signed: bool = False) -> Quality:
+    if value is None:
+        return Quality.MISSING
+    return Quality.VERIFIED if _finite(value) and (signed or value >= 0) else Quality.INVALID
+
+
+def _combine(*parts: Quality) -> Quality:
+    if Quality.INVALID in parts:
+        return Quality.INVALID
+    return Quality.MISSING if Quality.MISSING in parts else Quality.VERIFIED
+
+
+def _bounds(value: Bounds, *, signed: bool = False) -> Quality:
+    quality = _combine(_quality(value.lower, signed=signed), _quality(value.upper, signed=signed))
+    if quality is Quality.VERIFIED and value.lower > value.upper:
+        return Quality.INVALID
+    return quality
+
+
+def _rounded(value: Fraction, direction: float) -> float:
+    """Round derived endpoints outward so arithmetic cannot manufacture proof."""
+    rounded = float(value)
+    if (direction == -inf and rounded > value) or (direction == inf and rounded < value):
+        return nextafter(rounded, direction)
+    return rounded
+
+
+def _battery_bounds(battery: Battery | None) -> tuple[Bounds | None, Quality]:
+    if battery is None:
+        return None, Quality.MISSING
+    independent = battery.independent_remaining_wh
+    quality = _combine(
+        battery.quality, _quality(battery.remaining_wh), _quality(battery.absolute_error_wh),
+        _quality(battery.capacity_wh),
+        _bounds(independent) if independent is not None else Quality.VERIFIED,
+    )
+    if quality is not Quality.VERIFIED:
+        return None, quality
+    r = Fraction(battery.remaining_wh)
+    e = Fraction(battery.absolute_error_wh)
+    cap = Fraction(battery.capacity_wh)
+    low, high = max(0, min(cap, r - e)), max(0, min(cap, r + e))
+    if independent is not None:
+        low, high = max(low, independent.lower), min(high, independent.upper)
+    if low > high:
+        return None, Quality.INVALID
+    return Bounds(_rounded(low, -inf), _rounded(high, inf)), quality
+
+
+def _time_bounds(clock: HardClock | None) -> tuple[Bounds | None, Quality]:
+    if clock is None:
+        return None, Quality.MISSING
+    quality = _combine(clock.quality, _bounds(clock.now_s), _bounds(clock.deadline_s))
+    if quality is not Quality.VERIFIED:
+        return None, quality
+    low = max(0, Fraction(clock.deadline_s.lower) - Fraction(clock.now_s.upper))
+    high = max(0, Fraction(clock.deadline_s.upper) - Fraction(clock.now_s.lower))
+    return Bounds(_rounded(low, -inf), _rounded(high, inf)), quality
+
+
+def _reach(demand: Bounds, available: Bounds | None) -> Reachability:
+    if (
+        available is None or _bounds(available) is not Quality.VERIFIED
+        or _bounds(demand) is not Quality.VERIFIED
+    ):
+        return Reachability.UNKNOWN
+    if demand.lower > available.upper:
+        return Reachability.PROVEN_UNREACHABLE
+    if demand.upper <= available.lower:
+        return Reachability.PROVEN_REACHABLE
+    return Reachability.UNKNOWN
+
+
+def _slack(demand: Bounds, available: Bounds | None, reserve: float) -> float | None:
+    if available is None or _bounds(demand) is not Quality.VERIFIED:
+        return None
+    # Saturation is not evidence. Keep unrepresentable audit values absent.
+    value = available.lower - demand.upper - reserve
+    return value if isfinite(value) else None
+
+
+def _terrain(environment: Environment) -> tuple[Clearance, bool]:
+    clear = environment.terrain_complete is True and bool(environment.terrain_slices)
+    collision = invalid = False
+    for index, section in enumerate(environment.terrain_slices):
+        quality = _combine(
+            _bounds(section.altitude_m, signed=True), _bounds(section.dem_m, signed=True)
+        )
+        if quality is not Quality.VERIFIED:
+            invalid |= quality is Quality.INVALID
+            clear = False
+        elif not (section.authorized_terminal_contact is True
+                  and index == len(environment.terrain_slices) - 1):
+            collision |= (
+                section.unavoidable is True and section.altitude_m.upper <= section.dem_m.lower
+            )
+            clear &= section.altitude_m.lower > section.dem_m.upper
+    result = Clearance.COLLISION if collision else Clearance.CLEAR if clear else Clearance.UNKNOWN
+    return result, invalid
+
+
+def _emergency_required(emergency: Emergency, available_wh: Bounds | None) -> bool:
+    if emergency.uncontrolled_contact_proven is not True:
+        return False
+    flight = emergency.sustainable_flight_s
+    timed = _bounds(flight) is not Quality.INVALID and flight.upper is not None
+
+    def impossible(q: RecoveryCandidate) -> bool:
+        return (
+            timed and _bounds(q.touchdown_s) is not Quality.INVALID
+            and q.touchdown_s.lower is not None and q.touchdown_s.lower > flight.upper
+        ) or (
+            q.energy_necessary_for_control is True
+            and _reach(q.demand_wh, available_wh) is Reachability.PROVEN_UNREACHABLE
+        )
+
+    delay = emergency.delay
+    if (
+        timed and delay is not None and delay.covers_all_delays is True
+        and _quality(delay.wait_lower_s) is Quality.VERIFIED
+        and _quality(delay.fastest_touchdown_lower_s) is Quality.VERIFIED
+        and Fraction(delay.wait_lower_s) + Fraction(delay.fastest_touchdown_lower_s) > flight.upper
+    ):
+        return True
+    return (
+        emergency.recovery_set_complete is True and bool(emergency.alternatives)
+        and all(impossible(q) for q in emergency.alternatives)
+    )
+
+
+def _invalid_emergency(emergency: Emergency) -> bool:
+    delay = emergency.delay
+    return Quality.INVALID in (
+        _bounds(emergency.sustainable_flight_s),
+        *(_bounds(q.touchdown_s) for q in emergency.alternatives),
+        *(_bounds(q.demand_wh) for q in emergency.alternatives),
+    ) or (
+        delay is not None and Quality.INVALID in (
+            _quality(delay.wait_lower_s), _quality(delay.fastest_touchdown_lower_s)
+        )
+    )
+
+
+def evaluate(policy: Policy, evidence: Evidence) -> Decision:
+    """Collect independent findings, in HARD, KEEP, RELAX, then audit order."""
+    if not isinstance(policy, Policy):
+        raise TypeError("an explicit Policy is required")
+    prerequisite_failures = tuple(
+        Reason(Level.KEEP, code)
+        for established, code in (
+            (evidence.proof_bound, Code.UNBOUND_PROOF),
+            (evidence.control_verified, Code.CONTROL_INTERLOCK),
+            (evidence.authorized, Code.AUTHORIZATION),
+            (evidence.action_valid and isinstance(evidence.action, Action), Code.ACTION_INTERLOCK),
+            (evidence.action is not Action.CONTINUE or evidence.installed_continue,
+             Code.CONTINUE_NOT_INSTALLED),
+        )
+        if established is not True
+    )
+    if prerequisite_failures:
+        return Decision(prerequisite_failures)
+
+    reasons: list[Reason] = []
+
+    def record(level: Level, code: Code) -> None:
+        reason = Reason(level, code)
+        if reason not in reasons:
+            reasons.append(reason)
+
+    def gap(code: Code) -> None:
+        level = Level.KEEP
+        if evidence.action is Action.CONTINUE and code in policy.continue_gaps:
+            level = Level.RELAX
+        record(level, code)
+
+    resources, environment = evidence.resources, evidence.environment
+    available_wh, battery_quality = _battery_bounds(resources.battery)
+    available_time, clock_quality = _time_bounds(resources.hard_clock)
+    energy = _reach(resources.demand_wh, available_wh)
+    time = _reach(resources.duration_s, available_time)
+    terrain, bad_terrain = _terrain(environment)
+    obstacle = environment.obstacle
+    if not isinstance(obstacle, Clearance):
+        obstacle = Clearance.UNKNOWN
+        record(Level.KEEP, Code.INVALID_EVIDENCE)
+    for state, quality, hard, unknown in (
+        (energy, _combine(battery_quality, _bounds(resources.demand_wh)),
+         Code.ENERGY_UNREACHABLE, Code.ENERGY_UNKNOWN),
+        (time, _combine(clock_quality, _bounds(resources.duration_s)),
+         Code.TIME_UNREACHABLE, Code.TIME_UNKNOWN),
+    ):
+        if state is Reachability.PROVEN_UNREACHABLE:
+            record(Level.HARD, hard)
+        elif quality is Quality.INVALID:
+            record(Level.KEEP, Code.INVALID_EVIDENCE)
+        elif state is Reachability.UNKNOWN:
+            gap(unknown)
+
+    if bad_terrain:
+        record(Level.KEEP, Code.INVALID_EVIDENCE)
+    if terrain is Clearance.COLLISION:
+        record(Level.HARD, Code.TERRAIN_COLLISION)
+    elif terrain is Clearance.UNKNOWN and not bad_terrain:
+        gap(Code.TERRAIN_UNKNOWN)
+    if obstacle is Clearance.COLLISION:
+        record(Level.HARD, Code.OBSTACLE_COLLISION)
+    elif obstacle is Clearance.UNKNOWN:
+        gap(Code.OBSTACLE_UNKNOWN)
+    if environment.landing_survey_verified is not True:
+        gap(Code.LANDING_SURVEY_UNKNOWN)
+    if environment.check_soft_agl:
+        margin = environment.soft_agl_margin_m
+        quality = _quality(margin, signed=True)
+        if quality is Quality.INVALID:
+            record(Level.KEEP, Code.INVALID_EVIDENCE)
+        elif quality is Quality.MISSING or margin < 0:
+            gap(Code.SOFT_AGL)
+
+    emergency = evidence.emergency
+    if emergency is not None and _invalid_emergency(emergency):
+        record(Level.KEEP, Code.INVALID_EVIDENCE)
+    immediate = emergency.immediate if emergency is not None else None
+    applicable = (
+        immediate is not None and immediate.applicable is True and immediate.qualified_pad is True
+    )
+    if evidence.action is Action.LAND_NOW:
+        if not applicable:
+            record(Level.KEEP, Code.EMERGENCY_ACTION_UNAVAILABLE)
+        else:
+            flight = emergency.sustainable_flight_s
+            if (
+                energy is not Reachability.PROVEN_REACHABLE
+                or _bounds(flight) is Quality.INVALID or flight.lower is None
+                or _bounds(resources.duration_s) is not Quality.VERIFIED
+                or resources.duration_s.upper > flight.lower
+            ):
+                record(Level.KEEP, Code.EMERGENCY_SUCCESS_UNPROVEN)
+    elif emergency is not None and _emergency_required(emergency, available_wh):
+        record(Level.HARD, Code.IMMEDIATE_LANDING_REQUIRED)
+        if not applicable:
+            record(Level.AUDIT, Code.EMERGENCY_ACTION_UNAVAILABLE)
+
+    slacks = []
+    for demand, available, reserve, state, code in (
+        (resources.demand_wh, available_wh, resources.energy_reserve_wh,
+         energy, Code.ENERGY_RESERVE),
+        (resources.duration_s, available_time, resources.time_reserve_s, time, Code.TIME_RESERVE),
+    ):
+        slack = None
+        if _quality(reserve) is not Quality.VERIFIED:
+            record(Level.KEEP, Code.INVALID_EVIDENCE)
+        else:
+            slack = _slack(demand, available, reserve)
+            if slack is not None and slack < 0 and state is Reachability.PROVEN_REACHABLE:
+                both_reachable = energy is time is Reachability.PROVEN_REACHABLE
+                level = Level.RELAX if both_reachable else Level.AUDIT
+                record(level, code)
+        slacks.append(slack)
+
+    plan = resources.plan_remaining_s
+    if plan is not None:
+        if _bounds(plan) is Quality.INVALID:
+            record(Level.KEEP, Code.INVALID_EVIDENCE)
+        elif _reach(resources.duration_s, plan) is Reachability.PROVEN_UNREACHABLE:
+            record(Level.AUDIT, Code.PLAN_LATE)
+
+    ordered = tuple(reason for level in Level for reason in reasons if reason.level is level)
+    return Decision(ordered, energy, time, terrain, obstacle, available_wh, available_time, *slacks)
