@@ -18,7 +18,7 @@
 {"schema":"x1.contingency.tool.v1","tool":"battery_status","ok":false,"data":null,"source":"battery_bounded_energy","age_ms":null,"error":"bounded_energy_unavailable"}
 ```
 
-生产 live runner 的 `PerceptionSources.battery` 现在提供有界读数，载荷形态与训练侧一致：只取请求时新鲜的 `BATTERY_STATUS`（`id=0` 且 `0<=battery_remaining<=100`），`remaining_wh = pct/100 × budget.battery_capacity_wh`，`absolute_error_wh = x1_live_evidence.battery.soc_error_pct/100 × capacity + consumption_error_wh`，保守下界即 `remaining_wh − absolute_error_wh`。载荷只含 `percent/remaining_wh/absolute_error_wh`，不含 `reserve_wh`。缺测、越界或缺少任一边界时保持 `ok=false/data=null/error=bounded_energy_unavailable`；超过工具新鲜度阈值（1000 ms）时保持 `stale_observation`。该来源只补证据，不改变执行器、veto 或证明代码。
+生产 live runner 的 `PerceptionSources.battery_from_snapshot` 读取该决策请求冻结的 MAVLink `battery.pct` 和 `battery.age_ms`。工具用 `state.t_ms − battery.age_ms` 恢复原始采样时刻，不会用后续遥测替换该读数。`remaining_wh = pct/100 × budget.battery_capacity_wh`；`absolute_error_wh = x1_live_evidence.battery.soc_error_pct/100 × capacity + consumption_error_wh`。从名义值减去或加上误差分别得到保守下界或上界。`max_voltage_v` 是任务包电池界的完整性检查项，Wh 换算不使用电压。训练和 live 载荷均为 `percent/remaining_wh/absolute_error_wh`。缺测、越界或缺少电池界时返回 `ok=false/data=null/error=bounded_energy_unavailable`；超过工具新鲜度阈值（1000 ms）时返回 `stale_observation`。
 
 ## 采样与验收
 

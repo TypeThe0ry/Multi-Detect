@@ -494,37 +494,41 @@ def load_assumed_sim(path, *, package, site, collector_plan, faults, site_bounds
                                 assumed_sim_corridor=bounds), assumed_bounds, state
 
 
-def bounded_battery_reading(package, row):
-    """Return the training-side bounded energy payload for one MAVLink sample.
+def bounded_battery_reading(package, snapshot):
+    """Derive the training-side bounded energy payload from the ticket snapshot.
 
     ``remaining_wh`` is the nominal SOC conversion. ``absolute_error_wh`` is a
     conservative additive bound: the SOC error in percentage points times the
-    capacity, plus the consumption error already expressed in Wh. The lower
-    bound is therefore ``remaining_wh - absolute_error_wh``. Missing rows,
-    out-of-range SOC, or incomplete bounds return ``None`` so the tool stays
-    fail-closed as ``bounded_energy_unavailable``.
+    capacity, plus the consumption error already expressed in Wh. Subtract or
+    add that bound for the lower or upper bound, respectively. Preserve the
+    MAVLink capture time so ToolRunner can reject an expired observation.
     """
-    if not isinstance(row, dict):
+    telemetry = snapshot.get("telemetry")
+    sample = telemetry.get("battery") if isinstance(telemetry, dict) else None
+    if not isinstance(sample, dict) or sample.get("source") != "mavlink":
         return None
-    pct, received_ns = row.get("battery_remaining"), row.get("receive_monotonic_ns")
-    if (row.get("id") != 0 or type(pct) is not int or not 0 <= pct <= 100
-            or type(received_ns) is not int or received_ns < 0):
+    pct, age, snapshot_ms = sample.get("pct"), sample.get("age_ms"), snapshot.get("t_ms")
+    if (type(pct) is not int or not 0 <= pct <= 100
+            or type(age) is not int or type(snapshot_ms) is not int or not 0 <= age <= snapshot_ms):
         return None
     document = package.document
     budget = document.get("budget")
     evidence = document.get("x1_live_evidence")
     battery = evidence.get("battery") if isinstance(evidence, dict) else None
     capacity = budget.get("battery_capacity_wh") if isinstance(budget, dict) else None
-    soc_error = battery.get("soc_error_pct") if isinstance(battery, dict) else None
-    consumption_error = battery.get("consumption_error_wh") if isinstance(battery, dict) else None
+    if not isinstance(battery, dict):
+        return None
+    voltage = battery.get("max_voltage_v")
+    soc_error = battery.get("soc_error_pct")
+    consumption_error = battery.get("consumption_error_wh")
     if any(
         type(value) not in (int, float) or not math.isfinite(value) or value < 0
-        for value in (capacity, soc_error, consumption_error)
-    ) or capacity <= 0:
+        for value in (capacity, voltage, soc_error, consumption_error)
+    ) or capacity <= 0 or voltage <= 0:
         return None
     remaining_wh = pct / 100.0 * capacity
     absolute_error_wh = soc_error / 100.0 * capacity + consumption_error
-    stamp = received_ns // 1_000_000
+    stamp = snapshot_ms - age
     return BatteryReading(float(pct), stamp, remaining_wh, absolute_error_wh, stamp)
 
 
@@ -532,7 +536,7 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3):
     """Publish readbacks and labelled SIM fixtures, never collector vehicle ports."""
     from scripts.collect_sim_teacher_episodes import _gimbal_readback
 
-    current = SimpleNamespace(route=None, gimbal=None, injected_target=None, battery=None)
+    current = SimpleNamespace(route=None, gimbal=None, injected_target=None)
     home_ne = tuple(package.document["home"])
     home = dem.sample_local(*home_ne).elevation_m
     geometry = profile.camera.gimbal
@@ -555,7 +559,6 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3):
                                       (point[0] - home_ne[0], point[1] - home_ne[1], home - point[2]),
                                       (*home_ne, home), AGL_MIN_M)
                          if point is not None and 0 <= active_index < len(active_route) else None)
-        current.battery = bounded_battery_reading(package, samples.get("BATTERY_STATUS"))
         current.gimbal = None
         sample = hold.session.latest_attitude if hold is not None else None
         if sample is None:
@@ -572,7 +575,7 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3):
         current.gimbal = GimbalReading(received_ns // 1_000_000, readback, geometry.get("angle_range_deg"))
 
     return (ToolRunner(PerceptionSources(route=lambda: current.route, gimbal=lambda: current.gimbal,
-                                         battery=lambda: current.battery,
+                                         battery_from_snapshot=lambda state: bounded_battery_reading(package, state),
                                          dem=dem, profile=profile,
                                          injected_target=lambda: current.injected_target), max_calls=max_calls), publish)
 

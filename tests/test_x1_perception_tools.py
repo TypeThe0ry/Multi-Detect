@@ -243,101 +243,81 @@ def test_demo_publishes_existing_route_dem_and_gimbal_without_passing_write_port
     assert observe("gimbal_state")["error"] == "gimbal_readback_unavailable"
 
 
-def test_demo_battery_provider_publishes_the_training_bounded_payload(dem):
-    package = SimpleNamespace(document={
+def demo_battery_package():
+    return SimpleNamespace(document={
         "home": (5.0, 0.0),
         "budget": {"battery_capacity_wh": 97.68},
         "x1_live_evidence": {"battery": {"max_voltage_v": 17.0, "soc_error_pct": 1.0,
                                          "consumption_error_wh": 0.25}},
     })
-    runner, publish = demo_perception(package, load_airframe_profile(PROFILE), dem, ())
-
-    def observe():
-        results = []
-
-        def backend(turn):
-            if turn["perception"]["call_index"] == 0:
-                return call(turn, "battery_status")
-            results.append(turn["perception"]["results"][0])
-            return action(turn)
-
-        req = request(time.monotonic_ns() // 1_000_000 + 2_000)
-        runner.run(req, backend, req["deadline_ms"])
-        return results[0]
-
-    for percent in (17, 50, 100):
-        stamp = time.monotonic_ns()
-        publish(SimpleNamespace(native_active=False), 0,
-                {"BATTERY_STATUS": {"id": 0, "battery_remaining": percent, "receive_monotonic_ns": stamp}},
-                None, stamp // 1_000_000, True)
-        row = observe()
-        assert row["ok"] and row["source"] == "battery_bounded_energy"
-        assert set(row["data"]) == {"percent", "remaining_wh", "absolute_error_wh"}
-        assert row["data"]["percent"] == percent
-        assert row["data"]["remaining_wh"] == pytest.approx(percent / 100.0 * 97.68)
-        assert row["data"]["absolute_error_wh"] == pytest.approx(0.01 * 97.68 + 0.25)
-        assert row["data"]["remaining_wh"] - row["data"]["absolute_error_wh"] >= 0
 
 
-def test_demo_battery_provider_fails_closed_without_fresh_bounded_evidence(dem):
-    package = SimpleNamespace(document={
-        "home": (5.0, 0.0),
-        "budget": {"battery_capacity_wh": 97.68},
-        "x1_live_evidence": {"battery": {"max_voltage_v": 17.0, "soc_error_pct": 1.0,
-                                         "consumption_error_wh": 0.25}},
-    })
-    runner, publish = demo_perception(package, load_airframe_profile(PROFILE), dem, ())
+def observe_demo_battery(runner, *, battery, stamp, before_tool=None):
+    results = []
 
-    def observe():
-        results = []
+    def backend(turn):
+        if turn["perception"]["call_index"] == 0:
+            if before_tool is not None:
+                before_tool()
+            return call(turn, "battery_status")
+        results.append(turn["perception"]["results"][0])
+        return action(turn)
 
-        def backend(turn):
-            if turn["perception"]["call_index"] == 0:
-                return call(turn, "battery_status")
-            results.append(turn["perception"]["results"][0])
-            return action(turn)
+    req = request(stamp + 2_000)
+    req["state"].update(t_ms=stamp, telemetry={"battery": battery})
+    runner.run(req, backend, req["deadline_ms"])
+    return results[0]
 
-        req = request(time.monotonic_ns() // 1_000_000 + 2_000)
-        runner.run(req, backend, req["deadline_ms"])
-        return results[0]
 
-    publish(SimpleNamespace(native_active=False), 0, {}, None, time.monotonic_ns() // 1_000_000, True)
-    missing = observe()
-    assert missing["ok"] is False and missing["data"] is None
-    assert missing["error"] == "bounded_energy_unavailable"
+@pytest.mark.parametrize(("percent", "nominal"), [(17, 16.6056), (50, 48.84), (100, 97.68)])
+def test_demo_battery_provider_publishes_the_training_bounded_payload(dem, percent, nominal):
+    runner, publish = demo_perception(demo_battery_package(), load_airframe_profile(PROFILE), dem, ())
+    stamp = time.monotonic_ns() // 1_000_000
 
-    stale = time.monotonic_ns() - 1_200_000_000
-    publish(SimpleNamespace(native_active=False), 0,
-            {"BATTERY_STATUS": {"id": 0, "battery_remaining": 50, "receive_monotonic_ns": stale}},
-            None, stale // 1_000_000, True)
-    expired = observe()
-    assert expired["ok"] is False and expired["data"] is None
-    assert expired["error"] == "stale_observation"
+    def next_tick():
+        # A newer MAVLink sample arriving while Altair thinks must not replace the ticket's SOC.
+        publish(SimpleNamespace(native_active=False), 0, {"BATTERY_STATUS": {
+            "id": 0, "battery_remaining": 3, "receive_monotonic_ns": time.monotonic_ns(),
+        }}, None, stamp + 1, True)
 
-    # Only the primary battery id and an in-range state of charge are bounded
-    # evidence; anything else must stay fail-closed rather than guess a value.
-    for row in (
-        {"id": 1, "battery_remaining": 50},
-        {"id": 0, "battery_remaining": -1},
-        {"id": 0, "battery_remaining": 101},
-    ):
-        stamp = time.monotonic_ns()
-        publish(SimpleNamespace(native_active=False), 0,
-                {"BATTERY_STATUS": {**row, "receive_monotonic_ns": stamp}},
-                None, stamp // 1_000_000, True)
-        rejected = observe()
-        assert rejected["ok"] is False and rejected["data"] is None
-        assert rejected["error"] == "bounded_energy_unavailable"
+    row = observe_demo_battery(runner, stamp=stamp, before_tool=next_tick,
+                               battery={"source": "mavlink", "pct": percent, "age_ms": 10})
+    assert row["ok"] and row["source"] == "battery_bounded_energy"
+    assert set(row["data"]) == {"percent", "remaining_wh", "absolute_error_wh"}
+    assert row["data"]["percent"] == percent
+    assert row["data"]["remaining_wh"] == pytest.approx(nominal)
+    assert row["data"]["absolute_error_wh"] == pytest.approx(1.2268)
+    assert row["age_ms"] >= 10
 
-    no_bounds = SimpleNamespace(document={"home": (5.0, 0.0), "budget": {"battery_capacity_wh": 97.68}})
-    runner, publish = demo_perception(no_bounds, load_airframe_profile(PROFILE), dem, ())
-    stamp = time.monotonic_ns()
-    publish(SimpleNamespace(native_active=False), 0,
-            {"BATTERY_STATUS": {"id": 0, "battery_remaining": 50, "receive_monotonic_ns": stamp}},
-            None, stamp // 1_000_000, True)
-    unbounded = observe()
-    assert unbounded["ok"] is False and unbounded["data"] is None
-    assert unbounded["error"] == "bounded_energy_unavailable"
+
+@pytest.mark.parametrize(("battery", "error"), [
+    (None, "bounded_energy_unavailable"),
+    ({"source": "mavlink", "pct": None, "age_ms": 0}, "bounded_energy_unavailable"),
+    ({"source": "mavlink", "pct": -1, "age_ms": 0}, "bounded_energy_unavailable"),
+    ({"source": "mavlink", "pct": 101, "age_ms": 0}, "bounded_energy_unavailable"),
+    ({"source": "mavlink", "pct": 50, "age_ms": 1_001}, "stale_observation"),
+    ({"source": "other", "pct": 50, "age_ms": 0}, "bounded_energy_unavailable"),
+])
+def test_demo_battery_provider_fails_closed_without_fresh_bounded_evidence(dem, battery, error):
+    runner, _ = demo_perception(demo_battery_package(), load_airframe_profile(PROFILE), dem, ())
+    row = observe_demo_battery(runner, stamp=time.monotonic_ns() // 1_000_000, battery=battery)
+    assert row["ok"] is False and row["data"] is None and row["error"] == error
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("battery_capacity_wh", None), ("battery_capacity_wh", 0),
+    ("max_voltage_v", None), ("soc_error_pct", None), ("soc_error_pct", float("nan")),
+    ("consumption_error_wh", None), ("consumption_error_wh", -1),
+])
+def test_demo_battery_provider_fails_closed_with_invalid_package_bounds(dem, field, value):
+    package = demo_battery_package()
+    bounds = (package.document["budget"] if field == "battery_capacity_wh"
+              else package.document["x1_live_evidence"]["battery"])
+    bounds[field] = value
+    runner, _ = demo_perception(package, load_airframe_profile(PROFILE), dem, ())
+    row = observe_demo_battery(runner, stamp=time.monotonic_ns() // 1_000_000,
+                               battery={"source": "mavlink", "pct": 50, "age_ms": 0})
+    assert row["ok"] is False and row["data"] is None and row["error"] == "bounded_energy_unavailable"
 
 
 def test_target_visibility_requires_visual_confirmation_and_energy_requires_bound():

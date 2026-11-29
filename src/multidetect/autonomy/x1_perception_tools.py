@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, wait
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock, Thread
 from typing import TYPE_CHECKING
 
@@ -192,6 +192,8 @@ class PerceptionSources:
     battery: Callable[[], BatteryReading | None] | None = None
     dem: LocalDemGrid | None = None
     profile: AirframeProfile | None = None
+    # Live energy can be derived from the host snapshot frozen on this request.
+    battery_from_snapshot: Callable[[Mapping], BatteryReading | None] | None = None
     injected_target: Callable[[], InjectedTargetReading | None] | None = None
 
 
@@ -554,7 +556,7 @@ class ToolRunner:
         if request.get("schema") != REQUEST_SCHEMA or "perception" in request:
             raise ToolProtocolError("invalid_base_request")
         frozen = canonical_json(request)
-        state = request["state"]
+        state = strict_json_loads(frozen)["state"]
         digest = canonical_sha256(state)
         identity = {
             "request_id": require_token(request["request_id"]),
@@ -633,9 +635,9 @@ class ToolRunner:
             if call.request_id != identity["request_id"] or call.call_index != index:
                 raise ToolProtocolError("unmatched_tool_call")
             require_active()
-            results.append(self._read_tool(call.tool, deadline))
+            results.append(self._read_tool(call.tool, deadline, state))
 
-    def _read_tool(self, tool, deadline):
+    def _read_tool(self, tool, deadline, state):
         read, source = _READERS[tool]
 
         def read_sample():
@@ -643,7 +645,11 @@ class ToolRunner:
             injected = reader() if reader is not None and tool in {"look", "target_status"} else None
             if injected is not None:
                 return injected.data(tool), (injected.captured_ms,), "fault"
-            data, stamps = read(self._sources)
+            sources = self._sources
+            battery_from_snapshot = sources.battery_from_snapshot
+            if tool == "battery_status" and battery_from_snapshot is not None:
+                sources = replace(sources, battery=lambda: battery_from_snapshot(state))
+            data, stamps = read(sources)
             return data, stamps, source
 
         try:
