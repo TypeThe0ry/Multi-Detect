@@ -786,6 +786,8 @@ def make_scenario(args, mission, steps, record):
                 return True
 
             extra.update(mission_first_policy=capability, mission_first_event=mission_first_event)
+            if mission.get("visible_proof_provider") is not None:
+                extra["scoped_retask_task"] = decision_sentence
         if getattr(args, "perception_tools", False) or fixture is not None:
             tool_options = ({"max_calls": args.decision_tool_budget}
                             if getattr(args, "decision_tool_budget", None) is not None else {})

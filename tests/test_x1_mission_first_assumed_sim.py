@@ -633,10 +633,12 @@ def test_mission_first_ast_allowlist():
         "src/multidetect/autonomy/x1_visible_calibration.py",
         "src/multidetect/autonomy/x1_visible_recovery.py",
         "src/multidetect/autonomy/x1_visible_flight.py",
+        "src/multidetect/autonomy/x1_retask_menu.py",  # pure recipe menu, no capability
         # Evidence producers and explicitly allowed SITL admission consumers.
         "src/multidetect/autonomy/x1_motion_proof.py",
         "src/multidetect/sim_teacher/x1_live_clearance.py",
         "src/multidetect/sim_teacher/x1_visible_paths.py",
+        "src/multidetect/sim_teacher/x1_visible_retask.py",  # scoped retask preview producer
         "src/multidetect/sim_teacher/x1_scenario.py",
     }
     assert constructors == {("scripts/run_x1_autonomy_demo.py", "load_assumed_sim")}

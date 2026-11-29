@@ -24,6 +24,7 @@ from multidetect.autonomy.x1_contingency_executor import (
 )
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
 from multidetect.autonomy.x1_contingency_state import X1StateBuilder
+from multidetect.autonomy.x1_mission import X1PlanError
 from multidetect.autonomy.x1_perception_tools import TOOL_SCHEMA, ToolProtocolError
 from multidetect.autonomy.x1_request_wire import render_x1_request
 
@@ -55,6 +56,13 @@ def llama_decisions(port, sentence, *, audit=None):
                 "call_index (echo perception.call_index). The next request has the same state and ordered "
                 "tool results. Treat ok=false as unavailable, never as a negative observation. "
                 "When the evidence is sufficient or no calls remain, return an action object."
+            )
+        if "retask_menu" in request:
+            tools += (
+                " For retask use only retask_menu.plan unchanged as params.plan, after matching "
+                "look and target_status to retask_menu.track in this ticket. recovery.r is "
+                "[id,WhLo,WhHi,sLo,sHi,mask]; retask requires WhHi <= b[0] and sHi <= h[0] "
+                "or h=[] (no hard deadline). Missing b/h is unknown."
             )
         body = {"model": "local", "temperature": 0, "max_tokens": 512, "messages": [
             {"role": "system", "content": (
@@ -180,7 +188,7 @@ class DecisionTick:
                  revision=1, peer=(1, 1), now_ms=lambda: time.monotonic_ns() // 1_000_000,
                  build_proof=None, cpu_replay=False, native_port=None, decision_cadence_s=0, tool_runner=None,
                  replace_remaining=None, recorded_cadence_followup=False, audit=None, target_cadence_only=False,
-                 mission_first_policy=None, mission_first_event=None):
+                 mission_first_policy=None, mission_first_event=None, scoped_retask_task=None):
         if not math.isfinite(decision_cadence_s) or decision_cadence_s < 0:
             raise ValueError("decision cadence must be finite and nonnegative")
         if cpu_replay and (gimbal_port is not None or native_port is not None):
@@ -189,6 +197,9 @@ class DecisionTick:
             raise ValueError("mission-first requires a durable event sink")
         self._mission_first_event = mission_first_event
         self._policy_configured = mission_first_policy is not None
+        self.scoped_retask_task = scoped_retask_task if self._policy_configured else None
+        self.pending_retask = None
+        self.installed_visible_retask = None
         if self._policy_configured:
             self._policy_identity = {
                 "policy_id": mission_first_policy.profile_id,
@@ -240,7 +251,7 @@ class DecisionTick:
 
     def tick(self, frame, *, mav_rows=(), observations=(), events=(), event_current=True, wind=None,
              mission_progress=None, mode=None, cadence_active=True, step_boundary=None, perception=None,
-             ticket_kind: TicketKind | None = None, visible_ticket=None):
+             ticket_kind: TicketKind | None = None, visible_ticket=None, visible_retask=None):
         """Associate supplied progress with a ticket kind. Current events retain priority.
 
         With no kind, progress is cadence-only as before. Explicit event progress
@@ -318,7 +329,8 @@ class DecisionTick:
                     return
                 current_id = request["event_id"] if cadence else event_id if event_current else 0
                 finding = (offered_detection if offered_detection == injected_target_reading(perception) else None)
-                self._apply_reply(request, offered, replace(frame, event_id=current_id), now, finding=finding)
+                self._apply_reply(request, offered, replace(frame, event_id=current_id), now,
+                                  finding=finding, visible_retask=visible_retask)
                 if self.revision != frame.revision:
                     self.future = None
                     return
@@ -374,6 +386,26 @@ class DecisionTick:
                                  "installed_suffix_sha256": preview.installed_suffix_sha256,
                                  "confidence": "T+D", "assumptions": "真机必须重新实测",
                                  **flight_ledger})
+        self.pending_retask = None
+        if (self.scoped_retask_task is not None and visible_retask is not None
+                and self.tool_runner is not None):
+            self.pending_retask = visible_retask(
+                frame, request, injected_target_reading(perception))
+            if self.pending_retask is not None:
+                from .x1_visible_retask import PRODUCER_ID
+
+                candidate = self.pending_retask
+                request.update(candidate.wire())
+                self.record({"message_type": "scenario_visible_pr2d", "producer_id": PRODUCER_ID,
+                             "basis": "ASSUMED_SIM", "scope": "SITL-only",
+                             "confidence": "A (fault finding)+T+D",
+                             "request_key": candidate.key,
+                             "frame_id": candidate.frame_stamp.frame_id,
+                             "observation_source": "fault",
+                             "observation": asdict(candidate.reading),
+                             "plan_sha256": candidate.plan_sha256,
+                             "install_cas": candidate.install_template(),
+                             "j": candidate.path.j})
         if self.audit is not None:
             _emit_audit(self.audit, kind="request_opened", request_id=request["request_id"], request=request)
         if event_due:
@@ -393,14 +425,36 @@ class DecisionTick:
             self.future = self.pool.submit(self.tool_runner.run_window, request, self.backend,
                                            request["deadline_ms"], cancelled=self.tool_cancel)
 
-    def _apply_reply(self, request, offered, frame, now, *, finding):
+    def _apply_reply(self, request, offered, frame, now, *, finding, visible_retask=None):
         proof = None
         proved = None
         injected_results = ()
+        scoped = self.pending_retask
 
         def record_proof(decision, current_frame):
             nonlocal proof, proved
-            proof = self.build_proof(decision, current_frame)
+            if decision.action == "retask" and self.scoped_retask_task is not None:
+                if scoped is None:
+                    raise X1PlanError(
+                        "retask_candidate_not_offered", "no scoped candidate on this ticket")
+                if not scoped.matches_plan(decision.plan):
+                    raise X1PlanError(
+                        "retask_candidate_plan_mismatch", "plan differs from recipe 0")
+                if not scoped.tools_match(injected_results) or finding != scoped.reading:
+                    raise X1PlanError(
+                        "retask_candidate_tools_mismatch", "both same-ticket fault readings required")
+                if not scoped.resources_reachable():
+                    raise X1PlanError(
+                        "retask_candidate_resources_unproven", "physical resources not proven")
+                if visible_retask is None:
+                    raise X1PlanError("retask_candidate_stale", "no fresh scoped runtime evidence")
+                proof = visible_retask(
+                    current_frame, request, finding, offered=scoped, decision=decision)
+                if proof is None:
+                    raise X1PlanError(
+                        "retask_candidate_stale", "runtime evidence or install slot changed")
+            else:
+                proof = self.build_proof(decision, current_frame)
             proved = decision, current_frame
             return proof
 
@@ -435,8 +489,9 @@ class DecisionTick:
         ):
             frame = replace(frame, retask_finding_ne=None, retask_finding_error_m=None)
         holds = {ref: site for ref, site in frame.hold_sites.items() if offered.get(ref) == site}
-        admission = self.executor.apply(wire, replace(frame, hold_sites=holds),
-                                        now_ms=now, build_proof=record_proof if self.build_proof else None)
+        proof_builder = record_proof if self.build_proof or self.scoped_retask_task is not None else None
+        admission = self.executor.apply(
+            wire, replace(frame, hold_sites=holds), now_ms=now, build_proof=proof_builder)
         wire = wire.decode("utf-8", errors="replace") if isinstance(wire, bytes) else wire if isinstance(wire, str) else None
         self.last_admission = admission, proof, now, wire
         cadence_continue = request.get("trigger") == "cadence" and admission.action == "continue"
@@ -449,9 +504,18 @@ class DecisionTick:
                 trace["injected_tool_results"] = injected_results
         self._finish(request, now, admission, policy_audit=self.executor.last_policy_audit, **trace)
         if admission.status == "installed":
+            if scoped is not None:
+                from .x1_visible_retask import PRODUCER_ID
+
+                self.installed_visible_retask = scoped
+                self.record({"message_type": "scenario_visible_pr2d_cas", "basis": "ASSUMED_SIM",
+                             "producer_id": PRODUCER_ID, "request_key": scoped.key,
+                             "status": "installed_slot_awaiting_readback",
+                             **scoped.install_template()})
             self.installed_retask = proved
             self.revision = self.executor.mission.plan_version
-            self.plan_digest = canonical_sha256(json.loads(wire)["params"]["plan"])
+            self.plan_digest = (scoped.plan_sha256 if scoped is not None
+                                else canonical_sha256(json.loads(wire)["params"]["plan"]))
             self.record({"message_type": "scenario_plan_replaced", "request_id": request["request_id"],
                          "previous_revision": frame.revision, "revision": self.revision,
                          "step_index": frame.active_motion_index, "plan_sha256": self.plan_digest,
@@ -463,6 +527,7 @@ class DecisionTick:
             self.tool_cancel = None
         self.executor.discard_request(request["request_id"])
         self.pending = None
+        self.pending_retask = None
         receipt = {"request_id": request["request_id"], "event_id": request["event_id"],
                    "trigger": request.get("trigger", "event"), **asdict(admission)}
         self.recent_receipts.append(receipt)

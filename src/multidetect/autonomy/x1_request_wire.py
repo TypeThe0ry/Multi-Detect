@@ -45,6 +45,14 @@ def render_x1_request(
         if "perception" in request:
             raise AutonomyContractError("perception was supplied twice")
         request["perception"] = dict(perception)
+    if wire is None and version == 2 and "retask_menu" in request:
+        # PR2d only: other v2 layouts remain reserved. The menu is from the
+        # scoped runner's frozen ticket, never from the model or a tool reply.
+        from .x1_retask_menu import valid_extension
+
+        if not valid_extension(request):
+            raise AutonomyContractError("invalid X1 scoped retask menu")
+        version = 1  # Same JSON encoders; the v2 marker remains in the request.
     if wire is not None or version == 2:
         # Freeze the live and training layouts together before encoding any v2 fields.
         raise NotImplementedError("X1 wire_v=2 encoding awaits the live and training layout freeze")

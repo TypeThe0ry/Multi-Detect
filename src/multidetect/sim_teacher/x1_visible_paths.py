@@ -176,7 +176,8 @@ def _overbound_leg(leg, ne, z):
 
 
 def _bound_path(
-    live, decision, frame, sweep, errors, constants, primitive, *, terminal=False, executable=False
+    live, decision, frame, sweep, errors, constants, primitive, *,
+    terminal=False, executable=False, retask_anchors=None,
 ):
     if sweep is None:
         return None
@@ -187,7 +188,8 @@ def _bound_path(
     sweep = replace(sweep, legs=legs)
     turn_error = nextafter(float(horizontal), inf) if horizontal else 0.0
     proof = live.builder.build(
-        decision, frame, sweep, preview_terminal=terminal, preview_turn_error_m=turn_error
+        decision, frame, sweep, preview_terminal=terminal, preview_turn_error_m=turn_error,
+        retask_anchors=retask_anchors,
     )
     mf = getattr(proof, "mission_first", None)
     if mf is None or mf.quality is not Quality.VERIFIED or legs[-1].phase != "landing":
