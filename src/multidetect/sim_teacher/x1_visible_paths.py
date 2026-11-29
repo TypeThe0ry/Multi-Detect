@@ -24,7 +24,7 @@ from multidetect.autonomy.x1_visible_recovery import (
     quantize,
 )
 
-from .x1_native_handoff import AUTO_LAND, px4_mode
+from .x1_native_handoff import AUTO_LAND, AUTO_LOITER, px4_mode
 
 # This collector streams the host's compiled route in PX4 OFFBOARD, not AUTO.MISSION.
 _OFFBOARD = (6, 0)
@@ -185,11 +185,22 @@ def _bound_path(
     # Position uncertainty affects entry and contact. Expand the full envelope
     # rather than treating the current fix and planned centerline as truth.
     legs = tuple(_overbound_leg(leg, horizontal, vertical) for leg in sweep.legs)
+    contact_radius = None
+    if live.mc_battery and decision.action == "return":
+        # The PR145 RTL descent starts after native home acquisition. The
+        # terminal tube covers tracking around HOME_POSITION, not the entry
+        # fix. This binding was verified within 1 m on each datum by the port.
+        legs = (*legs[:-1], _overbound_leg(sweep.legs[-1], Fraction(1), Fraction(1)))
+    elif live.mc_battery and decision.action == "land-now":
+        # PR145's tracking radius and PR2a's horizontal fix envelope are
+        # radial. Sum them for pad contact; keep the expanded AABB for DEM,
+        # fences and obstacles. An AABB corner is not a reachable contact.
+        contact_radius = nextafter(float(horizontal + _scalar(sweep.legs[-1].padding_ne_m)), inf)
     sweep = replace(sweep, legs=legs)
     turn_error = nextafter(float(horizontal), inf) if horizontal else 0.0
     proof = live.builder.build(
         decision, frame, sweep, preview_terminal=terminal, preview_turn_error_m=turn_error,
-        retask_anchors=retask_anchors,
+        retask_anchors=retask_anchors, preview_contact_radius_m=contact_radius,
     )
     mf = getattr(proof, "mission_first", None)
     if mf is None or mf.quality is not Quality.VERIFIED or legs[-1].phase != "landing":
@@ -287,6 +298,9 @@ def ticket_preview(
         and (frame.mission_id, frame.revision) == key[2:4]
     )
     mode = px4_mode(custom_mode)
+    # PR145 streams native MC waypoint reposition in AUTO.LOITER. In this
+    # scope it is not a collector-issued contingency hold (owner must be free).
+    reposition_mode = mode == _OFFBOARD or (live.mc_battery and mode == AUTO_LOITER)
     control = (
         same_frame
         and route_owner is None
@@ -296,7 +310,7 @@ def ticket_preview(
         and frame.px4_failsafe is False
         and not frame.native_hold_active
         and (
-            (lifecycle is None and mode == _OFFBOARD)
+            (lifecycle is None and reposition_mode)
             or (lifecycle == "approach" and mode == AUTO_LAND)
         )
     )
@@ -342,14 +356,15 @@ def ticket_preview(
         )
     index, start = frame.active_motion_index, frame.position_ne_amsl
     terminal = lifecycle == "approach" and frame.vtol_state == "mc"
-    mc_slot = (
-        type(index) is int and index == len(live.corridor.legs) + 2 and frame.vtol_state == "mc"
-    )
-    steps = live.corridor.steps
+    mc_battery = live.mc_battery
+    last_corridor_slot = len(live.corridor.legs) + 2 if not mc_battery else None
+    mc_slot = (type(index) is int and frame.vtol_state == "mc"
+               and (index in (0, 1) if mc_battery else index == last_corridor_slot))
+    steps = live.corridor.steps if not mc_battery else ()
     start_index = None
-    if terminal:
+    if terminal and not mc_battery:
         start_index = len(steps) - 1
-    elif type(index) is int and 1 <= index <= len(live.corridor.legs) + 2:
+    elif not mc_battery and type(index) is int and 1 <= index <= last_corridor_slot:
         start_index = index + 1
     suffix = steps[start_index:] if start_index is not None and _digest(plan_digest) else ()
     if suffix and frame.installed_plan_sha256 is None and readback.suffix_envelope_verified is True:
@@ -366,8 +381,9 @@ def ticket_preview(
                  else key[-1] in (plan_digest, computed))
         ):
             installed_sha = computed
-    native_rtl = live.native_returns.get(len(live.corridor.legs) + 2)
-    landing_ceiling = native_rtl.legs[-2].end[2] if native_rtl is not None else -inf
+    native_rtl = live.native_returns.get(index if mc_battery else last_corridor_slot)
+    landing_ceiling = (-inf if native_rtl is None else
+                       native_rtl.entry[-1] if mc_battery else native_rtl.legs[-2].end[2])
     use_frame = replace(frame, event_id=key[1])
     for action in ("continue", "return", "land-now"):
         if action not in selected:
@@ -439,7 +455,7 @@ def ticket_preview(
             )
         elif (
             mc_slot
-            and mode == _OFFBOARD
+            and reposition_mode
             and native_available is True
             and frame.installed_plan_sha256 is None
             and action in {"return", "land-now"}
@@ -462,7 +478,7 @@ def ticket_preview(
                     )
                     if in_entry and start[2] + vertical <= landing_ceiling:
                         sweep = _native_sweep(live, decision, use_frame, bound)
-                    executable = live._corridor_rtl_available() and live._entered(
+                    executable = (mc_battery or live._corridor_rtl_available()) and live._entered(
                         (action, index), start
                     )
                     primitive = PrimitivePreview(
@@ -522,8 +538,17 @@ def ticket_preview(
                 gaps.append((action, "immediate_contact_or_clearance_unproven"))
         else:
             gaps.append((action, "phase_entry_installation_or_native_envelope_unproven"))
-    result = RecoveryPreview(key, installed_sha, clock, tuple(paths), tuple(gaps), alternates)
+    native_route_sha = None
+    if (mc_battery and mc_slot and paths and frame.installed_plan_sha256 is None
+            and key[-1] == plan_digest and _digest(plan_digest)):
+        native_route_sha = canonical_sha256({"compiled_plan_sha256": plan_digest,
+            "steps": [asdict(step) for step in live._mc_visible_steps[index + 1:]],
+        })
+    result = RecoveryPreview(key, installed_sha, clock, tuple(paths), tuple(gaps), alternates,
+                             native_route_sha256=native_route_sha)
     if live._visible_dynamics_sha256 is None:
+        if mc_battery:
+            return replace(result, flight=FlightPreview("no_registered_propulsion_cutoff_or_loss_envelope"))
         return result
     if terminal or not captured.clock_continuous:
         return replace(result, flight=FlightPreview("noncurrent_control_or_clock"))
@@ -532,7 +557,7 @@ def ticket_preview(
         scope.frame,
         capture.flight,
         registered_dynamics=live._visible_dynamics_sha256,
-        installed_suffix=installed_sha,
+        installed_suffix=installed_sha or native_route_sha,
         mode=frame.vtol_state,
         battery=captured.battery_proof.battery,
         n=fields.get("n"),

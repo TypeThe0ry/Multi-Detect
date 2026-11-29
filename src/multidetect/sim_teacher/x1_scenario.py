@@ -9,6 +9,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -277,6 +278,7 @@ class SitlScenarioTransport:
         self.terrain_offset = None
         self.battery_prior = None
         self.battery_params = None
+        self.visible_battery_change = nullcontext
         self.wind_written = False
 
     @classmethod
@@ -348,8 +350,9 @@ class SitlScenarioTransport:
             if baseline is None or not values["pct"] < baseline <= 100:
                 raise RuntimeError("battery drop requires a fresh native BATTERY_STATUS above the requested floor")
             self.battery_prior = baseline
-            self._set_param("SIM_BAT_MIN_PCT", values["pct"])
-            self._set_param("SIM_BAT_DRAIN", 1)
+            with self.visible_battery_change():
+                self._set_param("SIM_BAT_MIN_PCT", values["pct"])
+                self._set_param("SIM_BAT_DRAIN", 1)
             return {"floor_pct": values["pct"], "drain_s": 1, "pre_drop_pct": baseline,
                     "readback": "parameters"}
         if kind == "link_loss":
@@ -375,30 +378,31 @@ class SitlScenarioTransport:
             self.wind_written = False
             return result
         if kind == "battery_drop" and self.battery_prior is not None:
-            drain, floor = self.battery_params
-            self._set_param("SIM_BAT_DRAIN", drain)
-            # Refill the simulated pack to the captured percentage before removing
-            # the temporary floor. The native low-battery mode may remain latched.
-            recovery = {"status": "observed", "expected_min_pct": self.battery_prior - 1}
-            try:
-                self._set_param("SIM_BAT_MIN_PCT", self.battery_prior)
-                deadline = time.monotonic() + 8
-                while time.monotonic() < deadline:
-                    sample = self.battery_sample()
-                    if sample is not None and sample >= self.battery_prior - 1:
-                        break
-                    time.sleep(0.05)
-                else:
-                    # The check guards a resumed route. A confirmed native return or
-                    # land-now never resumes it, so record why it was not applied.
-                    reason = self.recovery_exempt() if self.recovery_exempt is not None else None
-                    if reason is None:
-                        raise RuntimeError("PX4 battery percentage recovery was not observed")
-                    recovery = {**recovery, "status": "not_applicable", "reason": reason}
-            finally:
-                self._set_param("SIM_BAT_MIN_PCT", floor)
-            self.battery_prior = None
-            return {"floor_pct": floor, "drain_s": drain, "observed_recovery_pct": sample, "recovery": recovery}
+            with self.visible_battery_change():
+                drain, floor = self.battery_params
+                self._set_param("SIM_BAT_DRAIN", drain)
+                # Refill the simulated pack to the captured percentage before removing
+                # the temporary floor. The native low-battery mode may remain latched.
+                recovery = {"status": "observed", "expected_min_pct": self.battery_prior - 1}
+                try:
+                    self._set_param("SIM_BAT_MIN_PCT", self.battery_prior)
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline:
+                        sample = self.battery_sample()
+                        if sample is not None and sample >= self.battery_prior - 1:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        # The check guards a resumed route. A confirmed native return or
+                        # land-now never resumes it, so record why it was not applied.
+                        reason = self.recovery_exempt() if self.recovery_exempt is not None else None
+                        if reason is None:
+                            raise RuntimeError("PX4 battery percentage recovery was not observed")
+                        recovery = {**recovery, "status": "not_applicable", "reason": reason}
+                finally:
+                    self._set_param("SIM_BAT_MIN_PCT", floor)
+                self.battery_prior = None
+                return {"floor_pct": floor, "drain_s": drain, "observed_recovery_pct": sample, "recovery": recovery}
         if kind == "link_loss":
             with self.link_lock:
                 self.link_suppressed.clear()
@@ -704,10 +708,11 @@ class CollectorScenario:
             return f"vehicle_under_native_{native.action}"
         return None
 
-    def bind(self, docker, container, world, reader, connection, record, episode_id, *, clock):
+    def bind(self, docker, container, world, reader, connection, record, episode_id, *, clock, visible_watchdog=None):
         from collections import deque
 
         self.reader, self.clock, self.record = reader, clock, record
+        self._visible_runtime = docker, container, world, visible_watchdog
         # HEARTBEAT can resolve the system while pymavlink still targets all components.
         component = connection.target_component
         self.target_peer = (connection.target_system, PX4_AUTOPILOT_COMPONENT_ID if component == 0 else component)
@@ -742,6 +747,27 @@ class CollectorScenario:
             for parameter, expected in assumed["parameters"].items():
                 if self.transport._get_param(parameter) != expected:
                     raise RuntimeError(f"ASSUMED_SIM prearm parameter readback mismatch for {parameter}")
+        from .x1_visible_provider import SitlVisibleProvider
+
+        provider = getattr(self.motion_evidence, "visible_provider", None)
+        if isinstance(provider, SitlVisibleProvider):
+            docker, container, world, watchdog = self._visible_runtime
+            # Only the verified static world and the sealed fault scope qualify.
+            try:
+                still_air = (wind_baseline(world)[1] == (0, 0, 0)
+                             and all(f.kind == "battery_drop" for f in self.faults))
+            except (OSError, ValueError, ET.ParseError):
+                still_air = False
+            runtime_margin = max(
+                [bound.duration_s for bound in self.motion_evidence.native_landings.values()]
+                + [sum(leg.duration_s for leg in bound.legs)
+                   for bound in self.motion_evidence.native_returns.values()], default=0)
+            provider.prepare(docker=docker, container=container, world=world, peer=self.target_peer,
+                             command=self.transport.command, get_param=self.transport._get_param,
+                             record=self.record, still_air=still_air,
+                             watchdog=watchdog if self.motion_evidence.mc_battery else None,
+                             watchdog_margin_s=runtime_margin)
+            self.transport.visible_battery_change = lambda: provider.battery_change(self.transport._get_param)
         fw_rtl = getattr(self.motion_evidence, "fw_rtl", None)
         if fw_rtl is not None:
             self.motion_evidence.fw_rtl_ready = False
@@ -923,7 +949,8 @@ class CollectorScenario:
                 # Freeze only on a real ticket, after its exact menu and K exist.
                 motion = self.motion_evidence
                 owner = self.route_gate.owner
-                mode_readback = self._fresh_sample("HEARTBEAT", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
+                hb_age = 1500 if motion.mc_battery else MOTION_SAMPLE_MAX_AGE_MS
+                mode_readback = self._fresh_sample("HEARTBEAT", max_age_ms=hb_age,
                                                   state=state, now_ns=now_ns) or {}
 
                 mode_vtol = self._fresh_sample("EXTENDED_SYS_STATE", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
@@ -1319,9 +1346,14 @@ class CollectorScenario:
         return timed_events
 
     def close(self, *, completed=False):
+        from .x1_visible_provider import SitlVisibleProvider
+
         try:
             self.worker.close(completed=completed)
         finally:
+            provider = getattr(self.motion_evidence, "visible_provider", None)
+            if isinstance(provider, SitlVisibleProvider):
+                provider.close()
             if self.decision is not None:
                 self.decision.close()
                 self.decision = None

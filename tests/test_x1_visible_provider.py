@@ -1,0 +1,354 @@
+# ruff: noqa: F811 -- pytest resolves imported fixtures by name.
+"""CPU vectors using the real sealed MC demo entry, no SITL or model process."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+from test_x1_mission_first_mc_battery import WIRE, inputs  # noqa: F401
+
+from multidetect.autonomy.serialization import canonical_sha256
+from multidetect.autonomy.x1_mission_first import Action, HardClockStatus, Quality
+from multidetect.autonomy.x1_motion_proof import MissionFirstFrame
+from multidetect.autonomy.x1_request_wire import parse_x1_request, render_x1_request
+from multidetect.autonomy.x1_visible_calibration import PX4_PIN, SitlIdentity
+from multidetect.autonomy.x1_visible_evidence import evidence_from_request
+from multidetect.sim_teacher import x1_visible_provider as adapter
+from multidetect.sim_teacher.streams import MavlinkState
+from scripts import run_x1_autonomy_demo as demo
+from scripts import x1_wire_parity as parity
+
+
+@pytest.fixture
+def scene(inputs, monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        demo,
+        "llama_decisions",
+        lambda *_, **__: SimpleNamespace(x1_wire_version=2, x1_task="survey"),
+    )
+
+    def launch(args, plan, steps, mission, record):
+        scenario = demo.make_scenario(args, mission, steps, record)
+        live = scenario.motion_evidence
+        provider = live.visible_provider
+        assert isinstance(provider, adapter.SitlVisibleProvider)
+        cap = provider.cap
+        identity = SitlIdentity(
+            cap.image_id,
+            PX4_PIN,
+            cap.world_sha256,
+            "d" * 64,
+            adapter._PX4_SHA,
+            "isolated-sitl",
+            cap.run_nonce,
+            "owned-boot",
+            1,
+            1,
+        )
+        monkeypatch.setattr(adapter, "_inspect", lambda *_: (identity, identity.model_sha256))
+        monkeypatch.setattr(
+            adapter,
+            "Thread",
+            lambda **_: SimpleNamespace(start=lambda: None, join=lambda **_: None),
+        )
+        params = {
+            **adapter._BATTERY_PINS,
+            **provider.native,
+            "COM_LOW_BAT_ACT": 2,
+            "BAT_LOW_THR": 0.2,
+            "BAT_CRIT_THR": 0.1,
+            "BAT_EMERGEN_THR": 0.05,
+            "SIM_BAT_DRAIN": 1800,
+            "SIM_BAT_MIN_PCT": 50,
+        }
+        scenario.transport = SimpleNamespace(
+            prepare=lambda _: None, _get_param=params.__getitem__, command=None
+        )
+        scenario._visible_runtime = (
+            "docker",
+            "container",
+            record["prepared"]["world_sdf"],
+            lambda *_: True,
+        )
+        scenario.target_peer, scenario.record = (1, 1), lambda _: None
+        scenario.prepare()
+        assert provider.producer is not None and provider.still_air
+        loop = scenario.make_decision(None, lambda _: None, "cpu", (1, 1))
+        seen.append((scenario, live, provider, loop, params))
+        raise RuntimeError("CPU fixture, no simulator started")
+
+    assert demo.run(inputs, post=lambda *_: json.dumps(WIRE), launch=launch) == 1
+    assert seen
+    yield seen[0]
+    seen[0][2].close()
+    seen[0][3].close()
+
+
+def snapshot(scene, *, offset=0, near=True, voltage=16.15, fault=False, omit=(), edits=None):
+    scenario, live, provider, loop, params = scene
+    if fault and provider.generation == 0:
+        with scenario.transport.visible_battery_change():
+            params.update(SIM_BAT_DRAIN=1, SIM_BAT_MIN_PCT=17)
+    boot = 127_216 + offset
+    ns = 313_905_315_093_514 + offset * 1_000_000
+    hrt = boot * 1000
+    home_row = dict(latitude=420150000, longitude=-937100000, altitude=318641)
+    alt = 402404
+    rows = dict(
+        GPS_RAW_INT=dict(fix_type=3, time_usec=hrt - 20_000),
+        GLOBAL_POSITION_INT=dict(
+            lat=420150000 if near else 420172000,
+            lon=-937100000,
+            alt=alt,
+            relative_alt=alt - home_row["altitude"],
+            time_boot_ms=boot - 10,
+        ),
+        LOCAL_POSITION_NED=dict(x=0, y=0, z=-84, vx=0.0, vy=0.0, vz=0.0, time_boot_ms=boot),
+        HOME_POSITION=home_row,
+        HEARTBEAT=dict(custom_mode=0x03040000, base_mode=128, system_status=4),
+        EXTENDED_SYS_STATE=dict(vtol_state=3, landed_state=2),
+        BATTERY_STATUS=dict(
+            id=0,
+            current_battery=-1,
+            current_consumed=0,
+            energy_consumed=-1,
+            voltages=[round(voltage * 1000)] + [65535] * 9,
+            charge_state=1,
+            fault_bitmask=0,
+            battery_remaining=19 if fault else 97,
+        ),
+    )
+    for key, values in (edits or {}).items():
+        rows[key].update(values)
+    rows = {
+        name: {**row, "_source_system": 1, "_source_component": 1}
+        for name, row in rows.items()
+        if name not in omit
+    }
+    state = MavlinkState(
+        messages=rows,
+        received_monotonic_ns={name: ns - 8_000_000 for name in rows},
+        vehicle_time_boot_ms=boot,
+        received_vehicle_ms={name: boot - 12 for name in rows},
+    )
+    provider.reset_state = (hrt - 12_000, ns - 10_000_000, (0,) * 4, hrt - 2_000_000)
+    provider._store_battery(
+        provider.parameters, hrt - 15_000, ns - 20_000_000, ns - 18_000_000, voltage
+    )
+    provider._store_battery(
+        provider.parameters, hrt - 10_000, ns - 15_000_000, ns - 13_000_000, voltage
+    )
+    point, energy, remain, sidecar = scenario._motion_data(
+        0, boot, state, now_ns=ns, include_mission_first=True
+    )
+    frame = MissionFirstFrame(
+        frame_id=ns,
+        t_ms=ns // 1_000_000,
+        mission_id=loop.mission_id,
+        revision=1,
+        event_id=1,
+        px4_failsafe=False,
+        armed_in_air=True,
+        vtol_state="mc",
+        agl_m=84,
+        airspeed_mps=0,
+        position_ok=True,
+        hold_sites={},
+        position_ne_amsl=point,
+        active_motion_index=0,
+        remaining_energy_wh=energy,
+        remaining_time_s=remain,
+        mission_first_inputs=sidecar,
+    )
+    return frame, rows, state, boot
+
+
+def render(scene, frame):
+    _, live, _, loop, _ = scene
+    request = loop.executor.open_request(
+        dict(
+            schema="x1.contingency.state.v1",
+            mission_id=loop.mission_id,
+            revision=1,
+            t_ms=frame.t_ms,
+            latest_event_id=1,
+            telemetry={"vtol": {"state": "mc", "age_ms": 8}},
+            events=[dict(id=1, t_ms=frame.t_ms)],
+        ),
+        run_id="cpu",
+        remaining_plan_sha256=loop.plan_digest,
+    )
+    proof = frame.mission_first_inputs.visible_proof
+    preview = live.preview_visible_ticket(
+        frame,
+        request,
+        custom_mode=0x03040000,
+        lifecycle=None,
+        route_owner=None,
+        native_available=True,
+        plan_digest=loop.plan_digest,
+    )
+    req = loop._render_visible_ticket(request, frame, proof, preview)
+    recovered = parse_x1_request(render_x1_request(task="survey", base_request=req).user_content)[
+        "request"
+    ]
+    assert recovered == req
+    return req, proof, preview
+
+
+@pytest.mark.parametrize("near", [True, False])
+def test_same_snapshot_round_trip_and_parity(scene, near):
+    _, live, _, loop, _ = scene
+    frame, _, _, _ = snapshot(scene, near=near)
+    req, proof, preview = render(scene, frame)
+    print("WIRE:", json.dumps(req["recovery"], sort_keys=True))
+    assert proof.constants.distance_error_m == 20.5
+    assert proof.capture.scope.position.fix_ne_m == frame.position_ne_amsl[:2]
+    assert proof.capture.path.native_home_ne_amsl == live.pad.point
+    assert proof.capture.path.frame is proof.capture.clock.frame is proof.capture.scope.frame
+    assert proof.battery_proof.quality is Quality.VERIFIED
+    assert proof.capture.flight is None
+    assert preview.flight.reason == "no_registered_propulsion_cutoff_or_loss_envelope"
+    rec = req["recovery"]
+    assert {"b", "h", "l"} <= rec.keys()
+    assert ("n" in rec) == near and "u" not in rec
+    ev = evidence_from_request(req)
+    assert ev[Action.RETURN].resources.hard_clock_status is HardClockStatus.ABSENT_CERTIFIED
+    assert preview.native_route_sha256 == req["remaining_plan_sha256"] and rec["f"] & 1 == 0
+    assert (
+        parity.policy(req) is None
+    )  # Neither the complete recovery set nor uncontrolled contact is certified.
+    audit = loop.executor.preview_visible_admission(req, build_proof=loop.build_proof)
+    report = parity.parity_report(
+        [
+            dict(
+                kind="wire_v2_source",
+                request_id=req["request_id"],
+                request_sha256=canonical_sha256(req),
+                **audit,
+            ),
+            dict(
+                kind="turn_sent",
+                request_id=req["request_id"],
+                call_index=0,
+                body_json=json.dumps(
+                    dict(
+                        messages=[
+                            dict(
+                                role="user",
+                                content=render_x1_request(
+                                    task="survey", base_request=req
+                                ).user_content,
+                            )
+                        ]
+                    )
+                ),
+            ),
+        ]
+    )
+    print("PARITY:", report["matches"], report["differences"], report["rows"][0]["source_reason"])
+    assert report["matches"] == 1 and report["differences"] == 0
+
+
+def test_low_voltage_is_narrow_but_does_not_make_a_path_reachable(scene):
+    frame, *_ = snapshot(scene, voltage=14.706, fault=True)
+    req, proof, _ = render(scene, frame)
+    assert proof.battery_proof.b == (16.1, 16.3)
+    assert req["recovery"]["b"] == [16.1, 16.3]
+    print("LOW_WIRE:", json.dumps(req["recovery"], sort_keys=True))
+    assert {"b", "h", "l", "n"} <= req["recovery"].keys()
+    assert parity.policy(req) is None
+    report = demo._mc_visible_gaps(
+        [
+            dict(
+                message_type="scenario_visible_pr2a",
+                request_key=[req["request_id"]],
+                distance_error_m=20.5,
+                battery_reason=proof.battery_proof.reason,
+            ),
+            dict(message_type="scenario_decision_request", request=req),
+        ]
+    )
+    assert report["battery_interval_wh"] == [16.1, 16.3] and report["pad_contact"] is True
+    assert report["uncontrolled_flight"] is None and report["reason"] == "oracle_abstained"
+
+
+@pytest.mark.parametrize(
+    "omit,field",
+    [
+        (["BATTERY_STATUS"], "b"),
+        (["GPS_RAW_INT"], "l"),
+        (["HOME_POSITION"], "l"),
+        (["LOCAL_POSITION_NED"], "b"),
+    ],
+)
+def test_missing_or_unbound_input_stays_missing(scene, omit, field):
+    frame, *_ = snapshot(scene, omit=omit)
+    req, _, _ = render(scene, frame)
+    assert field not in req["recovery"]
+    assert "u" not in req["recovery"]
+
+
+def test_counter_rollback_and_generation_are_not_new_packs(scene):
+    _, _, provider, _, _ = scene
+    frame, *_ = snapshot(scene, edits={"BATTERY_STATUS": {"current_consumed": 5}})
+    assert frame.mission_first_inputs.battery.quality is Quality.MISSING  # no calibration
+    frame, *_ = snapshot(scene, offset=30, voltage=14.706, fault=True)
+    assert frame.mission_first_inputs.battery.quality is Quality.MISSING  # 5 -> 0 across fault edge
+    assert provider._bad_pack and provider.generation == 1
+    frame, *_ = snapshot(scene, offset=60, voltage=14.706, fault=True)
+    assert frame.mission_first_inputs.battery.quality is Quality.MISSING
+
+
+@pytest.mark.parametrize("near", [True, False])
+def test_low_event_requires_verified_watchdog_for_h(scene, near):
+    _, _, provider, _, _ = scene
+    provider.watchdog = lambda *_: False
+    frame, *_ = snapshot(scene, near=near, voltage=14.706, fault=True)
+    request, proof, preview = render(scene, frame)
+    fields = request["recovery"]
+    assert proof.battery_proof.b == (16.1, 16.3)
+    assert "h" not in fields and "u" not in fields
+    assert ("n" in fields) == near and "l" in fields
+    assert preview.clock.status is HardClockStatus.UNKNOWN
+    assert parity.policy(request) is None
+
+
+def test_generation_fence_and_stale_readback(scene):
+    scenario, live, provider, _, params = scene
+    frame, _, state, boot = snapshot(scene)
+    old = provider.parameters
+    with scenario.transport.visible_battery_change():
+        assert (
+            provider(
+                state=state,
+                now_ns=frame.frame_id,
+                boot_ms=boot,
+                point=frame.position_ne_amsl,
+                index=0,
+            )
+            is None
+        )
+        params.update(SIM_BAT_DRAIN=1, SIM_BAT_MIN_PCT=17)
+    provider._store_battery(old, boot * 1000, frame.frame_id - 4, frame.frame_id - 2, 16.1)
+    assert provider.sample is None
+    current = live.capture_visible_proof(
+        state=state,
+        now_ns=frame.frame_id + 501_000_000,
+        boot_ms=boot,
+        point=frame.position_ne_amsl,
+        global_boot_ms=boot - 10,
+        index=0,
+    )
+    assert current and current.battery_proof.quality is Quality.MISSING
+    assert current.capture.scope.position is current.capture.path is None
+
+
+def test_listener_admits_single_instance_shape_only():
+    assert adapter._listener(
+        "TOPIC: battery_status\ntimestamp: 123 (1 seconds ago)\nvoltage_v: 14.706",
+        {"timestamp", "voltage_v"},
+    ) == {"timestamp": "123", "voltage_v": "14.706"}
+    with pytest.raises(ValueError, match="duplicate"):
+        adapter._listener("timestamp: 1\ntimestamp: 2", {"timestamp"})

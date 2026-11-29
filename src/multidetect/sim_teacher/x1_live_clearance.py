@@ -304,6 +304,7 @@ class LiveContinueEvidence:
                                       or package.mode != "sim" or assumed_sim is None):
             raise ValueError("mission-first evidence requires a scoped SITL corridor")
         self.mission_first_enabled = mission_first_enabled
+        self._mc_visible_steps = tuple(steps) if self.mc_battery and visible_provider is not None else ()
         if visible_provider is not None and (
             not mission_first_enabled or not callable(visible_provider)
             or not matches_package(mission_first_capability, package)

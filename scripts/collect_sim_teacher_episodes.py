@@ -7445,11 +7445,24 @@ def run_episode(
             if x1_scenario is None:
                 gcs_heartbeat_stop, gcs_heartbeat_thread = _start_gcs_heartbeat_loop(telemetry_connection, mavutil)
             else:
+                visible_options = {}
+                if getattr(getattr(x1_scenario, "motion_evidence", None), "visible_provider", None) is not None:
+                    def visible_watchdog(boot_ms, now_ns, motion_s):
+                        # Episode limits are abort guards, not required touchdown
+                        # deadlines. Prove considerable headroom in both domains.
+                        vehicle_ms = episode_watchdog.last_vehicle_ms
+                        return (plan.max_episode_sim_s is None and type(vehicle_ms) is int
+                                and abs(vehicle_ms - boot_ms) <= 500
+                                and boot_ms / 1000 + motion_s < plan.max_episode_s
+                                and now_ns / 1e9 - started + 2 * motion_s < plan.max_episode_s)
+
+                    visible_options["visible_watchdog"] = visible_watchdog
                 x1_scenario.bind(
                     _docker_executable(plan), environment.name, world_path, mav_reader,
                     telemetry_connection, recorder.record_mavlink, episode_id,
                     clock=lambda: (stamp // 1_000_000 if (stamp := _pose_sim_stamp_ns(mav_reader.state))
                                    is not None else None),
+                    **visible_options,
                 )
                 scenario_cleanup.callback(x1_scenario.close)
                 gcs_heartbeat_stop, gcs_heartbeat_thread = _start_gcs_heartbeat_loop(
