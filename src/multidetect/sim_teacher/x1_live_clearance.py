@@ -26,7 +26,7 @@ from multidetect.autonomy.x1_wind_estimate import WindReading
 from multidetect.autonomy.x1_sitl_policy import matches_package
 from multidetect.autonomy.x1_visible_calibration import (
     BASIS, BatteryProof, SitlBatteryProducer, VisibleFrameCapture, VisibleFrameProof,
-    derive_visible_package_constants,
+    _digest, derive_visible_package_constants,
 )
 from multidetect.target_geolocation import wgs84_forward_from_ned
 
@@ -285,7 +285,8 @@ class LiveContinueEvidence:
 
     def __init__(self, package, profile, terrain, steps, *, scope, assumed_sim=None,
                  corridor: X1CorridorLowering | None = None, mission_first_enabled=False,
-                 visible_provider=None, mission_first_capability=None, visible_site_bounds=None):
+                 visible_provider=None, mission_first_capability=None, visible_site_bounds=None,
+                 visible_dynamics_sha256=None):
         self.assumed_sim = assumed_sim
         if mission_first_enabled and (corridor is None or package.mode != "sim" or assumed_sim is None):
             raise ValueError("mission-first evidence requires a scoped SITL corridor")
@@ -295,6 +296,11 @@ class LiveContinueEvidence:
             or not matches_package(mission_first_capability, package)
         ):
             raise ValueError("ASSUMED_SIM visible proof needs the admitted SITL mission-first capability")
+        if visible_dynamics_sha256 is not None and (
+            visible_provider is None or not _digest(visible_dynamics_sha256)
+        ):
+            raise ValueError("ASSUMED_SIM dynamics require a separately pinned visible-proof provider")
+        self._visible_dynamics_sha256 = visible_dynamics_sha256
         self.visible_provider = visible_provider
         self._visible_capability = mission_first_capability
         self._visible_battery_producer = None

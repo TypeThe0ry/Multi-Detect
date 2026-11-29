@@ -5,7 +5,7 @@ import json
 from dataclasses import asdict, replace
 
 import pytest
-from test_x1_visible_calibration import c1, inputs, producer  # noqa: F401
+from test_x1_visible_calibration import c1, inputs, producer, sample  # noqa: F401
 
 from multidetect.autonomy.serialization import canonical_sha256
 from multidetect.autonomy.x1_mission_first import (
@@ -195,6 +195,8 @@ def scenario(
     path_change=None,
     refs=(),
     native=True,
+    dynamics_sha256=None,
+    flight_factory=None,
 ):
     package, profile, route, scope, terrain, assumed = c1
     survey = {
@@ -253,9 +255,10 @@ def scenario(
         readback = replace(readback, **path_change)
     capture = VisibleFrameCapture(
         scope,
-        None,
+        sample(scope) if flight_factory else None,
         clock(scope, candidates=(*ACTIONS, *(f"loiter:{r}" for r in refs))) if audit else None,
         readback,
+        flight_factory(scope.frame, remaining) if flight_factory else None,
     )
     p = producer(scope)
     host = LiveContinueEvidence(
@@ -270,6 +273,7 @@ def scenario(
         visible_provider=lambda **_: (capture, p),
         mission_first_capability=scope.capability,
         visible_site_bounds=survey,
+        visible_dynamics_sha256=dynamics_sha256,
     )
     if manifest:
         # Independent precondition only; exercises existing gate, never transmits.
