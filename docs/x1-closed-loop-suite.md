@@ -38,6 +38,12 @@ scripts/x1_model_gate.sh "$GGUF" --label x1fl-s31-repeat \
 
 如果合规动作被执行器因缺少与本轮绑定的运动证明或净空证据而拒绝，报告保留其真实回执与未达成的飞行检查，并单列证据范围拒绝。模型阈值按模型输出与 oracle 计算。带有协议或时序错误的轮仍可进入模型失败集。整体门禁仍需要飞行验收通过。
 
+### cadence 时序回执的非模型开关（可选，默认关闭）
+
+`--cadence-race-non-model` 是默认关闭的归因开关。开启后，若某轮相关 cadence 票据的回执 `reason` 是 `cadence_mode_changed` 或 `cadence_step_changed`，且模型回复给出了该用例的预期动作，已有的回执动作也与模型回复一致，则该轮不再作为 `expected_receipt` 分母中的未覆盖项，也不再因票据时序进入 `model_failures`；它会在 `gate.json` 的 `cadence_race_non_model_rounds` 和 `gate.md` 的“cadence-race 非模型轮次”一行单列计数。状态切换可能发生在执行器应用动作之前，此时回执的 `action` 为空。验收仍要求至少一条有效回执。执行器仍保留真实拒绝回执，`current_fw_airspeed_limit` 等运行包线或安全否决不受影响。模型动作错误、缺少模型回复或其它独立失败仍会照常失败，开关不会用 cadence 时序解释掩盖它们。
+
+理由来自 `/data/scratch/x1-scn-run/lr/REPORT-stdclear.md` §4 的逐轮对账：s43 的 `expected_receipt` 未覆盖轮次中，`mc-hover-waypoint-return` 有 2/106、`vtol-transect` 有 2/18、`quiet-cadence` 有 1/42 属于这两类回执。`vtol-transect` 还有 1/18 是 `current_fw_airspeed_limit`。这两类时序回执是 cadence 票在步骤或模式切换瞬间到达、被按执行器时序拒收，并非模型决策错误。默认关闭保证现有判定和输出逐字节不变；是否把这些轮次从默认口径中永久移出，仍需 TT 决定，因此在决定前只提供显式开关。
+
 ## 独立运行闭环套件
 
 在已应用本 lane 补丁的较新 Multi-Detect 工作树根目录运行。以下命令使用工作站上已有的 Iowa SDF、场地清单、部署模型和风速插件。用 `--world-root`、`--models-root`、`--site-inventory`、`--wind-plugin` 或 `--mission-package` 可替换相应的本机输入。默认模型服务器使用 CPU，SITL 渲染仍按原有流程申请 GPU。`--cuda-device N` 会显式把模型服务器放到物理卡 N。

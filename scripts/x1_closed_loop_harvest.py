@@ -45,10 +45,14 @@ _EVENT_TOOL_TYPES = frozenset({"target_found", "link_loss", "battery_drop"})
 # These vetoes describe the availability/binding of proof in the recorded run.
 # Do not exempt envelope, energy, airspeed, protocol or other safety rejections.
 _EVIDENCE_SCOPE_REASONS = ("missing_or_unbound_motion_proof", "unverified_clearance")
+# Cadence tickets can arrive exactly as the executor changes step or mode. These
+# receipts describe that timing race, not a model decision. They stay non-model
+# unless the optional cadence-race switch is explicitly enabled.
+CADENCE_RACE_REASONS = frozenset({"cadence_mode_changed", "cadence_step_changed"})
 _INFRASTRUCTURE_REASONS = frozenset({
     "request_unsent", "request_disrupted", "missing_receipt", "missing_turn_result",
     "backend_error", "missing_model_output", "result_after_receipt", "missing_sent_messages",
-    "oracle_unlabelable", "retask_timing_unscorable",
+    "oracle_unlabelable", "retask_timing_unscorable", "cadence_race_non_model",
 })
 
 
@@ -425,6 +429,7 @@ def harvest(
     event_tool_first: bool = False, check_retask_timing: bool = False,
     check_battery_structure: bool = False,
     validate_retask: Callable[[MissionPlan, dict], str | None] | None = None,
+    cadence_race_non_model: bool = False,
 ) -> tuple[list[dict], dict]:
     """Return failure SFT rows and additive metrics for one audit stream.
 
@@ -485,6 +490,8 @@ def harvest(
         deadline = _deadline_outcome(request, receipt or {})
         metrics[f"deadline_{deadline}"] += 1
         disrupted = _disrupted(receipt or {})
+        cadence_race = (cadence_race_non_model
+                        and (receipt or {}).get("reason") in CADENCE_RACE_REASONS)
         metrics["disrupted_requests"] += disrupted
         installed = (receipt or {}).get("status") == "installed" and receipt.get("action") == "retask"
         metrics["retasks_installed"] += installed
@@ -598,6 +605,8 @@ def harvest(
                     reasons.append("receipt_action_mismatch")
                 reasons.extend(reason for reason in terminal_reasons
                                if reason != "receipt_not_admitted" or evidence_reason is None)
+                if cadence_race:
+                    reasons.append("cadence_race_non_model")
             pending_rows.append(dict(request_id=request_id, call_index=index, reasons=reasons, label=label,
                                      label_error=label_error, sent=sent, result=result, receipt=receipt,
                                      evidence_scope_reason=evidence_reason,

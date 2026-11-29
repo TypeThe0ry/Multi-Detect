@@ -1,6 +1,7 @@
 """CPU contract tests for the gate wrapper and its strict default profile."""
 import hashlib
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -169,6 +170,76 @@ def test_stage_command_preserves_admission_environment(tmp_path, monkeypatch):
         env = kwargs["env"]
         assert env["RTF_MATRIX_START_LOAD_MAX"] == "70" and env[gate.FLIGHT_LOCK_FD_ENV] == "12"
         assert kwargs["pass_fds"] == (12,)
+
+
+FIXTURE = Path(__file__).parent / "fixtures/x1_model_gate_default"
+
+
+def fixture_gate_output(tmp_path, monkeypatch, *, cadence_race=False, observed=0):
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    checkpoint = tmp_path / "fake.gguf"
+    checkpoint.write_bytes(b"GGUF example")
+    sha = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+    (tmp_path / "SHA256SUMS").write_text(f"{sha}  {checkpoint.name}\n")
+    out = tmp_path / "stable"
+    extra = ["--cadence-race-non-model"] if cadence_race else []
+    args = gate.parse_args([str(checkpoint), "--output-root", str(out), "--label", "fixture", *extra])
+
+    def fake_stage(args, run_dir, stage, lock_fd):
+        (run_dir / stage).mkdir()
+        if stage == "live":
+            summary = fixture_summary()
+            if observed:
+                summary["cases"][0]["observed"]["cadence_race_non_model_rounds"] = observed
+            gate.write_json(run_dir / "live/summary.json", summary)
+            rows = ([{"failure_scope": "model", "messages": []},
+                     {"failure_scope": "evidence_scope", "messages": []}])
+            (run_dir / "live/failures.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return {"exit_status": 0}
+
+    assert gate.run_gate(args, run=fake_stage, lock_path=tmp_path / "host.lock") == 0
+    return out / "fixture"
+
+
+def normalize_gate_text(text, root):
+    repo = str(Path(gate.PROFILE).resolve().parents[2])
+    text = text.replace(str(root), "<TMP>").replace(repo, "<REPO>")
+    return re.sub(r"x1-model-gate-fixture-[^/\"\\]+", "x1-model-gate-fixture-<RUN>", text)
+
+
+def test_default_gate_output_matches_pre_change_fixture(tmp_path, monkeypatch):
+    destination = fixture_gate_output(tmp_path, monkeypatch)
+    for name in ("gate.json", "gate.md"):
+        assert normalize_gate_text((destination / name).read_text(), tmp_path) == (
+            FIXTURE / name).read_text()
+    report = gate.read_json(destination / "gate.json")
+    assert "cadence_race_non_model_rounds" not in report
+    assert "cadence-race 非模型轮次" not in (destination / "gate.md").read_text()
+
+
+def test_cadence_race_switch_reports_separate_round_count(tmp_path, monkeypatch):
+    destination = fixture_gate_output(tmp_path, monkeypatch, cadence_race=True, observed=3)
+    report = gate.read_json(destination / "gate.json")
+    assert report["cadence_race_non_model_rounds"] == 3
+    assert "- cadence-race 非模型轮次 3 次" in (destination / "gate.md").read_text()
+
+
+def test_cadence_race_flag_is_forwarded_to_suite(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "fake.gguf"
+    checkpoint.write_bytes(b"GGUF example")
+    commands = []
+
+    def fake_popen(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(pid=11111, wait=lambda: 0)
+
+    monkeypatch.setattr(gate.subprocess, "Popen", fake_popen)
+    args = gate.parse_args([str(checkpoint), "--cadence-race-non-model"])
+    gate.run_stage(args, tmp_path, "live", 12)
+    assert "--cadence-race-non-model" in commands[0]
+    args = gate.parse_args([str(checkpoint)])
+    gate.run_stage(args, tmp_path, "live", 12)
+    assert "--cadence-race-non-model" not in commands[1]
 
 
 def test_opt_in_cases_are_judged_only_when_they_ran():
