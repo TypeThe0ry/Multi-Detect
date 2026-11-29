@@ -186,6 +186,12 @@ class DecisionTick:
             raise ValueError("mission-first requires a durable event sink")
         self._mission_first_event = mission_first_event
         self._policy_configured = mission_first_policy is not None
+        if self._policy_configured:
+            self._policy_identity = {
+                "policy_id": mission_first_policy.profile_id,
+                "template_sha256": mission_first_policy.template_sha256,
+                "scope_sha256": mission_first_policy.scope_sha256,
+            }
         replay_port = _ReplayPort() if cpu_replay else None
         self.replay_commands = replay_port.commands if replay_port is not None else None
         self.native = native_port
@@ -399,10 +405,7 @@ class DecisionTick:
             trace["wire"] = wire
             if injected_results:
                 trace["injected_tool_results"] = injected_results
-        policy_audit = self.executor.last_policy_audit
-        if policy_audit is not None:
-            trace["mission_first_audit"] = {**policy_audit, "plan_sha256": self.plan_digest}
-        self._finish(request, now, admission, **trace)
+        self._finish(request, now, admission, policy_audit=self.executor.last_policy_audit, **trace)
         if admission.status == "installed":
             self.installed_retask = proved
             self.revision = self.executor.mission.plan_version
@@ -412,7 +415,7 @@ class DecisionTick:
                          "step_index": frame.active_motion_index, "plan_sha256": self.plan_digest,
                          "receive_monotonic_ns": time.monotonic_ns()})
 
-    def _finish(self, request, now, admission, **trace):
+    def _finish(self, request, now, admission, *, policy_audit=None, **trace):
         if self.tool_cancel is not None:
             self.tool_cancel.set()
             self.tool_cancel = None
@@ -433,14 +436,21 @@ class DecisionTick:
             event = {**receipt, "latency_ms": latency_ms, **self.provenance, **trace}
             if self._policy_configured:
                 try:
-                    if self._mission_first_event({"run_id": self.run_id, **event}) is not True:
+                    event.update(run_id=self.run_id, mission_first_policy=self._policy_identity,
+                                 mission_id=self.mission_id, revision=self.revision, plan_sha256=self.plan_digest,
+                                 mission_first_evaluated=policy_audit is not None)
+                    if policy_audit is not None:
+                        event["mission_first_audit"] = deepcopy(policy_audit)
+                    if self._mission_first_event(event) is not True:
                         raise OSError("mission-first event write not acknowledged")
                     self._mark("receipt", **event)
+                    if self.audit is not None:
+                        self.audit(deepcopy({"kind": "receipt", "suppressed": False, **event}))
                 except Exception as exc:
                     raise MissionFirstAuditError("required mission-first decision event lost") from exc
             else:
                 self._mark("receipt", **event)
-        if self.audit is not None:
+        if self.audit is not None and not self._policy_configured:
             _emit_audit(self.audit, kind="receipt", request_id=receipt["request_id"],
                         status=admission.status, action=admission.action, reason=admission.reason,
                         latency_ms=latency_ms, suppressed=suppressed)

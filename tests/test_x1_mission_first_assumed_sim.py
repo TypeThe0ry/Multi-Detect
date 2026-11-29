@@ -513,6 +513,59 @@ def test_runner_preflight_does_not_issue_and_live_handoff_does(inputs, tmp_path,
     )
 
 
+@pytest.mark.parametrize("lost", ["path", "file", "row"])
+def test_required_log_loss_makes_runner_fail(inputs, tmp_path, monkeypatch, lost):
+    kwargs, wire, lowered = inputs
+    monkeypatch.setattr(demo, "load_site", lambda *_: kwargs["site"])
+    monkeypatch.setattr(
+        demo,
+        "prepare",
+        lambda *_, **__: (
+            kwargs["collector_plan"],
+            lowered.steps,
+            {},
+            {"observed_margins": {}, "corridor_lowering": lowered},
+        ),
+    )
+    args = dict(
+        sentence=suite.CORRIDOR_DOGLEG_SENTENCE,
+        world=suite.SITE,
+        scenario=SCENARIO,
+        mission_package=demo.ROOT / suite.CORRIDOR_DOGLEG_PACKAGE,
+        slot=7,
+        assumed_sim_bounds=TEMPLATE,
+        mission_first_profile=PROFILE,
+        decision_cadence_s=10,
+        decision_port=9999,
+        generate_live_evidence=True,
+    )
+
+    def post(*_):
+        return json.dumps(wire)
+
+    def launch(run_args, *_unused):
+        record = _unused[-1]
+        episode = run_args.output / "episode"
+        episode.mkdir()
+        (episode / "episode.json").write_text("{}", encoding="utf-8")
+        if lost != "path":
+            events = run_args.output / "mission-first-events.jsonl"
+            record["contingency_scenario"]["mission_first_events_path"] = str(events)
+            if lost == "row":
+                events.write_text("", encoding="utf-8")
+                (episode / "mavlink.jsonl").write_text(json.dumps({
+                    "message_type": "scenario_decision_receipt", "run_id": "run", "request_id": "only-ticket",
+                    "action": "continue",
+                }) + "\n", encoding="utf-8")
+        return episode
+
+    output = tmp_path / "live"
+    assert demo.run(SimpleNamespace(**args, output=output, plan_only=False,
+                                    live_evidence_bounds=kwargs["site_bounds_path"]), post=post, launch=launch) == 1
+    flight = demo.read_object(output / "result.json")["flight"]
+    assert flight["status"] == "error" and "mission-first" in flight["reason"]
+
+
 def test_mission_first_ast_allowlist():
     symbols = {
         "SITLMissionFirstPolicy",
@@ -564,6 +617,12 @@ def test_mission_first_ast_allowlist():
     assert actual == {
         "scripts/run_x1_autonomy_demo.py",
         "scripts/generate_x1_assumed_sim_bounds.py",
+        # Suite and reporting tools observe or select the existing SITL opt-in.
+        "scripts/run_x1_closed_loop_suite.py",
+        "scripts/x1_closed_loop_harvest.py",
+        "scripts/x1_gate_trend.py",
+        "scripts/x1_mission_first_audit.py",
+        "scripts/x1_model_gate.py",
         "src/multidetect/autonomy/mission_package.py",
         "src/multidetect/autonomy/x1_contingency_executor.py",
         "src/multidetect/autonomy/x1_sitl_policy.py",

@@ -878,19 +878,23 @@ def finish_flight(episode, steps, record):
     metadata = read_object(episode / "episode.json")
     nominal_mc = record.get("nominal_mc", False)
     mavlink = _jsonl(episode / "mavlink.jsonl") or _jsonl(episode / "mavlink.jsonl.gz")
-    event_path = record.get("contingency_scenario", {}).get("mission_first_events_path")
-    if event_path is not None:
+    scenario = record.get("contingency_scenario", {})
+    event_path = scenario.get("mission_first_events_path")
+    if scenario.get("mission_first_profile") is not None:
+        from scripts.x1_mission_first_audit import passed as policy_passed
+        from scripts.x1_mission_first_audit import summarize_receipts
+
+        if event_path is None:
+            raise ValueError("mission-first event log missing")
         with Path(event_path).open(encoding="utf-8") as handle:
-            required_rows = list(map(json.loads, handle))
-        observed_rows = [row for row in mavlink if row.get("message_type") == "scenario_decision_receipt"]
-        required_receipts = {row["request_id"]: row for row in required_rows}
-        observed_receipts = {row["request_id"]: row for row in observed_rows}
-        if (len(required_receipts) != len(required_rows) or len(observed_receipts) != len(observed_rows)
-                or required_receipts.keys() != observed_receipts.keys() or any(
-            any(observed_receipts[key].get(field) != value for field, value in event.items() if field != "run_id")
-            for key, event in required_receipts.items()
-        )):
-            raise ValueError("mission-first event log and collector receipts disagree")
+            required_rows = list(map(strict_json_loads, handle))
+        receipt_rows = [{**row, "kind": "receipt"} for row in mavlink
+                        if row.get("message_type") == "scenario_decision_receipt"]
+        audit = summarize_receipts(receipt_rows, case_id="corridor-dogleg", policy_enabled=True,
+                                   events=required_rows)
+        scenario["mission_first_audit_result"] = audit
+        if not policy_passed(audit):
+            raise ValueError("mission-first event coverage or admission audit failed")
     rows = _jsonl(episode / "steps.jsonl")
     names = [step for step in steps if step.command is not None]
     replacements = [row for row in mavlink if row.get("message_type") == "scenario_plan_replaced"]
@@ -954,7 +958,7 @@ def finish_flight(episode, steps, record):
             kind = str(row.get("message_type", ""))
             if not kind.startswith("scenario_"):
                 continue
-            if (kind == "scenario_decision_receipt" and row.get("trigger") == "cadence"
+            if (event_path is None and kind == "scenario_decision_receipt" and row.get("trigger") == "cadence"
                     and row.get("action") == "continue" and row.get("status") == "rejected"
                     and row.get("reason") in QUIET_CADENCE_FLIGHT_STATE_REASONS):
                 quiet_rejected[row["reason"]] += 1
@@ -998,6 +1002,16 @@ def finish_flight(episode, steps, record):
         record["flight"]["native_handoff"] = native
     complete = (takeoff and landed and metadata.get("status") == "complete" and all(observed.values())
                 and prefix_ok and mc_only_confirmed)
+    if scenario.get("mission_first_profile") is not None:
+        native_commands = [row for row in mavlink if row.get("message_type") == "scenario_native_command"]
+        scenario["mission_first_observed_effects"] = {
+            "native_sends": sum(row.get("sent_monotonic_ns") is not None for row in native_commands),
+            "native_acks": sum(row.get("ack_result") is not None for row in native_commands),
+            "native_readbacks_confirmed": sum(row.get("message_type") == "scenario_native_handoff"
+                                              and row.get("status") == "confirmed" for row in mavlink),
+            "plan_replacements": len(replacements), "mission_complete": complete,
+            "return_home": return_home, "landed": landed,
+        }
     if nominal_mc:
         record["flight"]["mc_only_confirmed"] = mc_only_confirmed
     if native is not None:

@@ -21,6 +21,7 @@ from scripts.run_x1_closed_loop_suite import CASES, ROOT, interrupted, read_json
 
 from multidetect.autonomy.serialization import strict_json_loads
 from scripts.realworld.x1_lock import FLIGHT_LOCK_FD_ENV, LOCK, LockBusy, flight_lock
+from scripts.x1_mission_first_audit import passed as policy_passed
 
 PROFILE = ROOT / "configs/simulation/x1-model-gate-v1.json"
 OUTPUT_ROOT = Path("/data/scratch/cx/altair/x1-gate")
@@ -120,6 +121,29 @@ def evaluate_suite(summary, profile):
     return metrics, cases, aggregate, coverage
 
 
+def evaluate_policy(summary, *, enabled):
+    """Check per-attempt evidence before evaluating the model or release verdict."""
+    reports = summary.get("policy_audit", [])
+    line = "mission-first" if enabled else "legacy"
+    rows = summary.get("cases", [])
+    expected = {("corridor-dogleg", attempt["attempt"])
+                for row in rows if row["case"]["id"] == "corridor-dogleg"
+                for attempt in row.get("attempts", ())}
+    keys = {(report["case_id"], report["attempt"]) for report in reports}
+    checks = {
+        "audit_coverage": len(keys) == len(reports) and all(
+            report["line"] == line and policy_passed(report) for report in reports),
+        "no_hard_keep_admission": all(report["illegal_admissions"] == 0 for report in reports),
+    }
+    if not enabled:
+        checks["legacy_zero_relaxation"] = all(
+            report["unexpected_policy"] == report["relaxations"] == 0 for report in reports)
+    if enabled:
+        checks["dogleg_policy_samples"] = (bool(expected) and keys == expected
+                                          and len(rows) == 1 and rows[0]["status"] == "pass")
+    return checks, reports
+
+
 def compare(baseline, metrics, cases, evidence_count, baseline_dir):
     if (not isinstance(baseline, dict) or baseline.get("report_version") != 1
             or not isinstance(baseline.get("metrics"), dict) or not all(
@@ -191,6 +215,7 @@ def parse_args(argv=None):
     parser.add_argument("--llama-server", type=lambda value: Path(value).resolve())
     parser.add_argument("--cadence-race-non-model", action="store_true",
                         help="treat cadence_mode_changed/cadence_step_changed receipts as non-model timing")
+    parser.add_argument("--mission-first", action="store_true", help="gate the opt-in SITL dogleg policy line")
     parser.add_argument("--port", type=int, default=9957)
     args = parser.parse_args(argv)
     if not LABEL.fullmatch(args.label):
@@ -215,6 +240,8 @@ def run_stage(args, run_dir, name, lock_fd):
         command += ["--llama-server", str(args.llama_server)]
     if args.cadence_race_non_model:
         command += ["--cadence-race-non-model"]
+    if getattr(args, "mission_first", False):
+        command += ["--mission-first"]
     if name == "preflight":
         command += ["--plan-only"]
     env = {**os.environ, FLIGHT_LOCK_FD_ENV: str(lock_fd), "TMPDIR": str(run_dir)}
@@ -275,6 +302,13 @@ def markdown(report):
               f"- 模型轮延时直方图（ms）`{report['turn_latency_ms_histogram']}`",
               f"- 决策回执延时直方图（ms）`{report['receipt_latency_ms_histogram']}`",
               f"- 计时覆盖 `{report['coverage']}`"]
+    if "policy_checks" in report:
+        lines += ["", f"- 策略线 `{report['policy_line']}`，审计检查 `{report['policy_checks']}`"]
+        for row in report["policy_audit"]:
+            coverage = f"{row['matched']}/{row['relaxations']}" if row['relaxations'] else "无放宽样本"
+            lines.append(f"- `{row['case_id']}` 第 {row['attempt']} 次，已评估 {row['evaluated']} 票，"
+                         f"逐条审计覆盖 {coverage}，HARD/KEEP 非法准入 {row['illegal_admissions']}，"
+                         f"审计错误 {row['audit_errors']}，意外策略 {row['unexpected_policy']}")
     if baseline := report["baseline"]:
         lines += ["", f"## 基线比较 · {baseline['baseline_verdict']} → {report['verdict']}", "",
                   f"目录 `{baseline['path']}`", "", "| 指标 | 基线 → 当前 | 变化 | 门槛一致 |",
@@ -339,7 +373,16 @@ def run_gate(args, *, run=run_stage, lock_path=LOCK):
 
     live = run_dir / "live/summary.json"
     summary = read_json(live) if live.is_file() else {}
-    metrics, cases, counts, coverage = evaluate_suite(summary, profile)
+    policy_enabled = getattr(args, "mission_first", False)
+    policy_checks, policy_reports = evaluate_policy(summary, enabled=policy_enabled)
+    if policy_enabled:
+        metrics, counts, coverage = {}, {}, {}
+        cases = [{"case_id": row["case"]["id"], "flight_status": row["status"],
+                  "flight_checks": row["checks"], "model_checks": {}, "evidence_scope_rejections": 0,
+                  "verdict": "PASS" if row["status"] == "pass" and all(row["checks"].values()) else "FAIL"}
+                 for row in summary.get("cases", ())]
+    else:
+        metrics, cases, counts, coverage = evaluate_suite(summary, profile)
     scopes = split_failures(run_dir)
     evidence_count = counts.get("evidence_scope_rejections", 0)
     if error is None:
@@ -347,6 +390,7 @@ def run_gate(args, *, run=run_stage, lock_path=LOCK):
         if not summary:
             error = "live suite produced no summary"
     passed = (error is None and stages.get("live", {}).get("exit_status") == 0
+              and all(policy_checks.values())
               and all(row["verdict"] == "PASS" for row in (*metrics.values(), *cases)))
     report = {
         "report_version": 1, "verdict": "PASS" if passed else "FAIL", "label": args.label,
@@ -355,8 +399,13 @@ def run_gate(args, *, run=run_stage, lock_path=LOCK):
         "evidence_scope_reasons": counts.get("evidence_scope_reason_counts", {}),
         "turn_latency_ms_histogram": counts.get("turn_latency_ms_histogram", {}),
         "receipt_latency_ms_histogram": counts.get("receipt_latency_ms_histogram", {}),
-        "baseline": compare(baseline, metrics, cases, evidence_count, args.baseline) if args.baseline else None,
+        "baseline": (compare(baseline, metrics, cases, evidence_count, args.baseline)
+                     if baseline is not None and not policy_enabled
+                     and baseline.get("policy_line", "legacy") == "legacy" else None),
     }
+    if policy_reports or policy_enabled:
+        report.update(policy_line="mission-first" if policy_enabled else "legacy",
+                      policy_checks=policy_checks, policy_audit=policy_reports)
     if args.cadence_race_non_model:
         report["cadence_race_non_model_rounds"] = sum(
             row.get("observed", {}).get("cadence_race_non_model_rounds", 0)

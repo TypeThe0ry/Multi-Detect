@@ -16,6 +16,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.x1_mission_first_audit import passed, summarize_receipts
+
 
 # The suite can be staged before the contract sources land in its worktree.
 # Scope the extra search paths to these imports.
@@ -430,6 +432,7 @@ def harvest(
     check_battery_structure: bool = False,
     validate_retask: Callable[[MissionPlan, dict], str | None] | None = None,
     cadence_race_non_model: bool = False,
+    mission_first: bool = False, mission_first_events=None, mission_first_event_errors=0,
 ) -> tuple[list[dict], dict]:
     """Return failure SFT rows and additive metrics for one audit stream.
 
@@ -447,7 +450,14 @@ def harvest(
     carry the original messages without an assistant target. Independent model
     failures retain a separate SFT row.
     """
+    trace_rows = list(trace_rows)
+    policy = summarize_receipts(trace_rows, case_id=case_id, policy_enabled=mission_first,
+                                events=mission_first_events, event_errors=mission_first_event_errors)
     rows, metrics = [], _metrics()
+    if mission_first or case_id == "corridor-dogleg" or not passed(policy):
+        metrics["policy_audit"] = policy
+    if not mission_first and not passed(policy):
+        return rows, metrics
     metrics["attempts"] = 1
     case_expectations = expected_by_request if expected_by_request is not None else {}
     context = dict(case_id=case_id, attempt=attempt, fault=fault, episode_id=f"{case_id}:{attempt}",
@@ -472,6 +482,16 @@ def harvest(
             metrics["duplicate_trace_rows"] += 1
         else:
             destination[key] = position, row
+
+    if mission_first:
+        # Check trace structure without consulting the legacy oracle or producing SFT targets.
+        metrics["requests"] = len(tickets)
+        for ticket in tickets.values():
+            metrics["requests_opened"] += "request_opened" in ticket
+            metrics["receipts"] += "receipt" in ticket
+            metrics["missing_receipts"] += "receipt" not in ticket
+            metrics["orphan_results"] += len(ticket["turn_result"].keys() - ticket["turn_sent"].keys())
+        return rows, metrics
 
     for request_id, ticket in tickets.items():
         _, opened = ticket.get("request_opened", (None, None))

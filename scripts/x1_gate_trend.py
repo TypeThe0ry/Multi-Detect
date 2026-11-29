@@ -122,23 +122,23 @@ def markdown(gates) -> str:
         "| --- | --- | ---: | --- | ---: | ---: |",
     ]
     for name in _metric_names(gates):
-        first = None
-        previous = None
-        for index, gate in enumerate(gates):
+        first = {}
+        previous = {}
+        for gate in gates:
+            line = gate["report"].get("policy_line", "legacy")
             metric = (gate["report"].get("metrics") or {}).get(name)
             if isinstance(metric, dict):
                 value = metric.get("value")
                 verdict = metric.get("verdict", MISSING)
             else:
                 value, verdict = None, MISSING
-            if index == 0:
-                first = value
+            first.setdefault(line, value)
             lines.append(
                 f"| {name} | {gate['label']} | {_value(value)} | {verdict} | "
-                f"{_delta(value, first) if index else MISSING} | "
-                f"{_delta(value, previous) if index else MISSING} |"
+                f"{_delta(value, first[line]) if line in previous else MISSING} | "
+                f"{_delta(value, previous.get(line))} |"
             )
-            previous = value
+            previous[line] = value
 
     lines += ["", "## 模型失败原因计数", ""]
     reason_names = []
@@ -190,6 +190,37 @@ def markdown(gates) -> str:
             lines.append(f"| {name} | " + " | ".join(cells) + " |")
     else:
         lines.append("无覆盖计数。")
+    if any("policy_audit" in gate["report"] for gate in gates):
+        lines += ["", "## SITL 策略审计", ""]
+        for line in ("legacy", "mission-first"):
+            lines += [f"### {line}", "",
+                      "| 标签 | 场景 | 次数 | 评估票 | 放宽逐条覆盖 | 审计错误 | 非法准入 |",
+                      "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+            group_rows = []
+            for gate in gates:
+                for attempt in gate["report"].get("policy_audit", ()):
+                    if attempt["line"] != line:
+                        continue
+                    coverage = (f"{attempt['matched']}/{attempt['relaxations']}"
+                                if attempt["relaxations"] else "无放宽样本")
+                    lines.append(f"| {gate['label']} | {attempt['case_id']} | {attempt['attempt']} | "
+                                 f"{attempt['evaluated']} | {coverage} | {attempt['audit_errors']} | "
+                                 f"{attempt['illegal_admissions']} |")
+                    group_rows.extend((gate['label'], attempt['attempt'], group) for group in attempt['groups'])
+            if not any(attempt["line"] == line for gate in gates
+                       for attempt in gate["report"].get("policy_audit", ())):
+                lines += ["", "无用例审计。"]
+            if group_rows:
+                lines += ["", "| 标签 | 次数 | Policy | 模板 SHA-256 | Scope SHA-256 | 场景 | 动作 | Phase | 原因 | "
+                          "Eligible | Candidate | Admitted | Blocked | 证据缺失 |",
+                          "| --- | ---: | --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+                for label, attempt, group in group_rows:
+                    fields = ("policy_id", "template_sha256", "scope_sha256", "scenario", "action", "phase",
+                              "reason", "eligible", "candidate", "admitted", "blocked", "evidence_missing")
+                    lines.append("| " + " | ".join(map(str, (label, attempt, *(group[k] for k in fields)))) + " |")
+            else:
+                lines += ["", "无策略细分样本。"]
+            lines.append("")
     return "\n".join(lines) + "\n"
 
 

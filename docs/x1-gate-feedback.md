@@ -73,3 +73,8 @@ TMPDIR="$PWD/.tmp" python -m pytest tests/test_x1_gate_feedback.py -q -p no:xdis
 - oracle 标签本身来自门禁回放，不是新增飞行证据；转换只修正格式和身份回显，不证明真实鲁棒性。
 - `failure_reasons` 是逐轮诊断码，一个失败轮可有多个原因，因此原因计数总和可以大于模型失败行数。
 - 较早日志若缺少 `gate.json`，趋势脚本无法读取该目录；转换脚本仍可处理其中的失败 JSONL。
+## SITL mission-first 审计
+
+`--mission-first` 选择 `corridor-dogleg` 的独立门禁。`gate.json` 与趋势表按 `legacy` 和 `mission-first` 展示，每组注明策略 ID、模板 SHA-256、scope SHA-256、场景、动作、phase 和原因。`eligible` 统计进入软门分类的票据，`candidate` 统计拟放宽与已放宽，`admitted` 统计实际准入，`blocked` 统计阻断或未实现的候选，`evidence_missing` 统计已分类的未知证据。零放宽时显示无放宽样本。架次级另存原生 send、ACK、读回、任务和返航/接地结果。
+
+门禁要求无策略架次的策略激活及实际放宽为零，启用策略时每条放宽对应唯一、完整的持久审计，HARD/KEEP 非法准入为零。审计不完整即失败。mission-first harvest 仅生成观测与门禁统计，SFT 失败文件为空，旧 oracle 继续为 legacy 训练反馈提供标签。
