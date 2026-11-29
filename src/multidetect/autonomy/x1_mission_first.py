@@ -122,6 +122,13 @@ class Battery:
 
 
 @dataclass(frozen=True, slots=True)
+class VisibleBattery(Battery):
+    """A direct wire interval, not inferred sensor center/error or pack capacity."""
+
+    visible_interval_wh: Bounds | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class HardClock:
     """One verified clock domain. A plan budget is never supplied here."""
 
@@ -171,6 +178,13 @@ class Environment:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "terrain_slices", tuple(self.terrain_slices))
+
+
+@dataclass(frozen=True, slots=True)
+class VisibleEnvironment(Environment):
+    """Certified wire summary; never synthesize a terrain slice from it."""
+
+    terrain_summary: Clearance = Clearance.UNKNOWN
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,6 +296,9 @@ def _rounded(value: Fraction, direction: float) -> float:
 def _battery_bounds(battery: Battery | None) -> tuple[Bounds | None, Quality]:
     if battery is None:
         return None, Quality.MISSING
+    if isinstance(battery, VisibleBattery) and battery.visible_interval_wh is not None:
+        quality = _combine(battery.quality, _bounds(battery.visible_interval_wh))
+        return (battery.visible_interval_wh if quality is Quality.VERIFIED else None), quality
     independent = battery.independent_remaining_wh
     quality = _combine(
         battery.quality, _quality(battery.remaining_wh), _quality(battery.absolute_error_wh),
@@ -325,15 +342,23 @@ def _reach(demand: Bounds, available: Bounds | None) -> Reachability:
     return Reachability.UNKNOWN
 
 
-def _slack(demand: Bounds, available: Bounds | None, reserve: float) -> float | None:
+def _slack(demand: Bounds, available: Bounds | None, reserve: float, *, fixed_point=False) -> float | None:
     if available is None or _bounds(demand) is not Quality.VERIFIED:
         return None
     # Saturation is not evidence. Keep unrepresentable audit values absent.
+    if fixed_point:
+        a, d, r = map(lambda x: Fraction(str(x)), (available.lower, demand.upper, reserve))
+        return float(a - d - r)
     value = available.lower - demand.upper - reserve
     return value if isfinite(value) else None
 
 
 def _terrain(environment: Environment) -> tuple[Clearance, bool]:
+    if isinstance(environment, VisibleEnvironment):
+        if (not isinstance(environment.terrain_summary, Clearance)
+                or environment.terrain_slices or environment.terrain_complete):
+            return Clearance.UNKNOWN, True
+        return environment.terrain_summary, False
     clear = environment.terrain_complete is True and bool(environment.terrain_slices)
     collision = invalid = False
     for index, section in enumerate(environment.terrain_slices):
@@ -395,7 +420,7 @@ def _invalid_emergency(emergency: Emergency) -> bool:
     )
 
 
-def evaluate(policy: Policy, evidence: Evidence) -> Decision:
+def evaluate(policy: Policy, evidence: Evidence, *, report_bound_hazards: bool = False) -> Decision:
     """Collect independent findings, in HARD, KEEP, RELAX, then audit order."""
     if not isinstance(policy, Policy):
         raise TypeError("an explicit Policy is required")
@@ -411,10 +436,10 @@ def evaluate(policy: Policy, evidence: Evidence) -> Decision:
         )
         if established is not True
     )
-    if prerequisite_failures:
+    if prerequisite_failures and not (report_bound_hazards and evidence.proof_bound):
         return Decision(prerequisite_failures)
 
-    reasons: list[Reason] = []
+    reasons: list[Reason] = list(prerequisite_failures)
 
     def record(level: Level, code: Code) -> None:
         reason = Reason(level, code)
@@ -515,11 +540,13 @@ def evaluate(policy: Policy, evidence: Evidence) -> Decision:
         if _quality(reserve) is not Quality.VERIFIED:
             record(Level.KEEP, Code.INVALID_EVIDENCE)
         else:
-            slack = _slack(demand, available, reserve)
+            slack = _slack(demand, available, reserve, fixed_point=isinstance(environment, VisibleEnvironment))
             if slack is not None and slack < 0 and state is Reachability.PROVEN_REACHABLE:
                 both_reachable = energy is Reachability.PROVEN_REACHABLE and time in (
                     Reachability.PROVEN_REACHABLE, Reachability.NOT_APPLICABLE)
-                level = Level.RELAX if both_reachable else Level.AUDIT
+                level = (Level.KEEP if isinstance(environment, VisibleEnvironment)
+                         and evidence.action is not Action.CONTINUE else
+                         Level.RELAX if both_reachable else Level.AUDIT)
                 record(level, code)
         slacks.append(slack)
 
@@ -555,6 +582,8 @@ def select_action(
     candidates: Mapping[Action, Evidence],
     *,
     preference: Sequence[Action] = DEFAULT_PREFERENCE,
+    strict: bool = False,
+    global_emergency: tuple[Emergency, Bounds | None] | None = None,
 ) -> Selection:
     """Pure oracle/gate selection: neither authorize nor dispatch anything.
 
@@ -584,10 +613,10 @@ def select_action(
         if evidence.action is not action:
             blockers[action] = (Reason(Level.KEEP, Code.ACTION_INTERLOCK),)
             continue
-        decision = decisions[action] = evaluate(policy, evidence)
+        decision = decisions[action] = evaluate(policy, evidence, report_bound_hazards=strict)
         degraded = evidence.quality is not Quality.VERIFIED
         reasons = tuple(r for r in decision.reasons if r.level in (Level.HARD, Level.KEEP))
-        if action is Action.CONTINUE:
+        if action is Action.CONTINUE and not strict:
             degraded_continue = degraded
             reasons = tuple(
                 r for r in reasons
@@ -606,7 +635,8 @@ def select_action(
         return Selection(action, MappingProxyType(blockers), decisions.get(action), unavailable)
 
     immediate_required = Reason(Level.HARD, Code.IMMEDIATE_LANDING_REQUIRED)
-    if immediate_required in blockers.get(Action.CONTINUE, ()):
+    if (immediate_required in blockers.get(Action.CONTINUE, ())
+            or (global_emergency is not None and _emergency_required(*global_emergency))):
         for action in blockers:
             if action is not Action.LAND_NOW and immediate_required not in blockers[action]:
                 blockers[action] = (immediate_required, *blockers[action])

@@ -628,6 +628,7 @@ def test_mission_first_ast_allowlist():
         "src/multidetect/autonomy/x1_sitl_policy.py",
         "src/multidetect/sim_teacher/x1_scenario_decision.py",
         # Offline, pure oracle evidence; no executor or SITL capabilities.
+        "scripts/build_x1_flight_loop_sft.py",
         "src/multidetect/autonomy/x1_visible_evidence.py",
         "src/multidetect/autonomy/x1_visible_battery.py",
         "src/multidetect/autonomy/x1_visible_calibration.py",

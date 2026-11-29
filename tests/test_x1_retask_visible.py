@@ -26,6 +26,12 @@ from multidetect.sim_teacher.x1_visible_retask import (
 )
 
 
+requires_tokenizers = pytest.mark.skipif(
+    __import__("importlib.util").util.find_spec("tokenizers") is None,
+    reason="wire v2 token-budget checks need the tokenizers package (live venv-vlm has it)",
+)
+
+
 @pytest.fixture
 def boundary(c1, monkeypatch):
     terrain = c1[4]
@@ -211,6 +217,7 @@ def test_no_offer_without_complete_contract(boundary, change):
     assert context["route_slot"].prepared is None
 
 
+@requires_tokenizers
 def test_menu_wire_tools_plan_and_resource_equalities(boundary):
     offer = preview_retask(*boundary[:4], **boundary[4])
     assert offer is not None
@@ -251,10 +258,14 @@ def test_menu_wire_tools_plan_and_resource_equalities(boundary):
         )
 
 
+@requires_tokenizers
 @pytest.mark.parametrize(
     ("variant", "expected"),
     [
         ("exact", "mission_plan_replaced"),
+        ("v2_exact", "mission_plan_replaced"),
+        ("v2_tampered", "visible_v2_candidate_mismatch"),
+        ("v2_low_reserve", "visible_v2_candidate_mismatch"),
         ("tampered", "retask_candidate_plan_mismatch"),
         ("one_tool", "retask_candidate_tools_mismatch"),
         ("no_authorization", "retask_candidate_not_offered"),
@@ -265,6 +276,9 @@ def test_menu_wire_tools_plan_and_resource_equalities(boundary):
 def test_decision_tick_tool_runner_and_slot(boundary, variant, expected):
     live, frame, _, reading, context = boundary
     captured = frame.mission_first_inputs.visible_proof
+    if variant in ("v2_exact", "v2_tampered"):
+        # Synthetic high-SoC contract vector; not a measured C1 flight.
+        captured = replace(captured, battery_proof=replace(captured.battery_proof, b=(92, 93)))
     capture = captured.capture
     capture = replace(
         capture,
@@ -310,7 +324,7 @@ def test_decision_tick_tool_runner_and_slot(boundary, variant, expected):
                 )
             )
         plan = recipe()
-        if variant == "tampered":
+        if variant in ("tampered", "v2_tampered"):
             plan["steps"][0]["params"]["radius_m"] = 57
         return json.dumps(
             dict(
@@ -326,6 +340,14 @@ def test_decision_tick_tool_runner_and_slot(boundary, variant, expected):
 
     task = "Return home and land." if variant == "no_authorization" else AUTHORIZED_TASK
     context["task"] = task
+    v2 = variant.startswith("v2_")
+    backend.x1_wire_version = 2 if v2 else 1
+    backend.x1_task = task
+
+    def visible_ticket(frame, request):
+        return live.preview_visible_ticket(frame, request, **{
+            k: context[k] for k in ("custom_mode", "lifecycle", "route_owner", "native_available", "plan_digest")
+        })
 
     def produce(frame, request, reading, *, offered=None, decision=None):
         offer = preview_retask(live, frame, request, reading, offered=offered, **context)
@@ -348,6 +370,7 @@ def test_decision_tick_tool_runner_and_slot(boundary, variant, expected):
         mission_first_policy=live._visible_capability,
         mission_first_event=lambda _: True,
         scoped_retask_task=task,
+        visible_wire=v2, sitl_transport=v2,
         tool_runner=ToolRunner(PerceptionSources(injected_target=lambda: reading), clock_ms=now),
     )
     try:
@@ -358,6 +381,7 @@ def test_decision_tick_tool_runner_and_slot(boundary, variant, expected):
             step_boundary=True,
             perception=perception,
             visible_retask=produce,
+            visible_ticket=visible_ticket if v2 else None,
         )
         reply = runtime.future.result(timeout=2)
         assert ("retask_menu" in requests[-1]) == (variant != "no_authorization")
@@ -369,7 +393,13 @@ def test_decision_tick_tool_runner_and_slot(boundary, variant, expected):
         runtime.tick(frame, step_boundary=True, perception=perception, visible_retask=produce)
         assert runtime.recent_receipts[-1]["reason"] == expected
         assert runtime.pending_retask is None
-        if variant == "exact":
+        if v2:
+            assert requests[-1]["recovery"] == requests[0]["recovery"]
+            selected = None if variant == "v2_low_reserve" else ("retask", 0)
+            assert runtime.executor.last_visible_audit["oracle"] == selected
+            if variant == "v2_low_reserve":
+                assert "mf_energy_reserve_shortfall" in runtime.executor.last_visible_audit["blocking_reasons"]["retask"]
+        if variant in ("exact", "v2_exact"):
             route = slot.installed_at(4)
             assert route.revision == runtime.revision == 2
             assert route.plan_sha256 == runtime.plan_digest == offer.plan_sha256

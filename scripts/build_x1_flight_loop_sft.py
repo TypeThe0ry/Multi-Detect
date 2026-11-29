@@ -33,7 +33,7 @@ from multidetect.autonomy.x1_perception_tools import (
     RouteReading,
     ToolRunner,
 )
-from multidetect.autonomy.x1_request_wire import render_x1_request
+from multidetect.autonomy.x1_request_wire import V2_LEGEND, render_x1_request
 from multidetect.sim_teacher.x1_live_clearance import LiveContinueEvidence
 from multidetect.sim_teacher.x1_retask import AirborneRouteSlot
 
@@ -152,6 +152,16 @@ def _follow_plan():
 
 def policy(request):
     """Synthetic pilot oracle. Its only episode-dependent input is the on-wire request."""
+    if request.get('wire_v') == 2:
+        from multidetect.autonomy.x1_mission_first import Action
+        from multidetect.autonomy.x1_visible_evidence import select_v2
+
+        chosen = select_v2(request).key
+        if chosen is None:
+            return None  # No invented v2 label. Captured producer tickets only.
+        action, _ = chosen
+        params = {'plan': request['retask_menu']['plan']} if action is Action.RETASK else {}
+        return {'schema': DECISION_SCHEMA, **_identity(request), 'action': action.value, 'params': params}
     perception = request["perception"]
     attempted = {row["tool"] for row in perception["results"]}
     state = request["state"]
@@ -818,8 +828,16 @@ def rows_for_window(split, category, window):
     for request, label in window.turns:
         index = request["perception"]["call_index"]
         rendered = render_x1_request(task=window.replay.task, base_request=request, style="canonical")
+        if request.get('wire_v') == 2:
+            from multidetect.autonomy.x1_visible_evidence import label_is_trainable, select_v2
+
+            expected = policy(rendered.request)
+            chosen = select_v2(rendered.request).key
+            admitted = getattr(window, 'visible_live_admission', {}).get(index, ())
+            if expected is None or label != expected or not label_is_trainable(chosen, admitted):
+                continue  # Require an admission for the exact (Action, ID); never relabel a capture.
         prompt = [
-            {"role": "system", "content": SYSTEM},
+            {"role": "system", "content": SYSTEM + (V2_LEGEND if request.get('wire_v') == 2 else '')},
             {"role": "user", "content": rendered.user_content},
         ]
         yield (

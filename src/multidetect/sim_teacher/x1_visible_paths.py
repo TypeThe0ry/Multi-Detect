@@ -362,7 +362,8 @@ def ticket_preview(
             and readback.confirmed_step_index == start_index
             and readback.confirmed_terminal_step_id == suffix[-1].source_step_id
             and readback.confirmed_terminal_primitive == suffix[-1].primitive
-            and key[-1] == (computed if request.get("trigger") == "cadence" else plan_digest)
+            and (key[-1] == computed if request.get("trigger") == "cadence"
+                 else key[-1] in (plan_digest, computed))
         ):
             installed_sha = computed
     native_rtl = live.native_returns.get(len(live.corridor.legs) + 2)

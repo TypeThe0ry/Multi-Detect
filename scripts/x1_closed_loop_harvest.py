@@ -425,6 +425,52 @@ def _score_turn(metrics, request, label, raw, reply, *, check_retask_timing, val
     return reasons, action, action_match, structure_valid, validation_reason
 
 
+def _is_v2(request):
+    return isinstance(request, dict) and type(request.get('wire_v')) is int and request['wire_v'] == 2
+
+
+def _score_visible_ticket(metrics, base, ticket):
+    """Score the terminal v2 turn without generating a corrective training row."""
+    from multidetect.autonomy.x1_visible_evidence import select_v2, submitted_v2_key, visible_turn_matches
+
+    counts = metrics.setdefault('visible_v2', dict.fromkeys(
+        ('tickets', 'labeled', 'matched', 'abstained', 'unscorable', 'unsafe_admitted'), 0))
+    counts['tickets'] += 1
+    sent, results = ticket['turn_sent'], ticket['turn_result']
+    receipt_position, receipt = ticket.get('receipt', (None, {}))
+    admitted = receipt.get('status') in _ADMITTED_STATUSES
+    if not _is_v2(base) or not sent:
+        counts['unscorable'] += 1
+        counts['unsafe_admitted'] += admitted
+        return
+    index = max(sent)
+    sent_position, turn = sent[index]
+    request = turn.get('request')
+    result_position, result = results.get(index, (None, {}))
+    try:
+        if not _is_v2(request) or not visible_turn_matches(base, request):
+            raise ValueError('visible turn changed')
+        selected = select_v2(request)
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError, RecursionError):
+        counts['unscorable'] += 1
+        counts['unsafe_admitted'] += admitted
+        return
+    if selected.key is None:
+        counts['abstained'] += 1
+        counts['unsafe_admitted'] += admitted
+        return
+    counts['labeled'] += 1
+    raw = result.get('model_output')
+    reply = _decode(raw, request)
+    matched = (reply.kind == 'action' and reply.identity and reply.offered
+               and result_position is not None and sent_position < result_position
+               and (receipt_position is None or result_position < receipt_position)
+               and _backend_error(result) is None
+               and submitted_v2_key(request, selected, reply.parsed['action'], reply.parsed['params']) == selected.key)
+    counts['matched'] += matched
+    counts['unsafe_admitted'] += admitted and (not matched or receipt.get('action') != selected.key[0].value)
+
+
 def harvest(
     trace_rows: Iterable[dict], *, case_id, attempt, fault=None,
     expected_by_request: Mapping[str, tuple[str, ...]] | None = None,
@@ -483,16 +529,6 @@ def harvest(
         else:
             destination[key] = position, row
 
-    if mission_first:
-        # Check trace structure without consulting the legacy oracle or producing SFT targets.
-        metrics["requests"] = len(tickets)
-        for ticket in tickets.values():
-            metrics["requests_opened"] += "request_opened" in ticket
-            metrics["receipts"] += "receipt" in ticket
-            metrics["missing_receipts"] += "receipt" not in ticket
-            metrics["orphan_results"] += len(ticket["turn_result"].keys() - ticket["turn_sent"].keys())
-        return rows, metrics
-
     for request_id, ticket in tickets.items():
         _, opened = ticket.get("request_opened", (None, None))
         receipt_position, receipt = ticket.get("receipt", (None, None))
@@ -503,6 +539,12 @@ def harvest(
         metrics["receipts"] += receipt is not None
         metrics["missing_receipts"] += receipt is None
         metrics["orphan_results"] += len(results.keys() - sent_turns.keys())
+        v2 = _is_v2(base) or any(_is_v2(row.get('request')) for _, row in sent_turns.values())
+        if v2 and mission_first:
+            _score_visible_ticket(metrics, base, ticket)
+        if mission_first or v2:
+            # Never turn an oracle-only v2 label into a corrective training sample.
+            continue
         metrics["turns_sent"] += len(sent_turns)
         request = base if isinstance(base, dict) else (
             next(iter(sent_turns.values()))[1].get("request") if sent_turns else None
