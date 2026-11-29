@@ -162,7 +162,11 @@ def verify_source(source: Path, *, verify_export_sha256: bool = True) -> dict[st
             errors.append("source manifest.files contains a non-object")
             continue
         relative = entry.get("path")
-        if not isinstance(relative, str) or Path(relative).is_absolute() or ".." in Path(relative).parts:
+        if (
+            not isinstance(relative, str)
+            or Path(relative).is_absolute()
+            or ".." in Path(relative).parts
+        ):
             errors.append(f"unsafe source path: {relative!r}")
             continue
         path = source / relative
@@ -197,7 +201,9 @@ def verify_source(source: Path, *, verify_export_sha256: bool = True) -> dict[st
     return manifest
 
 
-def _model_files(source_manifest: dict[str, Any], source: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+def _model_files(
+    source_manifest: dict[str, Any], source: Path
+) -> tuple[dict[str, Any], dict[str, Any]]:
     models: list[dict[str, Any]] = []
     mmprojs: list[dict[str, Any]] = []
     for entry in source_manifest.get("files") or []:
@@ -261,7 +267,10 @@ def _smoke_body() -> bytes:
             {
                 "role": "user",
                 "content": json.dumps(
-                    {"task": "Bundle smoke test: link loss while returning home.", "request": SMOKE_REQUEST},
+                    {
+                        "task": "Bundle smoke test: link loss while returning home.",
+                        "request": SMOKE_REQUEST,
+                    },
                     separators=(",", ":"),
                 ),
             },
@@ -283,7 +292,12 @@ def _copy_or_link(source: Path, destination: Path, mode: str) -> None:
 def _file_entries(bundle_dir: Path) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     for path in sorted(bundle_dir.rglob("*")):
-        if not path.is_file() or path == bundle_dir / "manifest.json":
+        if (
+            not path.is_file()
+            or path == bundle_dir / "manifest.json"
+            or "__pycache__" in path.parts
+            or path.suffix == ".pyc"
+        ):
             continue
         relative = path.relative_to(bundle_dir).as_posix()
         entry = {
@@ -388,7 +402,11 @@ def build_bundle(
         if sha256_file(destination) != record["sha256"]:
             raise ValueError(f"staged model hash mismatch: {destination}")
 
-    shutil.copytree(DEPLOY_DIR, output / "systemd")
+    shutil.copytree(
+        DEPLOY_DIR,
+        output / "systemd",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
     for name in ("x1-altair-healthcheck",):
         path = output / "systemd" / name
         if path.exists():
@@ -402,7 +420,12 @@ def build_bundle(
 
     source_dir = output / "source"
     source_dir.mkdir()
-    for name in ("manifest.json", "manifest.json.sha256", "export-provenance.json", "export.sha256"):
+    for name in (
+        "manifest.json",
+        "manifest.json.sha256",
+        "export-provenance.json",
+        "export.sha256",
+    ):
         path = source / name
         if path.is_file():
             shutil.copy2(path, source_dir / name)
@@ -496,7 +519,9 @@ def build_bundle(
             "target_budget_bytes": TARGET_BUDGET_BYTES,
             "resident_weights_bytes": resident,
             "kv_cache": kv,
-            "estimated_weights_plus_kv_bytes": resident + kv["upper_bound_if_swa_uses_full_context_bytes"],
+            "estimated_weights_plus_kv_bytes": (
+                resident + kv["upper_bound_if_swa_uses_full_context_bytes"]
+            ),
             "measured": False,
             "note": (
                 "Planning estimate only. Unified memory also holds the OS, camera buffers, "
@@ -552,7 +577,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument(
-        "--model-mode", choices=("copy", "link"), default="copy", help="Stage GGUF by copy or symlink"
+        "--model-mode",
+        choices=("copy", "link"),
+        default="copy",
+        help="Stage GGUF by copy or symlink",
     )
     parser.add_argument("--model-name", default="LFM3-Omni-2B")
     parser.add_argument("--seed", type=int, help="Training seed; defaults to the provenance tag")

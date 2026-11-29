@@ -374,7 +374,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle-dir", type=Path, required=True)
     parser.add_argument(
-        "--offline", action="store_true", help="Verify hashes only (default when --online is absent)"
+        "--offline",
+        action="store_true",
+        help="Verify hashes only (default when --online is absent)",
     )
     parser.add_argument("--online", action="store_true", help="Send the smoke decision request")
     parser.add_argument(
