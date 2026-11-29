@@ -33,6 +33,7 @@ from multidetect.autonomy.x1_perception_tools import (
     RouteReading,
     ToolRunner,
 )
+from multidetect.autonomy.x1_request_wire import render_x1_request
 from multidetect.sim_teacher.x1_live_clearance import LiveContinueEvidence
 from multidetect.sim_teacher.x1_retask import AirborneRouteSlot
 
@@ -816,12 +817,10 @@ def generate(split, root=ROOT, *, replicas=None):
 def rows_for_window(split, category, window):
     for request, label in window.turns:
         index = request["perception"]["call_index"]
+        rendered = render_x1_request(task=window.replay.task, base_request=request, style="canonical")
         prompt = [
             {"role": "system", "content": SYSTEM},
-            {
-                "role": "user",
-                "content": canonical_json({"task": window.replay.task, "request": request}),
-            },
+            {"role": "user", "content": rendered.user_content},
         ]
         yield (
             {

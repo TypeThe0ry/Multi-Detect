@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from typing import Literal
 
 from .airframe_profile import AirframeProfile
 from .mission_package import CorridorBounds, MissionPackage, check_plan_against_package
@@ -12,6 +13,8 @@ from .mission_plan import MissionPlan, validate_mission_plan
 from .x1_mission import X1PlanError
 from .serialization import canonical_sha256, require_sha256, strict_json_loads
 from .x1_contingency_state import STATE_SCHEMA, require_token
+
+TicketKind = Literal["event", "cadence"]
 
 REQUEST_SCHEMA = "x1.contingency.request.v1"
 DECISION_SCHEMA = "x1.contingency.decision.v1"
@@ -566,8 +569,13 @@ class X1ContingencyExecutor:
         return self._native_owner
 
     def open_request(self, snapshot: Mapping, *, run_id: str, hold_refs: Sequence[str] = (),
-                     remaining_plan_sha256: str | None = None, mission_progress: Mapping | None = None) -> dict:
-        """Issue a single-use ticket for a current event or a periodic observation."""
+                     remaining_plan_sha256: str | None = None, mission_progress: Mapping | None = None,
+                     ticket_kind: TicketKind | None = None) -> dict:
+        """Issue a single-use ticket. Omitted kind preserves the legacy progress inference."""
+        if ticket_kind is None:
+            ticket_kind = "event" if mission_progress is None else "cadence"
+        elif ticket_kind not in ("event", "cadence"):
+            raise ValueError("ticket_kind must be event or cadence")
         require_token(run_id)
         if len(run_id) > 24:
             raise ValueError("run_id exceeds 24 characters")
@@ -578,7 +586,7 @@ class X1ContingencyExecutor:
             raise ValueError("expected at most 8 hold references")
         holds = [require_token(ref) for ref in hold_refs]
         t_ms = snapshot["t_ms"]
-        if mission_progress is None:
+        if ticket_kind == "event":
             event_id = snapshot["latest_event_id"]
             event = next((item for item in snapshot["events"] if item["id"] == event_id), None)
             if (type(t_ms) is not int or type(event_id) is not int
@@ -594,6 +602,7 @@ class X1ContingencyExecutor:
             deadline = t_ms + MAX_DECISION_AGE_MS
         if remaining_plan_sha256 is not None:
             remaining_plan_sha256 = require_sha256(remaining_plan_sha256, "remaining_plan_sha256")
+        progress = None if mission_progress is None else dict(mission_progress)
         self._seq += 1
         ticket = _Ticket(require_token(f"{run_id}:{self._seq}"), snapshot["revision"], t_ms, event_id,
                          deadline, tuple(holds))
@@ -603,10 +612,12 @@ class X1ContingencyExecutor:
                    "native_owner": self.native_owner, "hold_refs": holds, "state": snapshot,
                    "remaining_plan_sha256": remaining_plan_sha256, "actions": sorted(_FIELDS),
                    "capabilities": sorted(self.capabilities)}
-        if mission_progress is None:
+        if ticket_kind == "event":
             self._last_event_id = ticket.event_id
         else:
-            request.update(trigger="cadence", mission_progress=dict(mission_progress))
+            request["trigger"] = "cadence"
+        if progress is not None:
+            request["mission_progress"] = progress
         return request
 
     def discard_request(self, request_id: str) -> None:

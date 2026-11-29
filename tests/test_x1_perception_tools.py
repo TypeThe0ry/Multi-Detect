@@ -670,3 +670,36 @@ def test_llama_prompt_only_advertises_tools_for_perception_requests(monkeypatch)
     assert TOOL_SCHEMA not in prompts[0]
     assert TOOL_SCHEMA in prompts[1]
     assert all("event_id comes from the request" in prompt for prompt in prompts)
+
+
+def test_llama_user_content_matches_legacy_on_every_tool_turn(monkeypatch):
+    from contextlib import nullcontext
+    from io import BytesIO
+
+    task = "检查电池，保持原航线。"
+    sent = []
+    expected = []
+
+    def urlopen(req, *, timeout):
+        content = json.loads(req.data)["messages"][1]["content"]
+        turn = json.loads(content)["request"]
+        assert content.encode("utf-8") == expected[len(sent)]
+        index = turn["perception"]["call_index"]
+        sent.append(index)
+        reply = call(turn, "battery_status") if index < 3 else action(turn)
+        return nullcontext(BytesIO(json.dumps({"choices": [{"message": {"content": reply}}]}).encode()))
+
+    monkeypatch.setattr(x1_scenario_decision, "urlopen", urlopen)
+    runner = ToolRunner(
+        PerceptionSources(battery=lambda: BatteryReading(50, 9_900, 20, 3, 9_900)),
+        clock_ms=lambda: 10_000,
+    )
+    window = request()
+    post = llama_decisions(9999, task)
+
+    def compare_turn(turn):
+        expected.append(json.dumps({"task": task, "request": turn}).encode("utf-8"))
+        return post(turn)
+
+    assert runner.run(window, compare_turn, window["deadline_ms"]) == action(window)
+    assert sent == [0, 1, 2, 3]
