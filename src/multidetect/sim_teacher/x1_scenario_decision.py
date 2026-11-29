@@ -17,6 +17,7 @@ from multidetect.autonomy.x1_contingency_executor import (
     DECISION_SCHEMA,
     MAX_DECISION_AGE_MS,
     MAX_DECISION_BYTES,
+    TicketKind,
     X1AirbornePlanAdapter,
     X1ContingencyExecutor,
     X1Envelope,
@@ -24,6 +25,7 @@ from multidetect.autonomy.x1_contingency_executor import (
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
 from multidetect.autonomy.x1_contingency_state import X1StateBuilder
 from multidetect.autonomy.x1_perception_tools import TOOL_SCHEMA, ToolProtocolError
+from multidetect.autonomy.x1_request_wire import render_x1_request
 
 from .x1_scenario_observation import injected_target_reading
 
@@ -44,6 +46,7 @@ def _emit_audit(audit, **record):
 def llama_decisions(port, sentence, *, audit=None):
     """Return a backend that can synchronously audit each outbound model turn."""
     def post(request):
+        rendered = render_x1_request(task=sentence, base_request=request)
         tools = ""
         if "perception" in request:
             tools = (
@@ -60,7 +63,7 @@ def llama_decisions(port, sentence, *, audit=None):
                 "IDs from the request and state (event_id comes from the request, not latest_event_id). Actions: continue/return/land-now/abort-transition with "
                 "empty params, loiter with hold_ref, retask with plan, gimbal-retarget with pitch_deg and "
                 "yaw_deg. Select only a defensible action given the observations and available evidence." + tools)},
-            {"role": "user", "content": json.dumps({"task": sentence, "request": request})},
+            {"role": "user", "content": rendered.user_content},
         ]}
         req = Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
                       {"Content-Type": "application/json"})
@@ -236,7 +239,16 @@ class DecisionTick:
                      "receive_monotonic_ns": time.monotonic_ns(), **fields})
 
     def tick(self, frame, *, mav_rows=(), observations=(), events=(), event_current=True, wind=None,
-             mission_progress=None, mode=None, cadence_active=True, step_boundary=None, perception=None):
+             mission_progress=None, mode=None, cadence_active=True, step_boundary=None, perception=None,
+             ticket_kind: TicketKind | None = None):
+        """Associate supplied progress with a ticket kind. Current events retain priority.
+
+        With no kind, progress is cadence-only as before. Explicit event progress
+        is offered only with a current event and does not schedule cadence.
+        """
+        if ticket_kind is not None and ticket_kind not in ("event", "cadence"):
+            raise ValueError("ticket_kind must be event or cadence")
+        cadence_progress = None if ticket_kind == "event" else mission_progress
         now = self.now_ms()
         for row in sorted(mav_rows, key=lambda row: row["receive_monotonic_ns"]):
             stamp = row["receive_monotonic_ns"] // 1_000_000
@@ -261,9 +273,9 @@ class DecisionTick:
                               and snapshot["events"][-1]["type"] == "target_found")
         if self.target_cadence_only and event_due and snapshot["events"][-1]["type"] == "target_found":
             event_due = False
-        phase = mission_progress["phase"] if mission_progress is not None else None
-        remaining_sha = (mission_progress["remaining_plan_sha256"]
-                         if mission_progress is not None else self.plan_digest)
+        phase = cadence_progress["phase"] if cadence_progress is not None else None
+        remaining_sha = (cadence_progress["remaining_plan_sha256"]
+                         if cadence_progress is not None else self.plan_digest)
         mav_leg = snapshot["telemetry"]["leg"]
         signature = {
             "event": event_id,
@@ -322,16 +334,20 @@ class DecisionTick:
         followup = (self.recorded_cadence_followup and perception is not None and event_current
                     and event_id == self.last_requested and event_id > self.last_followup_event
                     and snapshot["events"] and snapshot["events"][-1]["type"] == "target_found")
-        cadence_due = (self.cadence_s > 0 and cadence_active and mission_progress is not None
+        cadence_due = (self.cadence_s > 0 and cadence_active and cadence_progress is not None
                        and (followup or target_cadence_due or self.last_submit_ms is None
                             or (now - self.last_submit_ms) / 1000 >= interval_s))
         if not event_due and not cadence_due:
             return
         holds = dict(frame.hold_sites)
-        progress = None if event_due else {**mission_progress, "recent_receipts": list(self.recent_receipts)}
+        if event_due:
+            progress = mission_progress if ticket_kind == "event" else None
+        else:
+            progress = {**cadence_progress, "recent_receipts": list(self.recent_receipts)}
         request = self.executor.open_request(snapshot, run_id=self.run_id, hold_refs=tuple(holds),
                                              remaining_plan_sha256=self.plan_digest if event_due else remaining_sha,
-                                             mission_progress=progress)
+                                             mission_progress=progress,
+                                             ticket_kind="event" if event_due else "cadence")
         if self.audit is not None:
             _emit_audit(self.audit, kind="request_opened", request_id=request["request_id"], request=request)
         if event_due:

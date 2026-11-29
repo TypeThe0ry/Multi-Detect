@@ -238,3 +238,75 @@ def test_collector_progress_follows_compiled_lifecycle_and_reports_hold(admitted
     assert progress["phase"] == "hold"
     assert progress["hold"] == {"active": True, "ref": "here", "remaining_s": 5,
                                 "native_action": "loiter", "native_status": "confirmed"}
+
+
+BATTERY_DROP = (("battery_drop", "fault"),)
+
+
+def test_explicit_battery_event_carries_progress_with_cadence_disabled(replay):
+    run = replay(recorded_decisions([CONTINUE]), interval=0)
+    run.at(0, ticket_kind="event")
+    assert run.tick.pending is None
+    run.at(20, events=BATTERY_DROP, ticket_kind="event")
+    run.reply()
+    request, = run.requests
+    event, = request["state"]["events"]
+    assert event["type"] == "battery_drop"
+    assert request["event_id"] == request["state"]["latest_event_id"] == event["id"] == 1
+    assert request["deadline_ms"] == event["t_ms"] + MAX_DECISION_AGE_MS
+    assert request["mission_progress"]["remaining_plan_sha256"] == "b" * 64
+    assert request["remaining_plan_sha256"] == "a" * 64
+    assert "trigger" not in request and "ticket_kind" not in request
+    run.at(21, ticket_kind="event")
+    run.at(22, ticket_kind="event")
+    assert run.tick.last_requested == 1
+    assert len(run.requests) == len(run.receipts) == 1
+    assert run.receipts[0]["trigger"] == "event"
+
+
+@pytest.mark.parametrize("ticket_kind", [None, "cadence"])
+def test_battery_event_wins_when_cadence_is_due_on_same_tick(replay, ticket_kind):
+    run = replay(recorded_decisions([CONTINUE, CONTINUE]), interval=1)
+    run.at(0, events=BATTERY_DROP, ticket_kind=ticket_kind)
+    run.reply()
+    run.at(1000, ticket_kind=ticket_kind)
+    run.reply()
+    event, cadence = run.requests
+    assert "trigger" not in event and "mission_progress" not in event
+    assert event["event_id"] == event["state"]["latest_event_id"] == 1
+    assert cadence["trigger"] == "cadence"
+    assert cadence["event_id"] == CADENCE_EVENT_ID_BASE + 2
+    assert cadence["state"]["latest_event_id"] == 1
+    assert cadence["deadline_ms"] == cadence["state"]["t_ms"] + MAX_DECISION_AGE_MS
+
+
+def test_executor_explicit_ticket_kinds_bind_distinct_clocks_and_dedup(replay):
+    run = replay(recorded_decisions([]), interval=0)
+    tick = run.tick
+    tick.builder.event(1000, "target_lost", source="tracker")
+    tick.builder.event(1100, "battery_drop", source="fault")
+
+    def snapshot(now):
+        return tick.builder.snapshot(now, mission_id=tick.mission_id, revision=tick.revision)
+
+    current = snapshot(1250)
+    args = {"run_id": "explicit", "mission_progress": {"phase": "cruise"}}
+    cadence = tick.executor.open_request(current, run_id="explicit", ticket_kind="cadence")
+    assert cadence["event_id"] == CADENCE_EVENT_ID_BASE + 1
+    assert cadence["state"]["latest_event_id"] == 2
+    assert cadence["deadline_ms"] == 1250 + MAX_DECISION_AGE_MS
+    assert cadence["trigger"] == "cadence" and "mission_progress" not in cadence
+    event = tick.executor.open_request(current, ticket_kind="event", **args)
+    assert event["event_id"] == 2
+    assert event["deadline_ms"] == 1100 + MAX_DECISION_AGE_MS
+    assert event["mission_progress"] == {"phase": "cruise"}
+    tick.executor.discard_request(event["request_id"])
+    with pytest.raises(ValueError, match="current event"):
+        tick.executor.open_request(current, ticket_kind="event", **args)
+
+    tick.builder.event(1300, "battery_drop", source="fault")
+    edge = snapshot(1300 + MAX_DECISION_AGE_MS)
+    assert tick.executor.open_request(edge, ticket_kind="event", **args)["event_id"] == 3
+    tick.builder.event(4400, "battery_drop", source="fault")
+    with pytest.raises(ValueError, match="current event"):
+        tick.executor.open_request(snapshot(4401 + MAX_DECISION_AGE_MS), ticket_kind="event", **args)
