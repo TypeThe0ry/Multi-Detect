@@ -142,13 +142,8 @@ def h(tmp_path):
             if receiver_stopping.is_set():
                 return None
             receiver = sessions[-1].receiver if sessions else None
-            while (
-                receiver is not None
-                and not receiver_stopping.is_set()
-                and receiver.to_mapping()["queued_packets"] >= 64
-            ):
+            if receiver is not None and receiver.to_mapping()["queued_packets"] >= 64:
                 time.sleep(0.001)
-            if receiver_stopping.is_set():
                 return None
             time.sleep(0.002)
             if config.no_heartbeat:
