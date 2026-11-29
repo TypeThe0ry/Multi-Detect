@@ -395,6 +395,10 @@ def build_bundle(
             path.chmod(0o755)
     shutil.copy2(DEPLOY_DIR / "verify_bundle.py", output / "verify_bundle.py")
     (output / "verify_bundle.py").chmod(0o755)
+    bench_script = ROOT / "scripts/bench_x1_decision_latency.py"
+    if bench_script.is_file():
+        shutil.copy2(bench_script, output / "bench_x1_decision_latency.py")
+        (output / "bench_x1_decision_latency.py").chmod(0o755)
 
     source_dir = output / "source"
     source_dir.mkdir()
@@ -502,6 +506,7 @@ def build_bundle(
         },
         "smoke_request": "smoke/request.json",
         "verify_script": "verify_bundle.py",
+        "bench_script": "bench_x1_decision_latency.py",
         "rollback": "ROLLBACK.md",
         "files": [],
     }

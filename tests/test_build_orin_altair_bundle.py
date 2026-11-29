@@ -105,6 +105,7 @@ def test_build_bundle_copies_models_and_writes_manifest(tmp_path: Path) -> None:
     assert "source/manifest.json" in paths
     assert "systemd/x1-altair-llama.service" in paths
     assert "verify_bundle.py" in paths
+    assert "bench_x1_decision_latency.py" in paths
     assert (bundle / "models/lfm3-omni-2b-Q5_K_M.gguf").read_bytes() == (
         b"fake model weights\n"
     )
