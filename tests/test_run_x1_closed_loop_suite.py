@@ -13,7 +13,8 @@ from scripts.build_x1_flight_loop_sft import policy
 from scripts.x1_closed_loop_harvest import harvest
 
 
-def decision_trace(*, action="continue", receipt="continued", fault=None, mode="fw", trigger="cadence"):
+def decision_trace(*, action="continue", receipt="continued", fault=None, mode="fw", trigger="cadence",
+                   reason=None):
     request = {"request_id": "case:1", "event_id": 1, "deadline_ms": 4000, "hold_refs": [],
                "actions": ["continue", "return"], "trigger": trigger, "mission_progress": {"phase": "cruise"}, "state": {
                    "t_ms": 1000, "mission_id": "x1-test", "revision": 1,
@@ -30,7 +31,8 @@ def decision_trace(*, action="continue", receipt="continued", fault=None, mode="
             {"kind": "turn_result", "request_id": "case:1", "call_index": 0, "latency_ms": 124,
              "model_output": raw},
             {"kind": "receipt", "request_id": "case:1", "action": action, "latency_ms": 130,
-             "status": receipt, "reason": "no_new_command" if receipt == "continued" else "unverified_clearance"}]
+             "status": receipt,
+             "reason": reason or ("no_new_command" if receipt == "continued" else "unverified_clearance")}]
 
 
 def test_case_table(monkeypatch):
@@ -179,6 +181,40 @@ def test_long_range_requires_simulated_airborne_time_waypoint_and_repeated_caden
     result["flight"]["takeoff_complete_to_landing_sim_s"] = 600
     second = json.loads(json.dumps(trace).replace("case:1", "case:2"))
     assert all(suite.check_flight(case, result, trace + second)[0].values())
+
+
+def rekey(trace, request_id):
+    return json.loads(json.dumps(trace).replace("case:1", request_id))
+
+
+@pytest.mark.parametrize("reason", ["cadence_mode_changed", "cadence_step_changed"])
+def test_cadence_race_switch_excludes_only_timed_out_cadence_tickets(reason):
+    case = suite.select_cases(["quiet-cadence"])[0]
+    covered = decision_trace()
+    raced = rekey(decision_trace(receipt="rejected", reason=reason), "case:2")
+
+    checks, _ = suite.check_flight(case, fixture_flight(), covered + raced)
+    assert not checks["expected_receipt"]
+
+    checks, scores = suite.check_flight(case, fixture_flight(), covered + raced,
+                                        cadence_race_non_model=True)
+    assert checks["expected_receipt"] and scores["cadence_race_non_model_rounds"] == 1
+
+
+def test_cadence_race_switch_does_not_mask_wrong_action_or_missing_reply():
+    case = suite.select_cases(["quiet-cadence"])[0]
+    covered = decision_trace()
+    wrong = rekey(decision_trace(action="return", receipt="rejected",
+                                 reason="cadence_mode_changed"), "case:2")
+    checks, _ = suite.check_flight(case, fixture_flight(), covered + wrong,
+                                   cadence_race_non_model=True)
+    assert not checks["expected_receipt"]
+
+    missing = rekey(decision_trace(receipt="rejected", reason="cadence_step_changed"), "case:2")
+    del missing[2]
+    checks, scores = suite.check_flight(case, fixture_flight(), covered + missing,
+                                        cadence_race_non_model=True)
+    assert not checks["expected_receipt"] and scores["cadence_race_non_model_rounds"] == 0
 
 
 def test_cadence_counts_model_proposal_even_without_executor_action():

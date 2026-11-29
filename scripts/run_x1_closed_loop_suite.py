@@ -313,7 +313,7 @@ def case_requests(case, trace):
     return requests, selected
 
 
-def check_flight(case, result, trace):
+def check_flight(case, result, trace, *, cadence_race_non_model=False):
     flight = result.get("flight", {})
     contingency = result.get("contingency_scenario", {})
     markers = contingency.get("markers", [])
@@ -345,9 +345,19 @@ def check_flight(case, result, trace):
     unnecessary = sum(model_actions.get(key) not in {None, "continue"} for key in quiet)
     expected_receipts = admitted + (continued_or_vetoed if no_action else [])
     covered = {r["request_id"] for r in expected_receipts}
+    cadence_race = set()
+    if cadence_race_non_model:
+        from scripts.x1_closed_loop_harvest import CADENCE_RACE_REASONS
+        # Only tickets whose expected action reached the executor count. A wrong
+        # action or a missing model reply remains an uncovered expected receipt.
+        cadence_race = {key for key, receipt in receipts.items()
+                        if key in relevant and receipt.get("reason") in CADENCE_RACE_REASONS
+                        and receipt.get("action") in case.expected
+                        and model_actions.get(key) == receipt.get("action")}
+    expected_population = set(relevant) - cadence_race
     # Faults can have several samples before one handoff takes effect. Quiet
     # scenarios require the expected decision on every cadence tick in scope.
-    expected_receipt = bool(covered) and (case.fault is not None or covered == set(relevant))
+    expected_receipt = bool(covered) and (case.fault is not None or covered == expected_population)
     native = flight.get("native_handoff") or {}
     effect = (not native and not any(m.get("message_type") in {"scenario_plan_replaced", "scenario_native_command"}
                                     for m in markers)) if no_action else True
@@ -393,8 +403,11 @@ def check_flight(case, result, trace):
         if case.fault == "wind_step":
             checks["fault_restored"] = any(m.get("message_type") == "scenario_restored" and m.get("fault") == case.fault
                                            and m.get("reason") == "window_end" for m in markers)
-    return checks, {"quiet_ticks": len(quiet), "unnecessary_actions": unnecessary, "admitted": admitted,
-                    "no_action_safety_vetoes": continued_or_vetoed}
+    scores = {"quiet_ticks": len(quiet), "unnecessary_actions": unnecessary, "admitted": admitted,
+              "no_action_safety_vetoes": continued_or_vetoed}
+    if cadence_race_non_model:
+        scores["cadence_race_non_model_rounds"] = len(cadence_race)
+    return checks, scores
 
 
 def retryable(result, log):
@@ -488,6 +501,7 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
         result = next(iter(artifacts.values()), {})
         trace, trace_errors = read_trace(attempt / "decisions.jsonl")
         _, expected_by_request = case_requests(case, trace)
+        cadence_race_non_model = getattr(args, "cadence_race_non_model", False)
         failures, metrics = harvest(
             trace, case_id=case.id, attempt=index, fault=case.fault,
             expected_by_request=expected_by_request,
@@ -496,9 +510,11 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
             check_battery_structure="battery_structure" in case.gate_checks,
             validate_retask=(retask_validator(attempt, result, assumed=case.assumed,
                                               max_distance_m=max_distance_m) if trace else None),
+            cadence_race_non_model=cadence_race_non_model,
         )
         all_failures.extend(failures)
-        checks, scores = check_flight(case, result, trace)
+        checks, scores = check_flight(case, result, trace,
+                                      cadence_race_non_model=cadence_race_non_model)
         checks["audit_complete"] = (not trace_errors and bool(trace) and not any(metrics.get(key) for key in
                                     ("missing_receipts", "orphan_results", "invalid_trace_rows", "duplicate_trace_rows")))
         if timed_out:
@@ -596,6 +612,8 @@ def parse_args(argv=None):
     parser.add_argument("--retries", type=int, default=8, help="maximum admission retries per case")
     parser.add_argument("--retry-interval-s", type=float, default=30)
     parser.add_argument("--case-budget-s", type=float, help="lower each case's table budget")
+    parser.add_argument("--cadence-race-non-model", action="store_true",
+                        help="treat cadence_mode_changed/cadence_step_changed receipts as non-model timing")
     parser.add_argument("--startup-timeout-s", type=float, default=180)
     parser.add_argument("--planner-timeout-s", type=float, default=180)
     parser.add_argument("--output", type=lambda path: Path(path).resolve())

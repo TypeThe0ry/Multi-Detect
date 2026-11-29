@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import pytest
 
-from scripts.x1_closed_loop_harvest import harvest, merge_metrics
+from scripts.x1_closed_loop_harvest import CADENCE_RACE_REASONS, harvest, merge_metrics
 from scripts.build_x1_flight_loop_sft import policy
 from multidetect.autonomy.mission_plan import MissionPlan
 from multidetect.autonomy.x1_contingency_executor import DECISION_SCHEMA, REQUEST_SCHEMA
@@ -215,6 +215,36 @@ def test_evidence_receipt_separate_from_model_failures(reason):
     assert mixed["model_failure_rows"] == mixed["evidence_scope_rejections"] == 1
     assert mixed["quiet_unnecessary_actions"] == 1
     assert merge_metrics([m, mixed])["evidence_scope_reason_counts"] == {reason: 2}
+
+
+@pytest.mark.parametrize("reason", sorted(CADENCE_RACE_REASONS))
+def test_cadence_race_switch_targets_timing_not_model_rows(reason):
+    q = ticket(None)
+    q["trigger"] = "cadence"
+    raw = trace((q, policy(q)), status="rejected", reason=reason)
+    off_rows, off = score(raw)
+    on_rows, on = score(raw, cadence_race_non_model=True)
+    assert all(row["failure_scope"] == "infrastructure" for row in on_rows)
+    assert on["model_failure_rows"] == 0
+    assert any("cadence_race_non_model" in row["failure_reasons"] for row in on_rows)
+    assert not any("cadence_race_non_model" in row["failure_reasons"] for row in off_rows)
+    assert all([reason for reason in row["failure_reasons"] if reason != "cadence_race_non_model"]
+               == off_rows[position]["failure_reasons"] for position, row in enumerate(on_rows))
+
+
+@pytest.mark.parametrize("variant", ["wrong_action", "bad_identity"])
+def test_cadence_race_switch_does_not_hide_independent_model_failures(variant):
+    q = ticket(None)
+    q["trigger"] = "cadence"
+    if variant == "wrong_action":
+        reply, action = decision(q, "return"), "return"
+    else:
+        reply, action = decision(q, "continue", request_id="test:6"), "continue"
+    raw = trace((q, reply), status="rejected", action=action, reason="cadence_mode_changed")
+    rows, m = score(raw, cadence_race_non_model=True)
+    model = [row for row in rows if row["failure_scope"] == "model"]
+    assert m["model_failure_rows"] == 1 and model
+    assert ("action_mismatch" if variant == "wrong_action" else "identity_mismatch") in model[0]["failure_reasons"]
 
 
 def test_non_evidence_veto_and_deadline_are_preserved():

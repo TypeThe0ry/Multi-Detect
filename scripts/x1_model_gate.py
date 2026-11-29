@@ -189,6 +189,8 @@ def parse_args(argv=None):
     parser.add_argument("--profile", type=lambda value: Path(value).resolve(), default=PROFILE)
     parser.add_argument("--output-root", type=lambda value: Path(value).resolve(), default=OUTPUT_ROOT)
     parser.add_argument("--llama-server", type=lambda value: Path(value).resolve())
+    parser.add_argument("--cadence-race-non-model", action="store_true",
+                        help="treat cadence_mode_changed/cadence_step_changed receipts as non-model timing")
     parser.add_argument("--port", type=int, default=9957)
     args = parser.parse_args(argv)
     if not LABEL.fullmatch(args.label):
@@ -211,6 +213,8 @@ def run_stage(args, run_dir, name, lock_fd):
         command += ["--cuda-device", str(args.cuda_device)]
     if args.llama_server is not None:
         command += ["--llama-server", str(args.llama_server)]
+    if args.cadence_race_non_model:
+        command += ["--cadence-race-non-model"]
     if name == "preflight":
         command += ["--plan-only"]
     env = {**os.environ, FLIGHT_LOCK_FD_ENV: str(lock_fd), "TMPDIR": str(run_dir)}
@@ -265,6 +269,8 @@ def markdown(report):
         failed += [key for key, result in case["model_checks"].items() if result["verdict"] != "PASS"]
         lines.append(f"| {case['case_id']} | {case['verdict']} | {case['flight_status']} | "
                      f"{', '.join(failed)} | {case['evidence_scope_rejections']} |")
+    if "cadence_race_non_model_rounds" in report:
+        lines.append(f"- cadence-race 非模型轮次 {report['cadence_race_non_model_rounds']} 次")
     lines += ["", f"- 证据范围拒绝原因 `{report['evidence_scope_reasons']}`",
               f"- 模型轮延时直方图（ms）`{report['turn_latency_ms_histogram']}`",
               f"- 决策回执延时直方图（ms）`{report['receipt_latency_ms_histogram']}`",
@@ -351,6 +357,10 @@ def run_gate(args, *, run=run_stage, lock_path=LOCK):
         "receipt_latency_ms_histogram": counts.get("receipt_latency_ms_histogram", {}),
         "baseline": compare(baseline, metrics, cases, evidence_count, args.baseline) if args.baseline else None,
     }
+    if args.cadence_race_non_model:
+        report["cadence_race_non_model_rounds"] = sum(
+            row.get("observed", {}).get("cadence_race_non_model_rounds", 0)
+            for row in summary.get("cases", ()))
     (run_dir / "gate.md").write_text(markdown(report), encoding="utf-8")
     write_json(run_dir / "gate.json", report)
     # The fresh destination is reserved before execution. Publish the JSON
