@@ -6994,11 +6994,28 @@ def run_episode(
     policy_override: Any = None,
     land_after_route: bool = False,
     x1_scenario: Any = None,
+    detector_config: Any = None,
 ) -> Path:
     _env_positive_gb("MD_SIM_SERVER_RSS_SOFT_LIMIT_GB")
     if x1_scenario is not None and (plan.airframe != "delta_tailsitter_gimbal_cam"
                                     or plan.attach_container or not land_after_route):
         raise ValueError("X1 scenario injection requires an owned X1 demo episode")
+    detector_provider = None
+    detector_fw_targets = ()
+    detector_fw_legs = 0
+    detector_phase_starts = []
+    if detector_config is not None:
+        if (plan.attach_container or plan.gimbal_eval_track_step is None or not land_after_route
+                or x1_scenario is not None or plan.teacher != "explore" or policy_override is None):
+            raise ValueError("detector tracking requires an owned isolated X1 gimbal evaluation")
+        from multidetect.sim_teacher.x1_detector_onnx import build_onnx_provider
+
+        detector_provider = build_onnx_provider(detector_config)
+        detector_fw_targets = plan.gimbal_eval_fw_targets
+        detector_fw_legs = plan.gimbal_eval_fw_legs
+        # Keep the old world-target FW evaluator and its LOS-based flight gates out of this run.
+        if detector_fw_legs:
+            plan = replace(plan, gimbal_eval_fw_legs=0, gimbal_eval_fw_targets=())
     plan = freeze_collection_runtime(plan)
     episode_id = f"episode-{episode_index:04d}-{uuid.uuid4().hex[:8]}"
     initial_reason = disk_space_abort_reason(
@@ -7118,6 +7135,14 @@ def run_episode(
         model_cache=Path(plan.out) / f"{episode_id}-onboard-frames" / ".model-hash-cache.json",
     )
     recorder.meta["provenance"]["config_snapshot"] = config_snapshot
+    if detector_config is not None:
+        recorder.meta["detector_tracking"] = {
+            "mode": "isolated_sitl", "trace_message_type": "collector_x1_detector_frame",
+            "manifest_sha256": detector_config.manifest_sha256,
+            "weights_sha256": detector_config.artifact.sha256,
+            "model_id": detector_config.model_id, "provider": detector_config.provider,
+            "output_root": str(Path(plan.out).resolve()), "fw_legs": detector_fw_legs,
+        }
     recorder.meta["provenance"]["px4_logger_mode"] = px4_logger_mode
     recorder.meta["provenance"]["px4_ulog_status"] = (
         "disabled"
@@ -7707,7 +7732,7 @@ def run_episode(
                     mode=stabilization_mode,
                     yaw_mode=stabilization_yaw_mode,
                     limits_deg=bounds,
-                    track_targets=track_targets,
+                    track_targets=track_targets if detector_config is None else (),
                     **({"status_sender": session.target,
                         "track_preview_s": (initial_preview[0] if plan.gimbal_eval_track_step is not None
                                             else 0.0),
@@ -7737,7 +7762,8 @@ def run_episode(
                         a: math.degrees(float(_field(attitude, a, math.nan)))
                         for a in ("roll", "pitch", "yaw")
                     }
-                    position = _fresh_track_position(state, now_ns=time.monotonic_ns())
+                    position = (_fresh_track_position(state, now_ns=time.monotonic_ns())
+                                if detector_config is None else None)
                     sample_tail = (position,)
                     if plan.gimbal_bridge_stabilize:
                         # Body-frame rates (rad/s) for the track-pose preview; unused outside eval.
@@ -7758,12 +7784,85 @@ def run_episode(
                         math.nan,
                     )
 
+                detector_loop = None
+                if detector_config is not None:
+                    from multidetect.sim_teacher.x1_detector_loop import Capture, DetectorLoop, FRAME_AGE_MS
+                    from multidetect.sim_teacher.x1_detector_tracker_compare import compare
+
+                    def capture_detector_rgb():
+                        frame = sensor_reader.latest
+                        if frame is None:
+                            return None
+                        sim_now_ns = _pose_sim_stamp_ns(mav_reader.state)
+                        if (sim_now_ns is None or abs(sim_now_ns - frame.sensor_stamp_ns) > FRAME_AGE_MS * 1_000_000):
+                            return None
+                        pose = mav_reader.attitude_at(frame.sensor_stamp_ns / 1e6, max_skew_ms=100)
+                        body = {axis: math.degrees(float(_field(pose, axis, math.nan)))
+                                for axis in ("roll", "pitch", "yaw")}
+                        return Capture(frame, body if all(map(math.isfinite, body.values())) else None)
+
+                    def detector_readback():
+                        status, received_ns = session.latest_attitude or (None, None)
+                        stamp = _field(status, "time_boot_ms", None)
+                        if (received_ns is None or stamp is None or status is None
+                                or not 0 <= time.monotonic_ns() - received_ns <= 500_000_000):
+                            return None
+                        data = _gimbal_readback(
+                            mav_reader, status, target, gazebo_body_joints=True,
+                            yaw_correction_deg=simulation_gimbal_yaw_correction_deg or 0.0,
+                        )
+                        if not data.get("actual_deg") or data.get("failure_flags") != 0:
+                            return None
+                        # The lock comparison angles in this decoder are unrelated to the frame command.
+                        data.pop("target_deg", None)
+                        data.pop("error_deg", None)
+                        return {**data, "received_monotonic_ns": received_ns, "vehicle_ms": stamp}
+
+                    def record_detector_frame(row, estimate):
+                        # Positions and references are fetched only by this post-dispatch sink.
+                        from multidetect.sim_teacher.horizon_stabilization import rotation_deg
+
+                        stamp_ns = row["sim_stamp_ns"]
+                        phase_index = next((step for start, step in reversed(detector_phase_starts)
+                                            if start <= stamp_ns), -1)
+                        reference = (detector_fw_targets[phase_index] if 0 <= phase_index < detector_fw_legs
+                                     else plan.track_targets[0])
+                        aligned = mav_reader.aligned_state(stamp_ns, timeout_s=0)
+                        vehicle = aligned.get("GLOBAL_POSITION_INT")
+                        gps_ms = _field(vehicle, "time_boot_ms", None)
+                        row["truth_comparison"] = {"reference": reference.reference(), "pair_status": "unavailable"}
+                        body = row["capture_body_deg"]
+                        if gps_ms is not None and abs(gps_ms - stamp_ns / 1e6) <= 100 and body is not None:
+                            origin = world_target_from_mavlink(vehicle)
+                            if origin is not None:
+                                try:
+                                    north, east, down = world_target_direction(origin, reference, rotation_deg(body))
+                                except (ValueError, TypeError):
+                                    pass
+                                else:
+                                    bearing = math.degrees(math.atan2(east, north))
+                                    elevation = math.degrees(math.atan2(-down, math.hypot(north, east)))
+                                    row["truth_comparison"].update(reference_bearing_deg=bearing,
+                                                                   reference_elevation_deg=elevation)
+
+                                    def paired(comparison):
+                                        row["truth_comparison"].update(comparison, pair_status="paired")
+
+                                    compare(estimate, frame_id=row["frame_id"], captured_ms=row["captured_ms"],
+                                            reference_bearing_deg=bearing, reference_elevation_deg=elevation,
+                                            record=paired)
+                        row["step_index"] = phase_index
+                        recorder.record_mavlink(row)
+
+                    detector_loop = DetectorLoop(detector_config, detector_provider, capture_detector_rgb,
+                                                 detector_readback, record_detector_frame)
                 horizon_loop = HostHorizonLoop(
                     horizon_stabilizer,
                     sample,
                     send_quaternion,
                     session=session,
                     record=recorder.record_mavlink,
+                    detector_loop=detector_loop,
                 )
                 gimbal_send_gate.before_close = horizon_loop.close
                 horizon_loop.start()
@@ -8959,6 +9058,11 @@ def run_episode(
                         and horizon_stabilizer is not None and _is_motion_command(action)
                         and action.kind == "reposition" and action.mode == "FW"
                     )
+                    if detector_config is not None:
+                        if step_started_sim_ns is not None:
+                            detector_phase_starts.append((step_started_sim_ns, index))
+                        if detector_fw_legs and index <= detector_fw_legs:
+                            horizon_stabilizer.set_mode("track" if index < detector_fw_legs else "lock")
                     fw_terminal_offboard_leg = bool(
                         fw_leg and index == plan.gimbal_eval_fw_legs - 1
                         and action.fly_through_radius_m is not None
@@ -9256,7 +9360,15 @@ def run_episode(
                         row["target_ref"] = preaim_target_ref
                     return {**row, **fw_fields, "step_index": index}
 
+                next_detector_request_s = 0.0
+
                 def _action_tick() -> None:
+                    nonlocal next_detector_request_s
+                    if (detector_config is not None and horizon_stabilizer.mode == "track"
+                            and time.monotonic() >= next_detector_request_s):
+                        next_detector_request_s = time.monotonic() + 1.0 / X1_TRACK_SAMPLE_HZ
+                        pending_rgb = sensor_reader.latest
+                        sensor_reader.request(pending_rgb.sensor_stamp_ns if pending_rgb else 0)
                     nonlocal next_video_s, track_steady_ns, next_unwind_request_s
                     nonlocal unwind_meta_watermark_ns
                     resource_guard.check()
