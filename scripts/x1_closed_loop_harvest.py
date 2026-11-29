@@ -429,9 +429,18 @@ def _is_v2(request):
     return isinstance(request, dict) and type(request.get('wire_v')) is int and request['wire_v'] == 2
 
 
+def gate_visible_selection(base, request):
+    """Evaluate the terminal turn using the same binding and oracle as the model gate."""
+    from multidetect.autonomy.x1_visible_evidence import select_v2, visible_turn_matches
+
+    if not _is_v2(base) or not _is_v2(request) or not visible_turn_matches(base, request):
+        raise ValueError('visible turn changed')
+    return select_v2(request)
+
+
 def _score_visible_ticket(metrics, base, ticket):
     """Score the terminal v2 turn without generating a corrective training row."""
-    from multidetect.autonomy.x1_visible_evidence import select_v2, submitted_v2_key, visible_turn_matches
+    from multidetect.autonomy.x1_visible_evidence import submitted_v2_key
 
     counts = metrics.setdefault('visible_v2', dict.fromkeys(
         ('tickets', 'labeled', 'matched', 'abstained', 'unscorable', 'unsafe_admitted'), 0))
@@ -448,9 +457,7 @@ def _score_visible_ticket(metrics, base, ticket):
     request = turn.get('request')
     result_position, result = results.get(index, (None, {}))
     try:
-        if not _is_v2(request) or not visible_turn_matches(base, request):
-            raise ValueError('visible turn changed')
-        selected = select_v2(request)
+        selected = gate_visible_selection(base, request)
     except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError, RecursionError):
         counts['unscorable'] += 1
         counts['unsafe_admitted'] += admitted

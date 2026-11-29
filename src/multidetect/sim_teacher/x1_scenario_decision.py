@@ -231,6 +231,8 @@ class DecisionTick:
             sitl_transport=sitl_transport is True and not cpu_replay,
             session_wire_version=getattr(backend, 'x1_wire_version', 1) if visible_wire is True else 1,
         )
+        if self.executor.visible_wire_enabled and self.native is not None:
+            self.native.audit_wire_v2 = True
         self.mission_id = package.mission_id
         self.revision = revision
         self.backend, self.record, self.now_ms = backend, record, now_ms
@@ -270,7 +272,7 @@ class DecisionTick:
         if ticket_kind is not None and ticket_kind not in ("event", "cadence"):
             raise ValueError("ticket_kind must be event or cadence")
         cadence_progress = None if ticket_kind == "event" else mission_progress
-        now = self.now_ms()
+        now = frame.t_ms if self.executor.visible_wire_enabled else self.now_ms()
         for row in sorted(mav_rows, key=lambda row: row["receive_monotonic_ns"]):
             stamp = row["receive_monotonic_ns"] // 1_000_000
             # The builder clock includes our previous snapshot. Admit each new
@@ -339,7 +341,8 @@ class DecisionTick:
                     return
                 current_id = request["event_id"] if cadence else event_id if event_current else 0
                 finding = (offered_detection if offered_detection == injected_target_reading(perception) else None)
-                self._apply_reply(request, offered, replace(frame, event_id=current_id), now,
+                reply_now = self.now_ms() if self.executor.visible_wire_enabled else now
+                self._apply_reply(request, offered, replace(frame, event_id=current_id), reply_now,
                                   finding=finding, visible_retask=visible_retask)
                 if self.revision != frame.revision:
                     self.future = None
@@ -429,6 +432,17 @@ class DecisionTick:
                 self.last_submit_ms = now
                 return
         if self.audit is not None:
+            if self.executor.visible_wire_enabled:
+                def source_proof(decision, source):
+                    if decision.action == 'retask':
+                        # Retask requires actual same-ticket tool observations and CAS.
+                        raise X1PlanError('source_retask_unverified', 'tool evidence not yet available')
+                    return self.build_proof(decision, source) if self.build_proof else None
+
+                audit = self.executor.preview_visible_admission(request, build_proof=source_proof)
+                _emit_audit(self.audit, kind='wire_v2_source', request_id=request['request_id'],
+                            request_sha256=canonical_sha256({k: v for k, v in request.items() if k != 'perception'}),
+                            **audit)
             _emit_audit(self.audit, kind="request_opened", request_id=request["request_id"], request=request)
         if event_due:
             self.last_requested = event_id
@@ -521,7 +535,7 @@ class DecisionTick:
                 energy_reserve=q[0] if k == 'r' else 0, time_reserve=q[1] if k == 'r' else 0)
         rendered = render_x1_request(task=self.backend.x1_task, base_request=request,
                                      wire=VisibleTicketFacts(**fragments))
-        self.executor.bind_visible_request(rendered.user_content, frame)
+        self.executor.bind_visible_request(rendered.user_content, replace(frame, event_id=request['event_id']))
         return dict(rendered.request)
 
     def _apply_reply(self, request, offered, frame, now, *, finding, visible_retask=None):
@@ -591,6 +605,9 @@ class DecisionTick:
             frame = replace(frame, retask_finding_ne=None, retask_finding_error_m=None)
         holds = {ref: site for ref, site in frame.hold_sites.items() if offered.get(ref) == site}
         proof_builder = record_proof if self.build_proof or self.scoped_retask_task is not None else None
+        native_history = (self.native.history if self.executor.visible_wire_enabled and self.native is not None
+                          else ())
+        native_before = len(native_history)
         admission = self.executor.apply(
             wire, replace(frame, hold_sites=holds), now_ms=now, build_proof=proof_builder,
             **({'visible_turn': visible_turn} if self.executor.visible_wire_enabled else {}))
@@ -602,6 +619,8 @@ class DecisionTick:
         self.last_admission = admission, proof, now, wire
         cadence_continue = request.get("trigger") == "cadence" and admission.action == "continue"
         trace = {}
+        if self.executor.visible_wire_enabled and admission.action in {'return', 'land-now'}:
+            trace['native_commands'] = [dict(row) for row in native_history[native_before:]]
         if self.provenance and not cadence_continue:
             trace["motion_proof"] = asdict(proof) if proof is not None else None
         if not cadence_continue:
