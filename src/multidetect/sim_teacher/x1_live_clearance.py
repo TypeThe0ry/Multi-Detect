@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 
 from multidetect.autonomy.mission_package import number
-from multidetect.autonomy.serialization import canonical_sha256
+from multidetect.autonomy.serialization import canonical_json, canonical_sha256
 from multidetect.autonomy.x1_contingency_executor import HoldSite, X1AirbornePlanAdapter
 from multidetect.autonomy.x1_corridor import (
     CORRIDOR_TUBE_HALF_WIDTH_M,
@@ -31,6 +31,7 @@ from multidetect.autonomy.x1_visible_calibration import (
 from multidetect.target_geolocation import wgs84_forward_from_ned
 
 from .x1_fw_native_rtl import FwRtlBounds
+from .x1_visible_paths import ticket_preview
 
 MOTION_SAMPLE_MAX_AGE_MS = 500
 _CORRIDOR_WIND_MAX_AGE_MS = 1500
@@ -284,7 +285,7 @@ class LiveContinueEvidence:
 
     def __init__(self, package, profile, terrain, steps, *, scope, assumed_sim=None,
                  corridor: X1CorridorLowering | None = None, mission_first_enabled=False,
-                 visible_provider=None, mission_first_capability=None):
+                 visible_provider=None, mission_first_capability=None, visible_site_bounds=None):
         self.assumed_sim = assumed_sim
         if mission_first_enabled and (corridor is None or package.mode != "sim" or assumed_sim is None):
             raise ValueError("mission-first evidence requires a scoped SITL corridor")
@@ -297,6 +298,9 @@ class LiveContinueEvidence:
         self.visible_provider = visible_provider
         self._visible_capability = mission_first_capability
         self._visible_battery_producer = None
+        self._visible_clock_stamp = None
+        self._visible_site_bounds = (canonical_json(visible_site_bounds) if visible_provider is not None
+                                     and visible_site_bounds is not None else None)
         self.corridor = corridor
         self._corridor_rtl = None
         self._corridor_hold_exits = {}
@@ -467,12 +471,26 @@ class LiveContinueEvidence:
         constants = derive_visible_package_constants(self.builder.package, self.builder.profile, self.corridor, scope)
         if constants.basis != BASIS:
             return VisibleFrameProof(capture, constants, BatteryProof(Quality.INVALID, "unverified_scope_or_readback"))
+        previous = self._visible_clock_stamp
+        continuous = (type(boot_ms) is int and abs(stamp.hrt_us // 1000 - boot_ms) <= MOTION_SAMPLE_MAX_AGE_MS
+                      and (previous is None or (
+                          stamp.identity == previous.identity
+                          and stamp.parameter_generation == previous.parameter_generation
+                          and stamp.parameter_sha256 == previous.parameter_sha256
+                          and stamp.fault_generation == previous.fault_generation
+                          and stamp.hrt_us > previous.hrt_us and stamp.received_us > previous.received_us)))
+        if (previous is None or stamp.identity != previous.identity
+                or (stamp.hrt_us > previous.hrt_us and stamp.received_us > previous.received_us)):
+            self._visible_clock_stamp = stamp
         if (not isinstance(producer, SitlBatteryProducer) or producer.identity != scope.readback
                 or (self._visible_battery_producer is not None and producer is not self._visible_battery_producer)):
             return VisibleFrameProof(capture, constants, BatteryProof(Quality.INVALID, "battery_anchor_changed"))
         self._visible_battery_producer = producer
         battery = producer.produce(stamp, scope.parameters, capture.raw_battery)
-        return VisibleFrameProof(capture, constants, battery)
+        return VisibleFrameProof(capture, constants, battery, clock_continuous=continuous)
+
+    def preview_visible_ticket(self, frame, request, **context):
+        return ticket_preview(self, frame, request, **context)
 
     def mission_first_inputs(self, row, *, battery_quality, clock_quality, boot_ms, visible_proof=None):
         """Capture provenance before the legacy lower-bound call updates its high-water marks."""
@@ -980,7 +998,8 @@ class LiveContinueEvidence:
             return closed
         return _replace_proof(self.builder.build(decision, frame, sweep, native_fw_rtl=True), basis=self.basis)
 
-    def _corridor_continue_sweep(self, decision, frame, index, start, *, evaluate_current_speed=False):
+    def _corridor_continue_sweep(self, decision, frame, index, start, *, evaluate_current_speed=False,
+                                 preview_mc=False, preview_entry_error_m=0.0):
         """Rebuild the remaining corridor from this live fix using slice_leg."""
         corridor = self.corridor
         bounds = self.builder.package.assumed_sim_corridor
@@ -1014,7 +1033,7 @@ class LiveContinueEvidence:
         high_power = max(power.hover_power_w, power.climb_power_w, power.descent_power_w)
         phase_bounds = {leg.phase: leg for leg in reversed(bound.legs)}
         if frame.vtol_state == "mc":
-            bound = self.suffixes.get(3)
+            bound = self.suffixes.get(3, bound if preview_mc else None)
             if bound is None:
                 return None
             phase_bounds.update({leg.phase: leg for leg in reversed(bound.legs)})
@@ -1049,7 +1068,8 @@ class LiveContinueEvidence:
             mc_end = (*self.builder.home_ne, corridor.cruise_msl)
             mc_distance = math.dist(point[:2], mc_end[:2])
             mc_seconds = max((self.retask_bounds or {}).get("mc_s", 0.0),
-                             18.0 + mc_distance / (MC_RETURN_SPEED_MPS - profile.endurance.wind_margin_mps))
+                             18.0 + (mc_distance + preview_entry_error_m)
+                             / (MC_RETURN_SPEED_MPS - profile.endurance.wind_margin_mps))
             append_slices("mc", mc_end, max(bounds.fw_tracking_m, mc.padding_ne_m),
                           mc.padding_alt_m, mc_seconds, max(high_power, bounds.mc_peak_power_w, mc.peak_power_w))
         except X1PlanError:

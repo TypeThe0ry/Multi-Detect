@@ -24,6 +24,7 @@ from .x1_visible_battery import BASIS, _round_float, _scalar, battery_from_visib
 if TYPE_CHECKING:
     from .mission_package import MissionPackage
     from .x1_visible_evidence import VisiblePackageConstants
+    from .x1_visible_recovery import ClockReadback, PathReadback
 
 DISCLAIMER = "ASSUMED_SIM，换真机必须实测"
 PRODUCER_ID = "x1-visible-c1-pr2a/v1"
@@ -483,6 +484,8 @@ class VisibleFrameCapture:
 
     scope: VerifiedSITLScope
     raw_battery: RawBatterySample | None
+    clock: ClockReadback | None = None
+    path: PathReadback | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -490,6 +493,7 @@ class VisibleFrameProof:
     capture: VisibleFrameCapture
     constants: VisiblePackageConstants
     battery_proof: BatteryProof
+    clock_continuous: bool = False
 
     def recovery_b(self):
         """PR2a's composable v2 fragment, not a v2 renderer or action proof."""

@@ -1,0 +1,521 @@
+"""Produce host-only PR2b previews from the admitted C1 frame and ticket."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, replace
+from fractions import Fraction
+from math import dist, inf, nextafter
+
+from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
+from multidetect.autonomy.x1_contingency_executor import Decision
+from multidetect.autonomy.x1_mission_first import Clearance, Quality, _terrain
+from multidetect.autonomy.x1_motion_proof import LandingPad, SweptLeg
+from multidetect.autonomy.x1_visible_battery import _scalar
+from multidetect.autonomy.x1_visible_calibration import BASIS, _digest
+from multidetect.autonomy.x1_visible_recovery import (
+    AlternateLandingPreview,
+    JMask,
+    PathPreview,
+    PathReadback,
+    PrimitivePreview,
+    RecoveryPreview,
+    preview_clock,
+    quantize,
+)
+
+from .x1_native_handoff import AUTO_LAND, px4_mode
+
+# This collector streams the host's compiled route in PX4 OFFBOARD, not AUTO.MISSION.
+_OFFBOARD = (6, 0)
+_ACTIONS = frozenset({"continue", "return", "land-now"})
+
+
+def _survey_matches(live, scope):
+    doc = live.builder.package.document["x1_live_evidence"]
+    cap = scope.capability
+    template = strict_json_loads(scope.template_bytes, name="ASSUMED_SIM template")
+    try:
+        if live._visible_site_bounds is None:
+            return False
+        survey = strict_json_loads(live._visible_site_bounds, name="site bounds")
+        pad = live.pad
+        expected = template["landing_pad"]["value"]
+        return (
+            doc["dem_sha256"] == live.terrain.source_sha256 == live.builder.terrain.source_sha256
+            and canonical_sha256(survey) == cap.site_bounds_sha256
+            and survey["base_mission_sha256"] == cap.base_mission_sha256
+            and all(
+                survey[k] == doc[k]
+                for k in ("scope_sha256", "dem_sha256", "obstacle_coverage", "obstacles")
+            )
+            and doc["dem_error_m"]
+            == live.builder.terrain_error_m
+            == template["dem_error_m"]["value"]
+            and doc["landing_pad"] == expected
+            and pad is not None
+            and pad.radius_m == expected["radius_m"]
+            and pad.elevation_error_m == expected["elevation_error_m"]
+            and pad.point == (*live.builder.home_ne, live.builder.home_z)
+        )
+    except (KeyError, AttributeError, ValueError):
+        return False
+
+
+def _path_observation(capture, frame, mode):
+    scope = capture.scope
+    readback = capture.path
+    if (
+        type(readback) is not PathReadback
+        or readback.frame != scope.frame
+        or not _digest(readback.source_sha256)
+        or readback.px4_mode != mode
+        or readback.point_ne_amsl != frame.position_ne_amsl
+        or readback.revision != frame.revision
+        or scope.position is None
+        or mode is None
+        or scope.position.fix_ne_m != frame.position_ne_amsl[:2]
+    ):
+        return None
+    age = scope.frame.age(
+        source_us=readback.source_us, received_us=readback.received_us, timebase=readback.timebase
+    )
+    if age is None:
+        return None
+    try:
+        pos = scope.position  # Validity and component maxima already checked by PR2a.
+        position_age = max(
+            scope.frame.hrt_us - pos.source_us, scope.frame.received_us - pos.received_us
+        )
+        horizontal = (
+            _scalar(pos.fix_and_sync_bound_m)
+            + _scalar(pos.transform_bound_m)
+            + _scalar(pos.reference_bound_m)
+            + _scalar(pos.speed_upper_mps) * position_age / 1_000_000
+        )
+        vertical = _scalar(readback.altitude_error_m)
+        speed = _scalar(readback.ground_speed_upper_mps)
+        if vertical >= 0 and speed >= 0:
+            return readback, horizontal, vertical, speed
+    except ValueError:
+        pass
+    return None
+
+
+def _native_ready(live, scope, readback, action):
+    expected = strict_json_loads(scope.template_bytes, name="ASSUMED_SIM template")[
+        "px4_native_parameters"
+    ]["value"]
+    try:
+        actual = dict(readback.native_parameters)
+        if (
+            action not in readback.verified_native_actions
+            or len(actual) != len(readback.native_parameters)
+            or any(_scalar(actual[key]) != _scalar(value) for key, value in expected.items())
+        ):
+            return False
+        # HOME_POSITION is not inferred from the mission plan. The adapter must
+        # certify equivalence in the survey's datum (including quantization).
+        return action != "return" or readback.native_home_ne_amsl == live.pad.point
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _native_sweep(live, decision, frame, bound):
+    start = frame.position_ne_amsl
+    if decision.action == "land-now":
+        pad = live.pad
+        point = (*start[:2], pad.point[2])
+        radius = pad.radius_m - dist(start[:2], pad.point[:2])
+        if radius <= 0:
+            return None
+        inner_pad = LandingPad(point, radius, pad.elevation_error_m)
+        return live._sweep(
+            decision,
+            frame,
+            (
+                SweptLeg(
+                    "landing",
+                    start,
+                    point,
+                    bound.padding_ne_m,
+                    bound.padding_alt_m,
+                    bound.duration_s,
+                    bound.peak_power_w,
+                ),
+            ),
+            bound,
+            pad=inner_pad,
+        )
+    legs = []
+    for leg in bound.legs:
+        legs.append(
+            SweptLeg(
+                leg.phase,
+                start,
+                leg.end,
+                leg.padding_ne_m,
+                leg.padding_alt_m,
+                leg.duration_s,
+                leg.peak_power_w,
+            )
+        )
+        start = leg.end
+    return live._sweep(decision, frame, legs, bound, pad=live.pad)
+
+
+def _overbound_leg(leg, ne, z):
+    def upper(value, error):
+        total = Fraction(value) + error
+        rounded = float(total)
+        return nextafter(rounded, inf) if rounded < total else rounded
+
+    return replace(
+        leg, padding_ne_m=upper(leg.padding_ne_m, ne), padding_alt_m=upper(leg.padding_alt_m, z)
+    )
+
+
+def _bound_path(
+    live, decision, frame, sweep, errors, constants, primitive, *, terminal=False, executable=False
+):
+    if sweep is None:
+        return None
+    horizontal, vertical = errors
+    # Position uncertainty affects entry and contact. Expand the full envelope
+    # rather than treating the current fix and planned centerline as truth.
+    legs = tuple(_overbound_leg(leg, horizontal, vertical) for leg in sweep.legs)
+    sweep = replace(sweep, legs=legs)
+    turn_error = nextafter(float(horizontal), inf) if horizontal else 0.0
+    proof = live.builder.build(
+        decision, frame, sweep, preview_terminal=terminal, preview_turn_error_m=turn_error
+    )
+    mf = getattr(proof, "mission_first", None)
+    if mf is None or mf.quality is not Quality.VERIFIED or legs[-1].phase != "landing":
+        return None
+    terrain, invalid = _terrain(mf.environment)
+    if invalid:
+        return None
+    mask = JMask(0)
+    for observed, clear, collision in (
+        (terrain, JMask.TERRAIN_CLEAR, JMask.TERRAIN_COLLISION),
+        (mf.environment.obstacle, JMask.OBSTACLE_CLEAR, JMask.OBSTACLE_COLLISION),
+    ):
+        if observed is Clearance.CLEAR:
+            mask |= clear
+        elif observed is Clearance.COLLISION:
+            mask |= collision
+    if mf.environment.landing_survey_verified:
+        mask |= JMask.LANDING_SURVEY
+    clear_landing = JMask.TERRAIN_CLEAR | JMask.OBSTACLE_CLEAR | JMask.LANDING_SURVEY
+    if (
+        executable
+        and proof.geofence_clear
+        and (mask & clear_landing == clear_landing or decision.action == "continue")
+    ):
+        # A continue uses the installed slot; its geography may still be a HARD
+        # negative. Native actions have no positive authorization on unsafe geometry.
+        mask |= JMask.ACTION_EXECUTABLE
+    immediate_requires = clear_landing | JMask.ACTION_EXECUTABLE
+    if decision.action == "land-now" and mask & immediate_requires == immediate_requires:
+        mask |= JMask.IMMEDIATE
+    # The only independent lower power bound in C1 is 0 W. Travel time's
+    # direct-displacement lower bound stays valid with turns and waiting.
+    start, target = legs[0].start[:2], legs[-1].end[:2]
+    direct = dist(start, target)
+    direct = max(0.0, nextafter(direct, -inf))
+    displacement = max(
+        Fraction(0), Fraction(direct) - horizontal - _scalar(sweep.landing_pad.radius_m)
+    )
+    vmax = _scalar(constants.max_ground_speed_mps)
+    seconds = sum(Fraction(leg.duration_s) for leg in legs)
+    d_hi = seconds * vmax  # Includes transients, turns, waits and touchdown drift.
+    time = quantize(displacement / vmax, seconds)
+    energy = quantize(0, live.builder._required_energy(legs, exact=True), scale=10, max_units=9999)
+    distance = quantize(displacement, d_hi) if decision.action == "return" else None
+    if time is None or energy is None or (decision.action == "return" and distance is None):
+        return None
+    turn_boxes = ()
+    index = frame.active_motion_index
+    if decision.action == "continue" and not terminal and index <= len(live.corridor.legs):
+        turn_boxes = tuple(
+            SweptLeg(
+                "fw",
+                leg.start_amsl,
+                leg.start_amsl,
+                live.builder._corridor_turn_pad_m() + turn_error,
+                max(x.padding_alt_m for x in legs if x.phase == "fw"),
+                0,
+                0,
+            ).box()
+            for leg in live.corridor.legs[index - 1 :]
+            if leg.vertex_turn_deg > 1e-6
+        )
+    return PathPreview(
+        decision.action, (*energy, *time, int(mask)), legs, turn_boxes, primitive, distance
+    )
+
+
+def ticket_preview(
+    live, frame, request, *, custom_mode, lifecycle, route_owner, native_available, plan_digest
+):
+    captured = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
+    if captured is None or live.visible_provider is None:
+        return None
+    state = request["state"]
+    key = (
+        request["request_id"],
+        request["event_id"],
+        state["mission_id"],
+        state["revision"],
+        request["remaining_plan_sha256"],
+    )
+    alternates = tuple(
+        AlternateLandingPreview(i, ref) for i, ref in enumerate(request["hold_refs"], 1) if i <= 8
+    )
+    selected = _ACTIONS.intersection(request["actions"])
+    gaps, paths = [], []
+    capture, constants = captured.capture, captured.constants
+    scope = capture.scope
+    same_frame = (
+        live.mission_first_enabled
+        and constants.basis == BASIS
+        and str(frame.frame_id) == scope.frame.frame_id
+        and scope.capability is live._visible_capability
+        and scope.verified()
+        and (frame.mission_id, frame.revision) == key[2:4]
+    )
+    mode = px4_mode(custom_mode)
+    control = (
+        same_frame
+        and route_owner is None
+        and request["native_owner"] is None
+        and frame.armed_in_air is True
+        and frame.position_ok is True
+        and frame.px4_failsafe is False
+        and not frame.native_hold_active
+        and (
+            (lifecycle is None and mode == _OFFBOARD)
+            or (lifecycle == "approach" and mode == AUTO_LAND)
+        )
+    )
+    # Additional advertised motion/hold candidates cannot be assumed exempt.
+    # The runtime auditor must cover the whole offered menu, not just paths PR2b emits.
+    menu = frozenset(request["actions"]) | {f"loiter:{ref}" for ref in request["hold_refs"]}
+    clock = preview_clock(
+        scope.frame,
+        capture.clock,
+        menu,
+        continuous=captured.clock_continuous,
+        control_current=control,
+    )
+    installed_sha = None
+    if (
+        not control
+        or frame.position_ne_amsl is None
+        or constants.distance_error_m is None
+        or not _survey_matches(live, scope)
+    ):
+        return RecoveryPreview(
+            key,
+            None,
+            clock,
+            (),
+            (("paths", "control_scope_wind_position_or_survey_unverified"),),
+            alternates,
+        )
+    observation = _path_observation(capture, frame, mode)
+    if observation is None:
+        return RecoveryPreview(
+            key, None, clock, (), (("paths", "missing_same_frame_path_readback"),), alternates
+        )
+    readback, horizontal, vertical, speed = observation
+    live_wind = live._corridor_wind
+    if (
+        live_wind is not None
+        and 0 <= live_wind.age_ms(frame.t_ms) <= 1500
+        and dist(live_wind.ned_mps[:2], (0, 0)) > scope.wind_upper_mps
+    ):
+        return RecoveryPreview(
+            key, None, clock, (), (("paths", "current_wind_conflicts_with_scope"),), alternates
+        )
+    index, start = frame.active_motion_index, frame.position_ne_amsl
+    terminal = lifecycle == "approach" and frame.vtol_state == "mc"
+    mc_slot = (
+        type(index) is int and index == len(live.corridor.legs) + 2 and frame.vtol_state == "mc"
+    )
+    steps = live.corridor.steps
+    start_index = None
+    if terminal:
+        start_index = len(steps) - 1
+    elif type(index) is int and 1 <= index <= len(live.corridor.legs) + 2:
+        start_index = index + 1
+    suffix = steps[start_index:] if start_index is not None and _digest(plan_digest) else ()
+    if suffix and frame.installed_plan_sha256 is None and readback.suffix_envelope_verified is True:
+        computed = canonical_sha256(
+            {"compiled_plan_sha256": plan_digest, "steps": [asdict(step) for step in suffix]}
+        )
+        if (
+            readback.installed_suffix_sha256 == computed
+            and readback.confirmed_step_id == suffix[0].source_step_id
+            and readback.confirmed_step_index == start_index
+            and readback.confirmed_terminal_step_id == suffix[-1].source_step_id
+            and readback.confirmed_terminal_primitive == suffix[-1].primitive
+            and key[-1] == (computed if request.get("trigger") == "cadence" else plan_digest)
+        ):
+            installed_sha = computed
+    native_rtl = live.native_returns.get(len(live.corridor.legs) + 2)
+    landing_ceiling = native_rtl.legs[-2].end[2] if native_rtl is not None else -inf
+    use_frame = replace(frame, event_id=key[1])
+    for action in ("continue", "return", "land-now"):
+        if action not in selected:
+            continue
+        decision = Decision(
+            action, key[0], key[1], key[2], key[3], canonical_sha256([key, action, 0]), {}
+        )
+        sweep = None
+        primitive = None
+        executable = False
+        if action == "continue" and installed_sha is not None:
+            executable = True
+            if terminal:
+                bound = live.native_landings.get(len(live.corridor.legs) + 2)
+                pad = live.pad
+                # Already in AUTO.LAND: the installed final primitive is passive;
+                # it is not permission to submit another command.
+                if (
+                    bound
+                    and speed <= bound.max_entry_speed_mps
+                    and _native_ready(live, scope, readback, "land-now")
+                    and pad.point[2] < start[2] - vertical
+                    and start[2] + vertical <= landing_ceiling
+                ):
+                    sweep = live._sweep(
+                        decision,
+                        use_frame,
+                        (
+                            SweptLeg(
+                                "landing",
+                                start,
+                                pad.point,
+                                bound.padding_ne_m,
+                                bound.padding_alt_m,
+                                bound.duration_s,
+                                bound.peak_power_w,
+                            ),
+                        ),
+                        bound,
+                        pad=pad,
+                    )
+            elif speed <= _scalar(constants.max_ground_speed_mps) and (
+                (
+                    mc_slot
+                    and native_rtl is not None
+                    and speed <= native_rtl.max_entry_speed_mps
+                    and start[2] + vertical <= landing_ceiling
+                )
+                or (not mc_slot and live._entered(("continue", index), start))
+            ):
+                sweep = live._corridor_continue_sweep(
+                    decision,
+                    use_frame,
+                    index,
+                    start,
+                    preview_mc=mc_slot,
+                    preview_entry_error_m=float(horizontal),
+                )
+            primitive = PrimitivePreview(
+                "none; execute installed suffix",
+                "AUTO.LAND",
+                live.pad.point,
+                (
+                    "installed digest/revision",
+                    "active step and terminal step",
+                    "landed state",
+                    "pose in survey disk",
+                ),
+            )
+        elif (
+            mc_slot
+            and mode == _OFFBOARD
+            and native_available is True
+            and frame.installed_plan_sha256 is None
+            and action in {"return", "land-now"}
+            and _native_ready(live, scope, readback, action)
+        ):
+            bound = (live.native_returns if action == "return" else live.native_landings).get(index)
+            if bound is not None and speed <= bound.max_entry_speed_mps:
+                if action == "return":
+                    # Require the complete uncertain entry to be inside the pinned box.
+                    entry = bound.entry
+                    in_entry = all(
+                        lo <= _scalar(x) - err and _scalar(x) + err <= hi
+                        for lo, hi, x, err in zip(
+                            entry[::2],
+                            entry[1::2],
+                            start,
+                            (horizontal, horizontal, vertical),
+                            strict=True,
+                        )
+                    )
+                    if in_entry and start[2] + vertical <= landing_ceiling:
+                        sweep = _native_sweep(live, decision, use_frame, bound)
+                    executable = live._corridor_rtl_available() and live._entered(
+                        (action, index), start
+                    )
+                    primitive = PrimitivePreview(
+                        "MAV_CMD_NAV_RETURN_TO_LAUNCH",
+                        "AUTO.RTL",
+                        live.pad.point,
+                        (
+                            "HOME_POSITION",
+                            "effective native parameters",
+                            "fresh peer ACK",
+                            "AUTO.RTL",
+                            "landed state",
+                            "pose in home disk",
+                        ),
+                    )
+                elif (
+                    live.pad.point[2] < start[2] - vertical
+                    and start[2] + vertical <= landing_ceiling
+                ):
+                    sweep = _native_sweep(live, decision, use_frame, bound)
+                    executable = (
+                        live._entered((action, index), start)
+                        and "vtol" in live.builder.profile.landing.methods
+                    )
+                    primitive = PrimitivePreview(
+                        "MAV_CMD_DO_SET_MODE(AUTO.LAND)",
+                        "AUTO.LAND",
+                        (*start[:2], live.pad.point[2]),
+                        (
+                            "effective native parameters",
+                            "fresh peer ACK",
+                            "AUTO.LAND",
+                            "landed state",
+                            "pose in entry disk",
+                        ),
+                    )
+        proof = (
+            _bound_path(
+                live,
+                decision,
+                use_frame,
+                sweep,
+                (horizontal, vertical),
+                constants,
+                primitive,
+                terminal=terminal,
+                executable=executable,
+            )
+            if sweep is not None
+            else None
+        )
+        if proof is not None:
+            paths.append(proof)
+            if action == "return" and not (proof.j[-1] & JMask.ACTION_EXECUTABLE):
+                gaps.append((action, "native_dispatch_gate_or_clearance_unproven"))
+            if action == "land-now" and not (proof.j[-1] & JMask.IMMEDIATE):
+                gaps.append((action, "immediate_contact_or_clearance_unproven"))
+        else:
+            gaps.append((action, "phase_entry_installation_or_native_envelope_unproven"))
+    return RecoveryPreview(key, installed_sha, clock, tuple(paths), tuple(gaps), alternates)

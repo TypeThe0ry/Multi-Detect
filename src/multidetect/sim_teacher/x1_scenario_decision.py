@@ -240,7 +240,7 @@ class DecisionTick:
 
     def tick(self, frame, *, mav_rows=(), observations=(), events=(), event_current=True, wind=None,
              mission_progress=None, mode=None, cadence_active=True, step_boundary=None, perception=None,
-             ticket_kind: TicketKind | None = None):
+             ticket_kind: TicketKind | None = None, visible_ticket=None):
         """Associate supplied progress with a ticket kind. Current events retain priority.
 
         With no kind, progress is cadence-only as before. Explicit event progress
@@ -350,9 +350,20 @@ class DecisionTick:
                                              ticket_kind="event" if event_due else "cadence")
         visible_proof = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
         if visible_proof is not None:
-            key = tuple(request[k] for k in (
-                "request_id", "event_id", "mission_id", "revision", "remaining_plan_sha256"))
+            key = (request["request_id"], request["event_id"], snapshot["mission_id"],
+                   snapshot["revision"], request["remaining_plan_sha256"])
             self.record({"message_type": "scenario_visible_pr2a", **visible_proof.ledger(request_key=key)})
+            preview = visible_ticket(frame, request) if visible_ticket is not None else None
+            if preview is not None:
+                from multidetect.autonomy.x1_visible_recovery import PRODUCER_ID
+
+                capture = visible_proof.capture
+                self.record({"message_type": "scenario_visible_pr2b", "basis": "ASSUMED_SIM",
+                             "scope": "SITL-only", "producer_id": PRODUCER_ID, "confidence": "T+D",
+                             "frame_id": capture.scope.frame.frame_id,
+                             "clock_readback_sha256": getattr(capture.clock, "audit_sha256", None),
+                             "path_readback_sha256": getattr(capture.path, "source_sha256", None),
+                             "recovery_preview": preview.recovery(), **asdict(preview)})
         if self.audit is not None:
             _emit_audit(self.audit, kind="request_opened", request_id=request["request_id"], request=request)
         if event_due:

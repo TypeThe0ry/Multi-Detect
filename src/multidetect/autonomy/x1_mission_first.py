@@ -27,10 +27,19 @@ class Action(str, Enum):
 DEFAULT_PREFERENCE = (Action.RETASK, Action.CONTINUE, Action.RETURN, Action.LAND_NOW)
 
 
+class HardClockStatus(str, Enum):
+    """SITL wire v2 only: None on Resources preserves legacy clock semantics."""
+
+    UNKNOWN = "unknown"
+    PRESENT = "present"
+    ABSENT_CERTIFIED = "absent_certified"
+
+
 class Reachability(str, Enum):
     PROVEN_REACHABLE = "proven_reachable"
     PROVEN_UNREACHABLE = "proven_unreachable"
     UNKNOWN = "unknown"
+    NOT_APPLICABLE = "not_applicable"
 
 
 class Clearance(str, Enum):
@@ -130,6 +139,7 @@ class Resources:
     energy_reserve_wh: float = 0.0
     time_reserve_s: float = 0.0
     plan_remaining_s: Bounds | None = None
+    hard_clock_status: HardClockStatus | None = None
 
     @property
     def available_wh(self) -> Bounds | None:
@@ -234,7 +244,8 @@ class Decision:
 
     @property
     def resources_reachable(self) -> bool:
-        return self.energy is self.time is Reachability.PROVEN_REACHABLE
+        return self.energy is Reachability.PROVEN_REACHABLE and self.time in (
+            Reachability.PROVEN_REACHABLE, Reachability.NOT_APPLICABLE)
 
 
 def _finite(value: float | None) -> bool:
@@ -422,8 +433,16 @@ def evaluate(policy: Policy, evidence: Evidence) -> Decision:
     resources, environment = evidence.resources, evidence.environment
     available_wh, battery_quality = _battery_bounds(resources.battery)
     available_time, clock_quality = _time_bounds(resources.hard_clock)
+    clock_status = resources.hard_clock_status
+    if clock_status is not None and (
+        not isinstance(clock_status, HardClockStatus)
+        or (clock_status is HardClockStatus.PRESENT) != (resources.hard_clock is not None)
+    ):
+        available_time, clock_quality = None, Quality.INVALID
     energy = _reach(resources.demand_wh, available_wh)
     time = _reach(resources.duration_s, available_time)
+    if clock_status is HardClockStatus.ABSENT_CERTIFIED and clock_quality is not Quality.INVALID:
+        time = Reachability.NOT_APPLICABLE
     terrain, bad_terrain = _terrain(environment)
     obstacle = environment.obstacle
     if not isinstance(obstacle, Clearance):
@@ -498,7 +517,8 @@ def evaluate(policy: Policy, evidence: Evidence) -> Decision:
         else:
             slack = _slack(demand, available, reserve)
             if slack is not None and slack < 0 and state is Reachability.PROVEN_REACHABLE:
-                both_reachable = energy is time is Reachability.PROVEN_REACHABLE
+                both_reachable = energy is Reachability.PROVEN_REACHABLE and time in (
+                    Reachability.PROVEN_REACHABLE, Reachability.NOT_APPLICABLE)
                 level = Level.RELAX if both_reachable else Level.AUDIT
                 record(level, code)
         slacks.append(slack)
