@@ -465,8 +465,9 @@ class LiveContinueEvidence:
         if bound is None or speed > bound.max_entry_speed_mps:
             return False
         if 1 <= index <= n:
-            leg = legs[index - 1]
-            return _segment_distance(leg.start_ne, leg.end_ne, point[:2]) <= leg.tube_half_width_m + 1e-9
+            # Same predicate as the motion proof: current leg tube or the
+            # circular turn pad at its start vertex (just-after-vertex window).
+            return self.builder._position_in_leg(point, index)
         if index == n + 1:
             return math.dist(point[:2], legs[-1].end_ne) <= (
                 self.corridor.runout_m + CORRIDOR_TUBE_HALF_WIDTH_M + 1e-9)

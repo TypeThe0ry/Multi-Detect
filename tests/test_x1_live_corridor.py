@@ -9,6 +9,7 @@ from multidetect.autonomy.mission_package import load_mission_package
 from multidetect.autonomy.serialization import canonical_sha256
 from multidetect.autonomy.x1_contingency_executor import X1AirbornePlanAdapter, X1Envelope
 from multidetect.autonomy.x1_mission import lower_airborne_suffix
+from multidetect.autonomy.x1_plan import _segment_distance
 from multidetect.autonomy.x1_wind_estimate import WindReading
 from multidetect.sim_teacher.x1_live_clearance import LiveContinueEvidence
 from test_x1_corridor_retask_suffix import BACK, RETURN, _goto, _plan
@@ -16,7 +17,8 @@ from test_x1_live_clearance import SCOPE, _document
 from test_x1_mission import _build as _build_single, _plan as _single_plan
 from multidetect.autonomy.mission_plan import validate_mission_plan
 from test_x1_motion_proof_corridor import (
-    CORRIDOR, _decision, _frame, _lowering, _package, profile, terrain,
+    CANDIDATE_PLACES, CORRIDOR, _decision, _frame, _lowering, _package,
+    _vertex_window_points, profile, terrain,
 )
 
 SHA = "a" * 64
@@ -256,3 +258,43 @@ def test_demo_scenario_binds_the_same_corridor_lowering(terrain, profile, monkey
     assert scenario.motion_evidence.corridor is lowering
     first = lowering.legs[0]
     _assert_open(_tick(scenario.motion_evidence, package, first.start_amsl, first.index, "fw")[0])
+
+
+@pytest.mark.parametrize("window", ["previous-238", "past-238", "previous-258"])
+def test_live_continue_admits_the_vertex_turn_pad_window(terrain, profile, window):  # noqa: F811
+    evidence, lowering, package = _live(terrain, profile, places=CANDIDATE_PLACES)
+    previous_238, past_238, previous_258 = _vertex_window_points(lowering)
+    point, index, next_m = {
+        "previous-238": (previous_238, 2, 238.0),
+        "past-238": (past_238, 2, 238.0),
+        "previous-258": (previous_258, 3, 258.0),
+    }[window]
+    leg = lowering.legs[index - 1]
+    assert _segment_distance(leg.start_ne, leg.end_ne, point) > leg.tube_half_width_m + 1e-9
+    assert math.dist(point, leg.end_ne) == pytest.approx(next_m, abs=0.1)
+    position = (*point, lowering.cruise_msl)
+    assert evidence._corridor_admits(index, position, 8.0) is True
+    proof, frame, decision = _tick(evidence, package, position, index, "fw")
+    _assert_open(proof)
+    assert X1Envelope(profile).veto(decision, frame, proof, package) is None
+
+
+@pytest.mark.parametrize("window", ["previous-238", "past-238", "previous-258"])
+def test_live_continue_rejects_outside_the_vertex_pad(terrain, profile, window):  # noqa: F811
+    evidence, lowering, package = _live(terrain, profile, places=CANDIDATE_PLACES)
+    previous_238, past_238, previous_258 = _vertex_window_points(lowering)
+    point, index = {
+        "previous-238": (previous_238, 2),
+        "past-238": (past_238, 2),
+        "previous-258": (previous_258, 3),
+    }[window]
+    leg = lowering.legs[index - 1]
+    pad = evidence.builder._corridor_turn_pad_m()
+    away = math.dist(point, leg.start_ne)
+    outside = (leg.start_ne[0] + (point[0] - leg.start_ne[0]) * (pad + 30.0) / away,
+               leg.start_ne[1] + (point[1] - leg.start_ne[1]) * (pad + 30.0) / away)
+    position = (*outside, lowering.cruise_msl)
+    assert _segment_distance(leg.start_ne, leg.end_ne, outside) > leg.tube_half_width_m
+    assert evidence._corridor_admits(index, position, 8.0) is False
+    proof, _, _ = _tick(evidence, package, position, index, "fw")
+    assert proof.required_time_s is None
