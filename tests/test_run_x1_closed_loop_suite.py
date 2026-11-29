@@ -639,7 +639,8 @@ def test_horizon_stabilization_miss_before_takeoff_is_retried():
     assert not suite.retryable({"flight": {}, "validator": {}}, "RuntimeError: something else")
 
 
-def test_mission_first_selects_only_dogleg_and_pins_generated_template(tmp_path, monkeypatch):
+@pytest.mark.parametrize("wire_v2", [False, True])
+def test_mission_first_selects_only_dogleg_and_pins_generated_template(tmp_path, monkeypatch, wire_v2):
     from dataclasses import asdict
 
     from scripts import run_x1_autonomy_demo as demo
@@ -653,10 +654,15 @@ def test_mission_first_selects_only_dogleg_and_pins_generated_template(tmp_path,
     spec = {"case": asdict(case), "slot": 7, "attempt_dir": str(tmp_path), "args": {
         "port": 9998, "planner_timeout_s": 3, "checkpoint": "fake.gguf", "llama_server": "fake-llama",
         "mission_package": "unused.json", "plan_only": True, "mission_first": True}}
+    if wire_v2:
+        spec['args'].update(decision_wire_v2=True, decision_session_wire_version=2)
     calls = []
 
     def fake_demo(argv, shared_post):
         calls.append(argv)
+        assert ('--decision-wire-v2' in argv) == wire_v2
+        if wire_v2:
+            assert argv[argv.index('--decision-session-wire-version') + 1] == '2'
         flag = argv.index("--mission-first-profile")
         profile = argv[flag + 1]
         assert profile == demo.assumptions.MISSION_FIRST_PROFILE_ID
@@ -672,3 +678,37 @@ def test_mission_first_selects_only_dogleg_and_pins_generated_template(tmp_path,
 
     monkeypatch.setattr(demo, "main", fake_demo)
     assert suite.run_worker(spec) == 0 and len(calls) == 1
+
+
+def test_wire_v2_suite_option():
+    from scripts.run_x1_closed_loop_suite import parse_args
+
+    default, _ = parse_args(['--list-cases'])
+    assert not default.wire_v2 and not default.decision_wire_v2 and not default.mission_first
+    v2, cases = parse_args(['--list-cases', '--wire-v2'])
+    assert v2.wire_v2 and v2.decision_wire_v2 and v2.mission_first
+    assert v2.decision_session_wire_version == 2
+    assert [case.id for case in cases] == ['mc-battery-drop', 'corridor-dogleg']
+    _, cases = parse_args(['--list-cases', '--wire-v2', '--case', 'corridor-dogleg'])
+    assert [case.id for case in cases] == ['corridor-dogleg']
+    with pytest.raises(SystemExit):
+        parse_args(['--list-cases', '--wire-v2', '--case', 'vtol-transect'])
+
+
+def test_wire_v2_battery_worker_keeps_scope_fence(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    from scripts import run_x1_autonomy_demo as demo
+    from scripts import run_x1_closed_loop_suite as suite
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('uncertified battery-fault scope reached the planner or simulator')
+
+    monkeypatch.setattr(demo, 'main', unexpected)
+    monkeypatch.setattr(suite, 'shared_planner', unexpected)
+    case, = suite.select_cases(['mc-battery-drop'])
+    args = dict(mission_first=True, decision_wire_v2=True, decision_session_wire_version=2,
+                mission_package='package.json', checkpoint='model.gguf', llama_server='server', port=1234)
+    assert suite.run_worker(dict(case=asdict(case), args=args, attempt_dir=str(tmp_path), slot=5)) == 1
+    assert suite.read_json(tmp_path / 'wire-v2-hold.json')['reason'] == suite.BATTERY_WIRE_HOLD
+    assert (tmp_path / 'mission-first-bounds.json').is_file()

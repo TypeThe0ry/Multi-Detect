@@ -141,6 +141,7 @@ class NativeHandoffPort:
         self.monotonic_ns = monotonic_ns
         self.pending = None
         self.history = []
+        self.audit_wire_v2 = False
 
     # Executor claim_native(): stop the ordinary writer before any native send.
     def claim(self):
@@ -238,6 +239,9 @@ class NativeHandoffPort:
     def _finish(self, status, reason, **fields):
         pending = self.pending
         pending["status"] = status
+        if self.audit_wire_v2:
+            fields.update(sent_monotonic_ns=pending['sent_monotonic_ns'],
+                          ack_monotonic_ns=pending['ack_monotonic_ns'])
         self.record({"message_type": "scenario_native_handoff", "receive_monotonic_ns": self.monotonic_ns(),
                      "action": pending["action"], "status": status, "reason": reason,
                      "command": pending["command"], "ack_result": pending["ack_result"],
@@ -281,7 +285,8 @@ class NativeHandoffPort:
                                  hold_target_error_m=target_error)
                     return self.status
             elif tuple(pending["mode_before"] or ()) != expected:
-                self._finish("confirmed", "mode_observed", observed_mode=list(mode))
+                readback = {'readback_monotonic_ns': received} if self.audit_wire_v2 else {}
+                self._finish("confirmed", "mode_observed", observed_mode=list(mode), **readback)
                 return self.status
         if self.monotonic_ns() >= pending["deadline_monotonic_ns"]:
             if mode == expected and pending["hold_target"] is not None:

@@ -592,3 +592,19 @@ def select_v2(request: Mapping) -> VisibleSelection:
                             MappingProxyType({c.key: evaluate(VISIBLE_LABEL_POLICY, c.evidence,
                                                                report_bound_hazards=True)
                                               for c in candidates}))
+
+
+def visible_selection_audit(result: VisibleSelection) -> dict:
+    """JSON-safe evidence and decision fingerprints for per-ticket parity."""
+    from dataclasses import asdict
+
+    return {
+        'key': list(result.key) if result.key is not None else None,
+        'candidates': [
+            {'key': list(key), 'evidence_sha256': canonical_sha256(asdict(candidate.evidence)),
+             'reasons': [reason.code.value for reason in result.diagnoses[key].reasons]}
+            for key, candidate in result.candidates.items()
+        ],
+        'blocking_reasons': {action: [reason.code.value for reason in reasons]
+                             for action, reasons in result.selection.blocking_reasons.items()},
+    }

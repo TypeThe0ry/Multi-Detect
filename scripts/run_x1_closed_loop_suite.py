@@ -93,6 +93,10 @@ CORRIDOR_DOGLEG_SENTENCE = (
 )
 
 
+WIRE_V2_CASES = ('mc-battery-drop', 'corridor-dogleg')
+BATTERY_WIRE_HOLD = 'mission-first has no certified mc-battery-drop fault scope'
+
+
 CASES = (
     Case("mc-hover-waypoint-return", "mc", ("continue",), 2, 0, 360, 900,
          sentence="Stay in multicopter mode. Hover over home at 85 m AGL, fly to the yard at 85 m AGL, "
@@ -252,7 +256,11 @@ def run_worker(spec):
               "--decision-port", str(args["port"]), "--slot", str(spec["slot"]),
               "--decision-cadence-s", str(case["cadence_s"]), "--perception-tools",
               "--decision-tool-budget", str(case["tool_budget"]), "--generate-live-evidence"]
-    if args.get("mission_first") and case["id"] != "corridor-dogleg":
+    wire_v2 = args.get('decision_wire_v2', False)
+    if wire_v2 and (case['id'] not in WIRE_V2_CASES or not args.get('mission_first')
+                    or args.get('decision_session_wire_version') != 2):
+        raise ValueError('wire v2 requires an eligible SITL case, mission-first and session wire version 2')
+    if args.get("mission_first") and not wire_v2 and case["id"] != "corridor-dogleg":
         raise ValueError("--mission-first requires corridor-dogleg")
     if args.get('decision_wire_v2'):
         common += ['--decision-wire-v2', '--decision-session-wire-version',
@@ -283,6 +291,10 @@ def run_worker(spec):
         common += ["--contingency-scenario", str(schedule), "--inject-fault", case["fault"]]
         if case["fault"] == "wind_step":
             common += ["--wind-airspeed-plugin", args["wind_plugin"]]
+    if wire_v2 and case['id'] == 'mc-battery-drop':
+        # No calibrated C1 template exists for this fault scope. Keep the existing admission fence.
+        write_json(output / 'wire-v2-hold.json', {'reason': BATTERY_WIRE_HOLD})
+        return 1
     post = shared_planner(args["port"], args["planner_timeout_s"])
     rc = demo.main([*common, "--plan-only", "--output", str(output / "preflight")], shared_post=post)
     if rc:
@@ -546,6 +558,9 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
         result = next(iter(artifacts.values()), {})
         trace, trace_errors = read_trace(attempt / "decisions.jsonl")
         policy_enabled = getattr(args, "mission_first", False)
+        wire_v2 = getattr(args, 'decision_wire_v2', False)
+        wire_hold = attempt / 'wire-v2-hold.json'
+        wire_report = None
         event_path = attempt / "flight/mission-first-events.jsonl"
         events, event_errors = None, []
         if event_path.exists():
@@ -574,7 +589,18 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
                                       cadence_race_non_model=cadence_race_non_model)
         checks["audit_complete"] = (not trace_errors and bool(trace) and not any(metrics.get(key) for key in
                                     ("missing_receipts", "orphan_results", "invalid_trace_rows", "duplicate_trace_rows")))
-        if getattr(args, 'decision_wire_v2', False) and not args.plan_only:
+        if wire_v2 and not args.plan_only:
+            from scripts.x1_wire_parity import native_chains, parity_report
+
+            parity = parity_report(trace)
+            handoffs = ((result.get('flight', {}).get('native_handoff') or {}).get('handoffs', ()))
+            chains = native_chains(trace, handoffs)
+            wire_report = {'parity': parity, 'active_actions': chains,
+                           'confirmed_transitions': sum(row['confirmed_transition'] for row in chains)}
+            write_json(attempt / 'wire-v2-report.json', wire_report)
+            checks['wire_v2_parity'] = not trace_errors and parity['passed']
+            checks['wire_v2_active_readbacks'] = all(
+                row['confirmed_transition'] for row in chains if row['sends'] or row['admission'] != 'rejected')
             visible = metrics.get('visible_v2', {})
             checks['visible_v2_coverage'] = visible.get('labeled', 0) > 0
             checks['visible_v2_candidate_binding'] = bool(visible) and (
@@ -583,7 +609,9 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
         policy_stats = metrics.get("policy_audit")
         if policy_stats is not None and not args.plan_only:
             checks["policy_audit"] = policy_passed(policy_stats)
-        if timed_out:
+        if wire_v2 and wire_hold.is_file():
+            status = 'blocked_evidence_scope'
+        elif timed_out:
             status = "budget_exceeded"
         elif (artifacts.get("worker-error.json", {}).get("detail", "").startswith(demo.CORRIDOR_BINDING_ERROR)
               or result.get("validator", {}).get("reason", "").startswith((
@@ -597,6 +625,10 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
                          "timed_out": timed_out, "audit_errors": trace_errors, "metrics": metrics,
                          "runner_result": next((str(p) for p in paths if p.exists()), None),
                          "worker_error": artifacts.get("worker-error.json")})
+        if wire_report is not None:
+            attempts[-1]['wire_v2'] = wire_report
+        if wire_v2 and wire_hold.is_file():
+            attempts[-1]['wire_v2_hold'] = read_json(wire_hold)['reason']
         if event_errors:
             attempts[-1]["policy_audit_errors"] = event_errors
         if policy_enabled and not args.plan_only:
@@ -631,6 +663,12 @@ def summarize(root, records, failures, error=None):
                       if "policy_audit" in attempt["metrics"] and row["status"] != "plan_only"]
     if policy_reports:
         summary["policy_audit"] = policy_reports
+    wire_reports = [{'case_id': row['case']['id'], 'attempt': attempt['attempt'],
+                     **attempt.get('wire_v2', {}), 'hold': attempt.get('wire_v2_hold')}
+                    for row in records for attempt in row['attempts']
+                    if 'wire_v2' in attempt or 'wire_v2_hold' in attempt]
+    if wire_reports:
+        summary['wire_v2'] = wire_reports
     write_json(root / "summary.json", summary)
     with (root / "failures.jsonl").open("x", encoding="utf-8") as handle:
         for row in failures:
@@ -667,6 +705,15 @@ def summarize(root, records, failures, error=None):
     for label, key in (("逐轮延时直方图 (ms)", "turn_latency_ms_histogram"),
                        ("未通过原因", "failure_reason_counts")):
         markdown.append(f"| {label} | `{json.dumps(metrics[key], separators=(',', ':'))}` |")
+    if wire_reports:
+        markdown.extend(['', '| v2 用例 | 尝试 | 同帧一致 | 差异 | 未验证 | live veto | 已确认新模式 | HOLD |',
+                         '| --- | --- | --- | --- | --- | --- | --- | --- |'])
+        for report in wire_reports:
+            parity = report.get('parity', {})
+            markdown.append(f"| {report['case_id']} | {report['attempt']} | {parity.get('matches', 0)} | "
+                            f"{parity.get('differences', 0)} | {parity.get('unverified', 0)} | "
+                            f"{parity.get('live_vetoes', 0)} | {report.get('confirmed_transitions', 0)} | "
+                            f"{report.get('hold') or ''} |")
     (root / "summary.md").write_text("\n".join(markdown) + "\n", encoding="utf-8")
     return summary
 
@@ -698,17 +745,27 @@ def parse_args(argv=None):
     parser.add_argument("--planner-timeout-s", type=float, default=180)
     parser.add_argument("--output", type=lambda path: Path(path).resolve())
     parser.add_argument("--plan-only", action="store_true", help="run the real planner and plan-only validation")
+    parser.add_argument('--wire-v2', action='store_true',
+                        help='use SITL v2 for mc-battery-drop and/or corridor-dogleg')
     parser.add_argument('--decision-wire-v2', action='store_true', help='opt in to SITL recovery wire')
     parser.add_argument('--decision-session-wire-version', type=int, choices=(1, 2), default=1,
                         help='declared wire capability for this backend session')
     args = parser.parse_args(argv)
-    if args.decision_wire_v2 and not (args.mission_first and args.decision_session_wire_version == 2):
+    if args.wire_v2:
+        args.mission_first = args.decision_wire_v2 = True
+        args.decision_session_wire_version = 2
+    elif args.decision_wire_v2 and not (args.mission_first and args.decision_session_wire_version == 2):
         parser.error('--decision-wire-v2 requires --mission-first and --decision-session-wire-version 2')
     try:
-        if args.mission_first and args.case not in ([], ["corridor-dogleg"]):
-            raise ValueError("--mission-first requires corridor-dogleg")
-        selected = select_cases(["corridor-dogleg"] if args.mission_first else args.case,
-                                include_opt_in=args.list_cases)
+        if args.wire_v2:
+            if set(args.case) - set(WIRE_V2_CASES):
+                raise ValueError('--wire-v2 permits only mc-battery-drop and corridor-dogleg')
+            selected = select_cases(args.case or WIRE_V2_CASES)
+        else:
+            if args.mission_first and args.case not in ([], ["corridor-dogleg"]):
+                raise ValueError("--mission-first requires corridor-dogleg")
+            selected = select_cases(["corridor-dogleg"] if args.mission_first else args.case,
+                                    include_opt_in=args.list_cases)
     except ValueError as exc:
         parser.error(str(exc))
     args.slots = tuple(args.slot or (7, 6, 5))
