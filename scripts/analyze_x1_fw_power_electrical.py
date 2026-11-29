@@ -4,7 +4,7 @@
 The script reads PX4 ULogs with ``pyulog`` and evaluates
 ``multidetect.sim_teacher.x1_motor_electrical`` at every powered sample.  It is
 an ASSUMED_SIM replay, not a bench or flight measurement.  If any required
-motor parameter is missing it prints only the "待 TT 提供" checklist and emits
+motor parameter is missing it prints only the missing-parameter checklist and emits
 no power/current numbers.
 
 Typical use::
@@ -71,6 +71,7 @@ class ReplaySample:
     esc_over: bool
     c_rate_over: bool | None
     omega_source: str
+    terminal_voltage_exceeds_bus: bool = False
 
 
 @dataclasses.dataclass
@@ -325,18 +326,28 @@ def _omega_arrays(
             "actuator_motors.control (gz sqrt-thrust mapping)")
 
 
-def replay_flight(
+@dataclasses.dataclass
+class FlightTrace:
+    """Phase-classified motor speeds for one flight, reusable across parameter sets."""
+
+    flight: str
+    timestamps: list[float]
+    phases: list[str]
+    omegas: list[tuple[float, ...]]
+    speed_source: str
+
+
+def load_flight_trace(
     path: Path,
-    params: MotorElectricalParams,
     *,
     omega_source: str = "auto",
     esc_rpm_unit: str = "auto",
-    initial_soc: float = 1.0,
-) -> list[ReplaySample]:
-    params.require_complete()
+    motor_count: int = 4,
+) -> FlightTrace:
+    """Read one ULog and keep only powered, phase-classified samples."""
     topics = _load_topics(path)
     timestamps, omegas, speed_source = _omega_arrays(
-        path, topics, omega_source, esc_rpm_unit, params.motor_count)
+        path, topics, omega_source, esc_rpm_unit, motor_count)
     position = (
         topics.get("vehicle_local_position_groundtruth")
         or topics.get("vehicle_local_position"))
@@ -372,13 +383,40 @@ def replay_flight(
         raw.append((timestamp, phase, omega))
 
     raw.sort(key=lambda item: item[0])
+    return FlightTrace(
+        flight=flight,
+        timestamps=[item[0] for item in raw],
+        phases=[item[1] for item in raw],
+        omegas=[item[2] for item in raw],
+        speed_source=speed_source,
+    )
+
+
+def replay_trace(
+    trace: FlightTrace,
+    params: MotorElectricalParams,
+    *,
+    initial_soc: float = 1.0,
+    motor_constant: float | None = None,
+    moment_constant: float | None = None,
+) -> list[ReplaySample]:
+    """Evaluate one cached trace at a parameter set."""
+    params.require_complete()
+    speed_kwargs: dict[str, float] = {}
+    if motor_constant is not None:
+        speed_kwargs["motor_constant"] = motor_constant
+    if moment_constant is not None:
+        speed_kwargs["moment_constant"] = moment_constant
+
     soc = initial_soc
     previous = None
     samples: list[ReplaySample] = []
-    for timestamp, phase, omega in raw:
-        state = bus_state_from_speeds(omega, soc=soc, params=params)
+    for timestamp, phase, omega in zip(
+        trace.timestamps, trace.phases, trace.omegas, strict=True
+    ):
+        state = bus_state_from_speeds(omega, soc=soc, params=params, **speed_kwargs)
         samples.append(ReplaySample(
-            flight=flight,
+            flight=trace.flight,
             phase=phase,
             t_s=timestamp,
             soc=soc,
@@ -389,7 +427,8 @@ def replay_flight(
             c_rate=state.c_rate,
             esc_over=state.esc_any_over_current,
             c_rate_over=state.c_rate_over_limit,
-            omega_source=speed_source,
+            omega_source=trace.speed_source,
+            terminal_voltage_exceeds_bus=max(state.per_motor_terminal_voltage_v) > state.bus_voltage_v,
         ))
         if previous is not None and 0.0 < timestamp - previous <= MAX_INTEGRATION_GAP_S:
             soc -= (
@@ -397,6 +436,32 @@ def replay_flight(
                 / params.pack.total_capacity_mah)
         previous = timestamp
     return samples
+
+
+def replay_flight(
+    path: Path,
+    params: MotorElectricalParams,
+    *,
+    omega_source: str = "auto",
+    esc_rpm_unit: str = "auto",
+    initial_soc: float = 1.0,
+    motor_constant: float | None = None,
+    moment_constant: float | None = None,
+) -> list[ReplaySample]:
+    params.require_complete()
+    trace = load_flight_trace(
+        path,
+        omega_source=omega_source,
+        esc_rpm_unit=esc_rpm_unit,
+        motor_count=params.motor_count,
+    )
+    return replay_trace(
+        trace,
+        params,
+        initial_soc=initial_soc,
+        motor_constant=motor_constant,
+        moment_constant=moment_constant,
+    )
 
 
 def summarize(samples: list[ReplaySample], params: MotorElectricalParams) -> dict[str, Any]:
@@ -414,6 +479,8 @@ def summarize(samples: list[ReplaySample], params: MotorElectricalParams) -> dic
             "bus_voltage_v": _stats([row.bus_voltage_v for row in rows]),
             "max_motor_current_a": _stats([row.max_motor_current_a for row in rows]),
             "c_rate": _stats([row.c_rate for row in rows]),
+            "terminal_voltage_exceeds_bus_samples": sum(
+                row.terminal_voltage_exceeds_bus for row in rows),
             "esc_over_current_samples": sum(1 for row in rows if row.esc_over),
             "esc_over_current_flights": len({row.flight for row in rows if row.esc_over}),
             "c_rate_over_samples": sum(1 for row in rows if row.c_rate_over),
@@ -425,13 +492,18 @@ def summarize(samples: list[ReplaySample], params: MotorElectricalParams) -> dic
         p50 = _pct(cruise, 0.50)
         nominal_wh = params.pack.nominal_energy_wh
         usable_wh = nominal_wh * 0.8
+        floor_wh = (
+            params.pack.cells * float(params.pack.empty_cell_v)
+            * params.pack.total_capacity_ah)
         endurance = {
-            "basis": "6600 mAh nominal pack energy; reserve not measured",
+            "basis": "nominal pack energy divided by cruise sample P50; reserve not measured",
             "energy_wh": nominal_wh,
             "p50_power_w": p50,
             "nominal_hours": nominal_wh / p50 if p50 > 0 else None,
             "nominal_minutes": 60.0 * nominal_wh / p50 if p50 > 0 else None,
             "usable_80pct_minutes": 60.0 * usable_wh / p50 if p50 > 0 else None,
+            "px4_floor_energy_wh": floor_wh,
+            "px4_floor_80pct_minutes": 60.0 * floor_wh * 0.8 / p50 if p50 > 0 else None,
         }
 
     return {
@@ -448,6 +520,10 @@ def summarize(samples: list[ReplaySample], params: MotorElectricalParams) -> dic
         "peak_bus_current_a": max(
             (sample.bus_current_a for sample in samples), default=float("nan")),
         "peak_bus_power_w": max((sample.bus_power_w for sample in samples), default=float("nan")),
+        "peak_motor_current_a": max(
+            (sample.max_motor_current_a for sample in samples), default=float("nan")),
+        "terminal_voltage_exceeds_bus_samples": sum(
+            sample.terminal_voltage_exceeds_bus for sample in samples),
         "any_esc_over_current": any(sample.esc_over for sample in samples),
         "any_c_rate_over_limit": (
             None if params.pack_max_discharge_c is None
@@ -554,7 +630,7 @@ def main(argv: list[str] | None = None) -> int:
     params, _ = params_from_mapping(_mapping_from_args(args))
     missing = params.missing_required()
     if missing:
-        print("# X1 motor electrical replay — 参数未设置，待 TT 提供")
+        print("# X1 motor electrical replay — 参数不全")
         print()
         print("以下必需参数尚未提供，按约定不输出任何功率/电流/续航数字：")
         for line in missing_param_lines(params):
