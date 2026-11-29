@@ -738,6 +738,32 @@ class LiveContinueEvidence:
                                     hold_revalidation_enforced=True)
         return _replace_proof(self.builder.build(decision, frame, sweep), basis=self.basis)
 
+    def build_mission_first_proof(self, decision, frame, capability):
+        """Bind the trusted sweep to this run, keeping the legacy proof for audit."""
+        legacy = self.build_proof(decision, frame)
+        if decision.action != "continue" or not self.mission_first_enabled:
+            if isinstance(legacy, LiveMotionProof):
+                return LiveMotionProof.with_evidence(legacy, legacy.mission_first, capability=capability,
+                                                     motion=legacy.mission_first_motion)
+            return legacy
+        candidate = legacy
+        if (isinstance(frame, MissionFirstFrame) and frame.mission_first_inputs is not None
+                and frame.installed_plan_sha256 is None and frame.position_ne_amsl is not None
+                and self._entered(("continue", frame.active_motion_index), frame.position_ne_amsl)
+                and (self.pad is None or not getattr(legacy, "mission_first", None))):
+            sweep = self._corridor_continue_sweep(
+                decision, frame, frame.active_motion_index, frame.position_ne_amsl, evaluate_current_speed=True)
+            if sweep is not None:
+                candidate = _replace_proof(self.builder.build(decision, frame, sweep), basis=self.basis)
+        sidecar = getattr(candidate, "mission_first", None)
+        motion = getattr(candidate, "mission_first_motion", None)
+        if motion is not None:
+            motion = replace(motion, basis=candidate.basis, plan_revision=candidate.plan_revision,
+                             plan_sha256=candidate.plan_sha256)
+        elif candidate is not legacy:
+            motion = candidate
+        return LiveMotionProof.with_evidence(legacy, sidecar, capability=capability, motion=motion)
+
     def _corridor_proof(self, decision, frame):
         """Build command-bound evidence; recovery stays closed without a v2 manifest."""
         if decision.action == "retask" and self.retask_bounds is not None:
@@ -902,7 +928,7 @@ class LiveContinueEvidence:
             return closed
         return _replace_proof(self.builder.build(decision, frame, sweep, native_fw_rtl=True), basis=self.basis)
 
-    def _corridor_continue_sweep(self, decision, frame, index, start):
+    def _corridor_continue_sweep(self, decision, frame, index, start, *, evaluate_current_speed=False):
         """Rebuild the remaining corridor from this live fix using slice_leg."""
         corridor = self.corridor
         bounds = self.builder.package.assumed_sim_corridor
@@ -917,8 +943,20 @@ class LiveContinueEvidence:
         elif frame.vtol_state != "mc" or index != n + 2:
             return None
         bound = self._corridor_airframe_bound()
-        if bound is None or (frame.vtol_state == "fw" and not self._airspeed_ok(frame, *bound.airspeed)):
+        if bound is None:
             return None
+        speed_cap = None
+        if frame.vtol_state == "fw" and not self._airspeed_ok(frame, *bound.airspeed):
+            if not evaluate_current_speed:
+                return None
+            from multidetect.autonomy.x1_sitl_policy import airspeed_window
+
+            lower, upper, _ = airspeed_window(self.builder.profile)
+            speed = frame.airspeed_mps
+            # Obtain the same geometric sweep even when the current reading is
+            # disqualifying, so the executor can audit and stop on physical limits.
+            if type(speed) in (int, float) and lower < speed <= upper:
+                speed_cap = speed
         profile = self.builder.profile
         power = profile.endurance
         high_power = max(power.hover_power_w, power.climb_power_w, power.descent_power_w)
@@ -945,7 +983,7 @@ class LiveContinueEvidence:
             if 1 <= index <= n:
                 fw = phase_bounds["fw"]
                 for leg in legs[index - 1:]:
-                    duration = self._corridor_fw_duration(frame, point, leg.end_amsl)
+                    duration = self._corridor_fw_duration(frame, point, leg.end_amsl, speed_cap=speed_cap)
                     append_slices("fw", leg.end_amsl, max(bounds.fw_tracking_m, fw.padding_ne_m),
                                   fw.padding_alt_m, max(leg.duration_bound_s, duration),
                                   max(bounds.fw_leg_peak_power_w, leg.peak_power_w, fw.peak_power_w))
@@ -975,7 +1013,7 @@ class LiveContinueEvidence:
         return self._sweep(decision, frame, tuple(sweep_legs), bound, low=low, high=high,
                            pad=self.pad, failure_revalidation_enforced=bound.failure_revalidation_enforced)
 
-    def _corridor_fw_duration(self, frame, start, end):
+    def _corridor_fw_duration(self, frame, start, end, *, speed_cap=None):
         """Charge each heading its own headwind, never crediting a tailwind."""
         profile = self.builder.profile
         bounds = self.builder.package.assumed_sim_corridor
@@ -987,7 +1025,8 @@ class LiveContinueEvidence:
             projected = sum(w * (a - b) / distance for w, a, b in
                             zip(wind.ned_mps[:2], start[:2], end[:2], strict=True))
             headwind = max(headwind, projected + bounds.wind_sigma_mps)
-        speed = min(bounds.min_ground_speed_mps, profile.cruise_airspeed_mps - headwind)
+        airspeed = profile.cruise_airspeed_mps if speed_cap is None else min(profile.cruise_airspeed_mps, speed_cap)
+        speed = min(bounds.min_ground_speed_mps, airspeed - headwind)
         if speed < _CORRIDOR_FW_GROUND_SPEED_FLOOR_MPS:
             raise X1PlanError("WIND_EXCEEDS_RETURN", "FW corridor ground speed below proof bound")
         return distance / speed

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 
 from .airframe_profile import AirframeProfile
 from .mission_package import CorridorBounds, MissionPackage, check_plan_against_package
@@ -34,6 +34,17 @@ _NATIVE = {"loiter", "return", "land-now", "abort-transition"}
 
 def _number(value: object, lower: float, upper: float = math.inf) -> bool:
     return type(value) in (float, int) and lower <= value <= upper and abs(value) <= 1e12
+
+
+def _audit_values(value):
+    """Keep corrupt numeric evidence visible as null in strict JSON."""
+    if isinstance(value, dict):
+        return {key: _audit_values(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_audit_values(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,19 +180,44 @@ class Admission:
     action: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class MissionFirstAdmission(Admission):
+    policy_reason: str = "accepted_under_mission_first"
+
+
 class X1Envelope:
     """Reject-only admission. No clamping, substitutes, or contingency rules."""
 
-    def __init__(self, profile: AirframeProfile):
+    def __init__(self, profile: AirframeProfile, *, mission_first_policy=None):
         if (profile.id, profile.px4_autostart, profile.category, profile.subtype) != (
             "delta_tailsitter_gimbal", 4051, "vtol", "tailsitter"
         ) or profile.transition is None:
             raise ValueError("expected the X1 gimbal tailsitter profile")
         self.profile = profile
+        self._mission_first_policy = mission_first_policy
 
     def veto(self, d: Decision, frame: RuntimeFrame, proof: MotionProof | None, package: MissionPackage,
              *, executor_config=None,
-             check_airborne_plan: Callable[[MissionPlan, RuntimeFrame], str | None] | None = None) -> str | None:
+             check_airborne_plan: Callable[[MissionPlan, RuntimeFrame], str | None] | None = None,
+             mission_first_audit: Callable[[dict], None] | None = None) -> str | None:
+        options = dict(executor_config=executor_config, check_airborne_plan=check_airborne_plan)
+        capability = self._mission_first_policy
+        if capability is not None and d.action != "gimbal-retarget":
+            from .x1_mission_first import Evidence
+            from .x1_motion_proof import LiveMotionProof
+            from .x1_sitl_policy import matches_package
+
+            if (type(proof) is LiveMotionProof and getattr(proof, "policy_capability", None) is capability
+                    and type(getattr(proof, "mission_first", None)) is Evidence
+                    and matches_package(capability, package)):
+                reason, audit = self._mission_first_veto(d, frame, proof, package, **options)
+                if mission_first_audit is not None:
+                    mission_first_audit(audit)
+                return reason
+        return self._legacy_veto(d, frame, proof, package, **options)
+
+    def _legacy_veto(self, d, frame, proof, package, *, executor_config=None, check_airborne_plan=None,
+                     soft_codes=None):
         action, p, mode = d.action, self.profile, frame.vtol_state
         if frame.px4_failsafe is not False or frame.armed_in_air is not True:
             return "px4_owns_or_flight_state_unknown"
@@ -208,7 +244,9 @@ class X1Envelope:
         if action == "land-now" and (mode != "mc" or "vtol" not in p.landing.methods):
             return "land_now_requires_mc"
         if mode == "fw" and not _number(frame.airspeed_mps, p.min_airspeed_mps, p.max_airspeed_mps):
-            return "current_fw_airspeed_limit"
+            if soft_codes is None:
+                return "current_fw_airspeed_limit"
+            soft_codes.append("current_fw_airspeed_limit")
         if action == "loiter":
             hold = frame.hold_sites.get(d.params["hold_ref"])
             if hold is None or hold.mode != mode:
@@ -261,16 +299,22 @@ class X1Envelope:
             return "retask_geofence"
         if (proof.geofence_clear is not True or not _number(proof.obstacle_margin_m, 0)
                 or not _number(proof.terrain_margin_m, 0)):
-            return "unverified_clearance"
+            if soft_codes is None:
+                return "unverified_clearance"
+            soft_codes.append("unverified_clearance")
         transition_required = mode in _TRANSITION or (mode == "fw" and action in {"retask", "return"})
         if (transition_required or proof.min_transition_agl_m is not None) and not _number(
             proof.min_transition_agl_m, p.transition.minimum_height_m
         ):
-            return "predicted_transition_agl_limit"
+            if soft_codes is None:
+                return "predicted_transition_agl_limit"
+            soft_codes.append("predicted_transition_agl_limit")
         needs_landing = action in {"return", "land-now", "retask"} or (
             action == "continue" and frame.installed_plan_sha256 is not None)
         if needs_landing and proof.landing_site_clear is not True:
-            return "landing_site_unverified"
+            if soft_codes is None:
+                return "landing_site_unverified"
+            soft_codes.append("landing_site_unverified")
         # An immediate local landing may spend the energy reserve. Powering a
         # return trip must leave it intact, even if that trip ends in landing.
         budget = package.document["budget"]
@@ -280,10 +324,14 @@ class X1Envelope:
         if not (_number(proof.required_energy_wh, 0) and _number(proof.available_energy_wh, 0)
                 and min(proof.available_energy_wh, budget["energy_wh"], p.endurance.battery_wh)
                 >= proof.required_energy_wh + reserve):
-            return "energy_or_reserve_limit"
+            if soft_codes is None:
+                return "energy_or_reserve_limit"
+            soft_codes.append("energy_or_reserve_limit")
         if not (_number(proof.required_time_s, 0) and _number(proof.available_time_s, 0)
                 and min(proof.available_time_s, budget["time_s"]) >= proof.required_time_s + time_reserve):
-            return "time_or_reserve_limit"
+            if soft_codes is None:
+                return "time_or_reserve_limit"
+            soft_codes.append("time_or_reserve_limit")
         if mode == "fw" or proof.min_airspeed_mps is not None or proof.max_airspeed_mps is not None:
             if not (_number(proof.min_airspeed_mps, p.min_airspeed_mps, p.max_airspeed_mps)
                     and _number(proof.max_airspeed_mps, proof.min_airspeed_mps, p.max_airspeed_mps)):
@@ -296,6 +344,105 @@ class X1Envelope:
             if not _number(value, 0, limit):
                 return "predicted_dynamics_limit"
         return None
+
+
+    def _mission_first_veto(self, d, frame, proof, package, **options):
+        from . import x1_mission_first as mf
+        from .x1_sitl_policy import airspeed_window
+
+        capability = self._mission_first_policy
+        evidence = proof.mission_first
+        candidate = proof.mission_first_motion or proof
+        if any(getattr(proof, name) != getattr(candidate, name) for name in (
+            "frame_id", "decision_digest", "basis", "plan_sha256", "plan_revision",
+        )):
+            candidate = proof
+        soft = []
+        keep = self._legacy_veto(d, frame, candidate, package, soft_codes=soft, **options)
+        first = (self._legacy_veto(d, frame, proof, package, **options) if candidate is not proof
+                 else soft[0] if soft else keep)
+        # These early gates establish identity, authority and control. Physical
+        # limits on a bound proof are checked independently of soft short circuits.
+        late_keep = {None, "retask_geofence", "predicted_fw_airspeed_limit", "predicted_dynamics_limit"}
+        bindings_ok = (keep in late_keep and d.mission_id == frame.mission_id == package.mission_id
+                       and d.revision == frame.revision and d.event_id == frame.event_id
+                       and isinstance(evidence.action, mf.Action) and evidence.action.value == d.action)
+        installed = (d.action == "continue" and evidence.installed_continue is True
+                     and type(frame.active_motion_index) is int)
+        decision = mf.evaluate(capability.policy, replace(
+            evidence, control_verified=bindings_ok, authorized=bindings_ok,
+            action_valid=bindings_ok, installed_continue=installed,
+        ))
+        resource_codes = {
+            "energy_or_reserve_limit": {mf.Code.ENERGY_UNKNOWN, mf.Code.ENERGY_RESERVE},
+            "time_or_reserve_limit": {mf.Code.TIME_UNKNOWN, mf.Code.TIME_RESERVE, mf.Code.PLAN_LATE},
+            "unverified_clearance": {mf.Code.TERRAIN_UNKNOWN, mf.Code.OBSTACLE_UNKNOWN, mf.Code.SOFT_AGL,
+                                     mf.Code.LANDING_SURVEY_UNKNOWN},
+            "predicted_transition_agl_limit": {mf.Code.SOFT_AGL, mf.Code.TERRAIN_UNKNOWN,
+                                                mf.Code.LANDING_SURVEY_UNKNOWN},
+            "landing_site_unverified": {mf.Code.LANDING_SURVEY_UNKNOWN},
+        }
+        hard_codes = {
+            mf.Code.ENERGY_UNREACHABLE: "energy_or_reserve_limit",
+            mf.Code.TIME_UNREACHABLE: "time_or_reserve_limit",
+            mf.Code.IMMEDIATE_LANDING_REQUIRED: "energy_or_reserve_limit",
+            mf.Code.TERRAIN_COLLISION: "unverified_clearance",
+            mf.Code.OBSTACLE_COLLISION: "unverified_clearance",
+        }
+        hard = [hard_codes[r.code] for r in decision.reasons if r.level is mf.Level.HARD]
+        relaxed, blocked = [], []
+        for code in soft:
+            if code == "current_fw_airspeed_limit":
+                lower, upper, sources = airspeed_window(self.profile)
+                velocity = frame.airspeed_mps
+                if not _number(velocity, 0):
+                    blocked.append(code)
+                elif bindings_ok and evidence.proof_bound is True and (velocity <= lower or velocity > upper):
+                    hard.append(code)
+                elif installed and decision.passes:
+                    relaxed.append({"code": code, "evidence_codes": ["mf_airspeed_soft_window"],
+                                    "observed_mps": velocity, "window_mps": [lower, upper],
+                                    "nominal_mps": [self.profile.min_airspeed_mps, self.profile.max_airspeed_mps],
+                                    "bound_sources": sources})
+                else:
+                    blocked.append(code)
+                continue
+            if code == "unverified_clearance" and candidate.geofence_clear is not True:
+                blocked.append(code)
+                continue
+            matches = [r.code.value for r in decision.reasons if r.code in resource_codes[code]
+                       and (r.level is mf.Level.RELAX or
+                            (r.level is mf.Level.AUDIT and r.code in {
+                                mf.Code.PLAN_LATE, mf.Code.ENERGY_RESERVE, mf.Code.TIME_RESERVE}))]
+            # Legacy reserve gates include the package cap. A bounded poll may
+            # show a nominal package-time or reserve deficit even with zero
+            # reserve slack in the separate physical hard-clock domain.
+            if installed and decision.passes and matches:
+                relaxed.append({"code": code, "evidence_codes": matches})
+            else:
+                blocked.append(code)
+        if keep is not None:
+            blocked.append(keep)
+        if not decision.passes and not hard and not blocked:
+            blocked.append(next(r.code.value for r in decision.reasons if r.level is mf.Level.KEEP))
+        # Preserve the first old rejection when it still blocks. A bound HARD
+        # always wins, even when the legacy path stopped at a soft failure.
+        if first in blocked:
+            blocked.remove(first)
+            blocked.insert(0, first)
+        reason = (hard or blocked or [None])[0]
+        audit = {"policy_id": capability.profile_id, "template_sha256": capability.template_sha256,
+                 "scope_sha256": capability.scope_sha256, "frame_id": frame.frame_id, "frame_t_ms": frame.t_ms,
+                 "mission_id": d.mission_id, "revision": d.revision, "decision_sha256": d.digest,
+                 "legacy_first_veto": first, "blocking_reasons": list(dict.fromkeys(hard + blocked)),
+                 "hard": bool(hard), "relaxed": relaxed if reason is None else [],
+                 "candidate_relaxations": relaxed if reason is not None else [],
+                 "evaluation": asdict(decision), "resources": asdict(evidence.resources),
+                 "environment": asdict(evidence.environment), "active_motion_index": frame.active_motion_index,
+                 "proof_basis": candidate.basis, "legacy_motion": asdict(proof),
+                 "package_budget": dict(package.document["budget"]),
+                 "transition_minimum_agl_m": self.profile.transition.minimum_height_m}
+        return reason, _audit_values(audit)
 
 
 class X1AirbornePlanAdapter:
@@ -411,6 +558,7 @@ class X1ContingencyExecutor:
         self._last_event_id = 0
         self._ticket: _Ticket | None = None
         self._native_owner: str | None = None
+        self.last_policy_audit: dict | None = None
 
     @property
     def native_owner(self) -> str | None:
@@ -468,6 +616,7 @@ class X1ContingencyExecutor:
               proof: MotionProof | None = None,
               build_proof: Callable[[Decision, RuntimeFrame], MotionProof] | None = None) -> Admission:
         """Authorize and dispatch one exact action. Rejections send no command."""
+        self.last_policy_audit = None
         try:
             d = decode_decision(wire, capabilities=self.capabilities)
         except (ValueError, RecursionError):
@@ -495,6 +644,8 @@ class X1ContingencyExecutor:
             reason = self.envelope.veto(
                 d, frame, proof, self.package, executor_config=getattr(self.mission, "config", None),
                 check_airborne_plan=getattr(self.mission, "check_airborne_plan", None),
+                **({"mission_first_audit": self._record_policy_audit}
+                   if getattr(self.envelope, "_mission_first_policy", None) is not None else {}),
             )
         except X1PlanError as exc:
             return Admission("rejected", exc.code, d.action)
@@ -509,10 +660,21 @@ class X1ContingencyExecutor:
                 if self.native_owner is None and self.claim_native() is not True:
                     return Admission("rejected", "native_handoff_not_available", d.action)
                 self._native_owner = d.action
-            return self._dispatch(d, frame)
+            admission = self._dispatch(d, frame)
+            if (admission.status == "continued" and self.last_policy_audit is not None
+                    and self.last_policy_audit["relaxed"]):
+                return MissionFirstAdmission(admission.status, admission.reason, admission.action)
+            return admission
         except (ValueError, OSError, RuntimeError):
+            if self.last_policy_audit is not None:
+                self.last_policy_audit["candidate_relaxations"] = self.last_policy_audit["relaxed"]
+                self.last_policy_audit["relaxed"] = []
+                self.last_policy_audit["blocking_reasons"].append("dispatch_exception")
             return Admission("transport_uncertain" if d.action in _NATIVE | {"gimbal-retarget"} else "executor_failed",
                              "dispatch_exception", d.action)
+
+    def _record_policy_audit(self, audit):
+        self.last_policy_audit = audit
 
     def _dispatch(self, d: Decision, frame: RuntimeFrame) -> Admission:
         action = d.action
