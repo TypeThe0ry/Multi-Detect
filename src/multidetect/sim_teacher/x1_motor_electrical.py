@@ -392,6 +392,7 @@ def integrate_energy(
     initial_soc: float = 1.0,
 ) -> EnergyIntegral:
     """Rectangular ``sum(P*dt)`` and ``sum(I*dt)`` on the 6600 mAh pack."""
+    params.require_complete()
     if len(powers_w) != len(currents_a):
         raise ValueError("powers_w and currents_a must have the same length")
     n = len(powers_w)
