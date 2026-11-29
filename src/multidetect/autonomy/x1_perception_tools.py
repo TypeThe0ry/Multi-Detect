@@ -716,6 +716,21 @@ class ToolRunner:
             require_active()
             results.append(self._read_tool(call.tool, deadline, state))
 
+    def detect_once(self, frame: DetectorFrame, *, deadline_ms: int) -> dict:
+        """Use the same frame-bound detect result in a local, non-agent SITL loop."""
+        sources = PerceptionSources(detector_frame=lambda: frame)
+        try:
+            data, stamps = self._tool.call(
+                lambda: self._detect(sources),
+                min(deadline_ms, self._clock() + self._per_call_ms), self._clock,
+            )
+            result = _Result("detect", _DETECT_SOURCE, data, stamps)
+        except _Unavailable as exc:
+            result = _Result("detect", _DETECT_SOURCE, error=str(exc))
+        except ToolProtocolError as exc:
+            result = _Result("detect", _DETECT_SOURCE, error=f"tool_{exc}")
+        return result.wire(self._clock(), self._max_age_ms)
+
     def _detect(self, sources):
         config, provider = self._detector_config, self._detector_provider
         if config is None:

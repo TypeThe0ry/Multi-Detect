@@ -816,7 +816,7 @@ class BridgeHorizonTarget(HorizonStabilizer):
         return 4 | 8 | (16 | 64 if mode == "track" or self.yaw_mode == "lock" else 32)
 
     def update(self, body_deg, *, now_s, attitude_time_s, position=None,
-               track_direction_ned=None, target_ref=None, body_rates_rad_s=None):
+               track_direction_ned=None, target_ref=None, body_rates_rad_s=None, mode_override=None):
         if (body_deg is None or not all(math.isfinite(body_deg.get(a, math.nan)) for a in AXES)
                 or attitude_time_s is None or not 0 <= now_s - attitude_time_s <= self.max_age_s):
             return None
@@ -825,7 +825,7 @@ class BridgeHorizonTarget(HorizonStabilizer):
         heading = self._heading if self._heading is not None else 0.0
         # One mode snapshot keeps target, flags and queued frame evidence consistent
         # when the collector switches modes on the action thread.
-        mode = self.mode
+        mode = self.mode if mode_override is None else mode_override
         track_targets, midpoint, ingress = self._track_selection
         if mode == "track":
             if self.last_time is not None and now_s < self.last_time:
@@ -893,9 +893,11 @@ class HostHorizonLoop:
     """
 
     def __init__(
-        self, stabilizer, sample, send, *, session=None, record=None, clock=time.monotonic
+        self, stabilizer, sample, send, *, session=None, record=None, clock=time.monotonic,
+        detector_loop=None
     ):
         self.stabilizer, self.sample, self.send = stabilizer, sample, send
+        self.detector_loop = detector_loop
         self.session, self.clock, self.record = session, clock, record
         self.stop_event = threading.Event()
         self.thread = None
@@ -935,8 +937,15 @@ class HostHorizonLoop:
         kwargs = {"position": source[1]} if len(source) > 1 else {}
         if len(source) > 2 and source[2] is not None:
             kwargs["body_rates_rad_s"] = source[2]
+        if self.detector_loop is not None:
+            mode, direction, target_ref = self.detector_loop.selection(self.stabilizer.mode)
+            # The legacy world-position input is deliberately absent in this path.
+            kwargs.update(position=None, mode_override=mode, track_direction_ned=direction,
+                          target_ref=target_ref)
         result = self.stabilizer.update(body, now_s=self.clock(), attitude_time_s=timestamp, **kwargs)
         if result is None:
+            if self.detector_loop is not None:
+                self.detector_loop.command(None, None, None)
             return
         if self.stabilizer.source == "bridge":
             self.ticket = self.send(result["quaternion"], result["transport_flags"])
@@ -945,6 +954,8 @@ class HostHorizonLoop:
         if source:
             self.stabilizer.record_command(result, source[0])
         self.sent_count += 1
+        if self.detector_loop is not None:
+            self.detector_loop.command(result, self.ticket, self.sent_count)
         self._dispatch_sequence = self.sent_count
         self._pending_lock = self.stabilizer.source == "bridge" and result.get("mode") == "lock"
         if self.record is not None and self.sent_count % 10 == 1:
@@ -977,3 +988,5 @@ class HostHorizonLoop:
         self.stop_event.set()
         if self.thread is not None:
             self.thread.join()
+        if self.detector_loop is not None:
+            self.detector_loop.close()

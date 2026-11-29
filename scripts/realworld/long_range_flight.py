@@ -1335,6 +1335,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="add a diagnostic target-tracking hover after the X1 MC return")
     parser.add_argument("--gimbal-eval-fw", action="store_true",
                         help="with --gimbal-eval: also score tracking of planned per-leg FW ground points")
+    parser.add_argument("--detector-manifest", type=Path,
+                        help="enable frame-driven tracking in an isolated --gimbal-eval output")
+    parser.add_argument("--detector-provider", choices=("CPUExecutionProvider", "CUDAExecutionProvider"),
+                        help="ONNX Runtime provider for --detector-manifest (default: CPUExecutionProvider)")
     parser.add_argument("--image", help="local PX4/Gazebo runtime image")
     parser.add_argument("--track-target", type=WorldTarget.parse, action="append", default=[],
                         metavar="LAT,LON,ALT_M", help="world target, altitude AMSL metres (repeatable)")
@@ -1347,6 +1351,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--extent-m", type=float, default=6000.0)
     parser.add_argument("--min-rtf", type=float, default=None)
     args = parser.parse_args(track_cli_argv(sys.argv[1:] if argv is None else argv))
+    if args.detector_provider is not None and args.detector_manifest is None:
+        parser.error("--detector-provider requires --detector-manifest")
+    if args.detector_manifest is not None and (not args.gimbal_eval or args.out is None or args.write_mission):
+        parser.error("--detector-manifest requires --gimbal-eval and an explicit fresh SITL output directory")
     if args.gimbal_eval and (not args.gimbal_bridge_stabilize or args.gimbal_mode != "lock"
                             or args.track_target or args.horizon_video_hz is not None):
         parser.error("--gimbal-eval requires bridge lock mode and the standard X1 target and capture rate")
@@ -1369,6 +1377,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.out is not None
         else default_output_path(scenario, minimum_rtf).resolve()
     )
+    detector_config = None
+    if args.detector_manifest is not None:
+        if out.exists():
+            parser.error("detector tracking requires a fresh SITL output directory")
+        from multidetect.sim_teacher.x1_detector_config import DetectorConfigError, load_detector_config
+        from multidetect.sim_teacher.x1_detector_onnx import probe_onnx_provider
+
+        try:
+            detector_config = load_detector_config(
+                args.detector_manifest, artifact_format="onnx", provider=args.detector_provider or "CPUExecutionProvider",
+                probe_provider=probe_onnx_provider,
+            )
+        except DetectorConfigError as exc:
+            parser.error(str(exc))
     try:
         if args.write_mission:
             if args.scenario is None:
@@ -1440,6 +1462,12 @@ def main(argv: list[str] | None = None) -> int:
                                               **({"switch_limit_deg": X1_FW_SWITCH_LIMIT_DEG,
                                                   "fw_switches": fw_diagnostics} if args.gimbal_eval_fw else {})}}
                              if args.gimbal_eval else {}),
+                          **({"detector_tracking": {
+                              "mode": "isolated_sitl", "model_id": detector_config.model_id,
+                              "manifest_sha256": detector_config.manifest_sha256,
+                              "weights_sha256": detector_config.artifact.sha256,
+                              "provider": detector_config.provider,
+                          }} if detector_config is not None else {}),
                           "collector_plan": collector_plan},
                          ensure_ascii=False, indent=2))
         return 0
@@ -1455,13 +1483,15 @@ def main(argv: list[str] | None = None) -> int:
                     fw_speed_mps=mission["fw_turn_envelope"]["guided_ground_speed_mps"],
                     gimbal_pitch_deg=mission["gimbal_pitch_deg"],
                     gimbal_mode=args.gimbal_mode, gimbal_yaw_mode=args.gimbal_yaw_mode,
-                    track_targets=plan.track_targets, gimbal_eval=args.gimbal_eval,
+                    track_targets=plan.track_targets if detector_config is None else (), gimbal_eval=args.gimbal_eval,
                     fw_eval_switch_angles_deg=(tuple(row["switch_los_deg"] for row in fw_diagnostics)
-                                               if plan.gimbal_eval_fw_legs else None),
+                                               if plan.gimbal_eval_fw_legs and detector_config is None else None),
                     fly_through_radius_m=(mission["route_preflight"] or {}).get("fly_through_radius_m"),
                 )
                 episode = collector.run_episode(plan, Path(plan.truth), 0,
-                                                policy_override=policy, land_after_route=True)
+                                                policy_override=policy, land_after_route=True,
+                                                **({"detector_config": detector_config}
+                                                   if detector_config is not None else {}))
             else:
                 episode = collector.run_episode(plan, Path(plan.truth), 0)
     from scripts.smoke_airframe_flight import _jsonl, _mav_value
