@@ -7,11 +7,11 @@
     "image_id": "sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d",
     "world_sha256": "4e09aa4febff6b78568201a94bc4552ac5bbc6420f2c128d0784e1845bb9999c",
     "dem_sha256": "4bb6d4a0d3bf3bd6adaf512af722135bbf99448907161a328326a0d620a97cae",
-    "profile_sha256": "b3faa1b755017d6269f90ffb919c2fde407cb8d5b941d7b497094419f9aa7266",
-    "base_mission_sha256": "84c739c114f6c7307392e578d47e94eccad3e585db0e6a6f18add1a2b39d1a11",
+    "profile_sha256": "5e9609a9f32c216b204185d1ef56fdb59af3056eb76a28b85ad8306c3c80997c",
+    "base_mission_sha256": "0aa529f1e0e9e4e9b8ba7c3a3030953f8abb3242d93ce1a0d64fc8a7b08c322c",
     "scenarios": {
-      "nominal": "5fd735eee2c7c2d30e789c955e029ee45979f691cbe70e42e5db011f1d89fb2a",
-      "wind_step": "36cb0448c1555ce35ef149280bdc7f84db53884752ccad96a130d60e466f449f"
+      "nominal": "0c6fcd7317cc98b08c2037e468ee83c43aa3f63bca3c9e5396927deb3dd55d7f",
+      "wind_step": "c0bfc71e71ad2b3c484a056886477011b460917c11c86382895ccdf72e8cd2a1"
     }
   },
   "airborne_retask": {
@@ -44,9 +44,9 @@
     "justification": "20 m 内切圆内留 4 m 径向余量，DEM 12 m 假设另加 1 m 覆盖台面与局部地形起伏。"
   },
   "battery_capacity_wh": {
-    "value": 72.0,
+    "value": 95.04,
     "basis": "ASSUMED_SIM",
-    "justification": "PX4 SIM airframe 4051 继承 5000 mAh，四节各按 3.6 V 下限计算。"
+    "justification": "PX4 SIM airframe 4051 继承 6600 mAh，四节各按 3.6 V 下限计算。"
   },
   "battery": {
     "value": {
@@ -58,10 +58,10 @@
       "fault_soc_error_pct": 54,
       "max_sample_age_ms": 500,
       "max_voltage_v": 16.2,
-      "consumption_error_wh": 72.0
+      "consumption_error_wh": 95.04
     },
     "basis": "ASSUMED_SIM",
-    "justification": "1800 s/50% 或故障 1 s/17%，500 ms 内分别向上计 1/50 百分点再留 3/4 点滤波量化余量；上限 4×4.05 V，意外出现计量值时扣满 72 Wh。"
+    "justification": "1800 s/50% 或故障 1 s/17%，500 ms 内分别向上计 1/50 百分点再留 3/4 点滤波量化余量；上限 4×4.05 V，意外出现计量值时扣满 95.04 Wh。"
   },
   "suffixes": {
     "1": {

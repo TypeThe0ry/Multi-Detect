@@ -26,6 +26,7 @@ SCOPE = "a" * 64
 @pytest.fixture
 def inputs(terrain, profile):  # noqa: F811
     assumptions = json.loads((CONFIG / "x1-assumed-sim-bounds-iowa.json").read_text())
+    capacity_wh = assumptions["battery_capacity_wh"]["value"]
     base = json.loads((CONFIG / "x1-evidence-follow-decision-v1.json").read_text())
     area = {"north_min_m": -580, "north_max_m": 1100,
             "east_min_m": -570, "east_max_m": 950}
@@ -34,14 +35,14 @@ def inputs(terrain, profile):  # noqa: F811
         "zones": {}, "routes": {"route:look": [[410, 95], [530, 120]]},
         "task_text": "Visit the beacon", "capabilities": ["airframe:x1", "gimbal_control"],
         "operating_area": {**area, "min_altitude_m": 15, "max_altitude_m": 145},
-        "budget": {"time_s": 1000, "reserve_time_s": 100, "energy_wh": 72,
-                   "reserve_energy_wh": 14.8, "battery_capacity_wh": 72},
+        "budget": {"time_s": 1000, "reserve_time_s": 100, "energy_wh": 97.68,
+                   "reserve_energy_wh": 19.536, "battery_capacity_wh": capacity_wh},
         "risk_level": "low", "link_loss_policy": {"action": "return_now", "timeout_s": 20},
         "oversight_steps": [],
         "x1_planning": {"world": "rw_x1_cpu", "max_distance_from_home_m": 1200,
                         "corridor": area, "terrain_rel_home_m": (-25, 25)},
     }
-    scope_args = dict(scope=SCOPE, assumed_sim={"sha256": SCOPE, "capacity_wh": 72,
+    scope_args = dict(scope=SCOPE, assumed_sim={"sha256": SCOPE, "capacity_wh": capacity_wh,
                      "airborne_retask": assumptions["airborne_retask"]["value"]})
     suffixes = {key: entry["value"] for key, entry in assumptions["suffixes"].items()}
     for suffix in suffixes.values():
@@ -61,7 +62,7 @@ def inputs(terrain, profile):  # noqa: F811
     point = evidence.check_entry(2, (320, 0, 185), dict(x=320, y=0, z=-85, vx=16, vy=0, vz=0))
     assert point is not None
     frame = RuntimeFrame(1, 10_000, package.mission_id, 1, 0, False, True, "fw", 85, 16, True, {},
-                         position_ne_amsl=point, active_motion_index=2, remaining_energy_wh=68,
+                         position_ne_amsl=point, active_motion_index=2, remaining_energy_wh=90,
                          remaining_time_s=800, retask_boundary=True,
                          retask_finding_ne=(410, 95), retask_finding_error_m=8)
     return package, evidence, frame, base
@@ -111,7 +112,7 @@ def test_first_retask_dispatch_revalidates_after_observation_wait(inputs, profil
         def motion_data(index, *_):
             live_point = (340, 100, 185) if case == "outside_entry" else (321, 0, 185)
             point = evidence.check_entry(index, live_point, dict(x=321, y=0, z=-85, vx=16, vy=0, vz=0))
-            return point, 15 if case == "low_energy" else 68, 800
+            return point, 15 if case == "low_energy" else 90, 800
 
         scenario._motion_data = motion_data
         if reason is None:

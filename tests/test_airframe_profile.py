@@ -206,10 +206,10 @@ def test_delta_tailsitter_report_limits_and_energy() -> None:
             profile.cruise_airspeed_mps, profile.max_airspeed_mps) == (10, 12, 15, 18)
     assert profile.transition.minimum_airspeed_mps == 15
     energy = profile.endurance
-    assert energy.battery_wh == 14.8 * 5
+    assert energy.battery_wh == 97.68
     available = energy.battery_wh * (1 - energy.reserve_fraction)
-    assert available / energy.hover_power_w * 60 == pytest.approx(7.104)
-    assert available / energy.cruise_power_w * 60 == pytest.approx(22.2)
+    assert available / energy.hover_power_w * 60 == pytest.approx(9.37728)
+    assert available / energy.cruise_power_w * 60 == pytest.approx(29.304)
     assert "未经实飞验证" in " ".join(profile.notes)
 
 

@@ -49,8 +49,8 @@ def bounds(scope):
     )
 
 
-def assumed(rt, sha256=None):
-    return {"capacity_wh": 72, "image_id": iowa.IMAGE_ID, "fw_rtl": rt, "parameters": {},
+def assumed(rt, sha256=None, *, capacity_wh=95.04):
+    return {"capacity_wh": capacity_wh, "image_id": iowa.IMAGE_ID, "fw_rtl": rt, "parameters": {},
             "sha256": sha256 or rt.scope}
 
 
@@ -100,7 +100,7 @@ def test_fw_rtl_envelope(inputs, profile, terrain, monkeypatch, case, reason):
                          observed_home=(80 if case == "home" else 0, 0, 100))
     frame = RuntimeFrame(1, 10_000, package.mission_id, 1, 1, False, True, "fw", 85, 15, True,
                          evidence.hold_sites(1, "fw"), position_ne_amsl=start, active_motion_index=1,
-                         remaining_energy_wh=20 if case == "energy" else 65,
+                         remaining_energy_wh=20 if case == "energy" else 70,
                          remaining_time_s=100 if case == "time" else 800, native_hold_active=case != "expired_hold")
     action = case if case in {"land-now", "loiter"} else "return"
     decision = decode_decision(json.dumps(dict(schema="x1.contingency.decision.v1", request_id="case-c:1",
@@ -295,6 +295,9 @@ def test_case_c_replay(case_c, profile, monkeypatch, variant):
     assert any(row.get("reason") == "mode_and_hold_target_observed" for row in result["contingency_scenario"]["markers"])
     dem = load_local_dem_grid(Path("simulation/terrain") / Path(result["prepared"]["dem_path"]).name)
     package = load_mission_package(root / "mission-package.json", mode="sim", allow_assumed_sim=True)
+    # The optional Case C archive was captured with the former pack.
+    battery_wh = package.document["budget"]["energy_wh"]
+    profile = replace(profile, endurance=replace(profile.endurance, battery_wh=battery_wh))
     capabilities = frozenset(package.document["capabilities"])
     plan = validate_mission_plan(result["raw_planner_output"], capabilities=capabilities)
     view, adapted, radius = one_waypoint_primitives_input(plan, package, capabilities)
@@ -317,7 +320,8 @@ def test_case_c_replay(case_c, profile, monkeypatch, variant):
         rt = replace(rt, phase_time_s=(15, 50, 25, 20, 5, 32, 95))
     data = package.document["x1_live_evidence"]
     evidence = LiveContinueEvidence(package, profile, dem, steps, scope=scope,
-                                   assumed_sim=assumed(rt, data["assumed_bounds_sha256"]))
+                                   assumed_sim=assumed(rt, data["assumed_bounds_sha256"],
+                                                       capacity_wh=package.document["budget"]["battery_capacity_wh"]))
     evidence.fw_rtl_ready = evidence.fw_rtl is not None  # Test-only firmware attestation.
     scenario = CollectorScenario((), clearance=None, terrain=dem, motion_evidence=evidence)
     scenario.target_peer = (1, 1)

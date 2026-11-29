@@ -78,7 +78,7 @@ def _package(world, labels, point, cap, zone_label, family):
         "routes": {}, "ref_labels": ({poi: " / ".join(labels)} if poi in places else {})
         | ({zone: zone_label} if zones else {}) | {other: "蓝色测绘标记 / blue survey marker"},
         "operating_area": area, "budget": {"time_s": 1000, "reserve_time_s": 120,
-                                          "energy_wh": 74, "reserve_energy_wh": 14.8},
+                                          "energy_wh": 97.68, "reserve_energy_wh": 19.536},
         "capabilities": sorted(cap), "oversight_steps": [], "risk_level": "low",
         "link_loss_policy": {"action": "return_now", "timeout_s": 0},
         "x1_planning": {"world": world, "max_distance_from_home_m": 1200,

@@ -410,7 +410,7 @@ def test_native_replay_checks_action_geometry(admitted, profile, kind, defect, r
     frame, evidence = _native_fixture(kind, package)
     if defect == "package_reserve":
         package = replace(package, document={**package.document, "budget": {
-            **package.document["budget"], "reserve_energy_wh": 20,
+            **package.document["budget"], "reserve_energy_wh": 22,
         }})
     if defect == "corridor_edge":
         # All centreline points fit; the east edge of the full orbit does not.

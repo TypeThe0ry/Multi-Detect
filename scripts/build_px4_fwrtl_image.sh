@@ -32,7 +32,7 @@ airframes=simulation/px4/airframes-main
     cd "$repo"
     sha256sum -c <<'HASHES'
 6c0f227b7ff3b8baee39b80c1b51e83d12194c03ba317b4bd8845f266537d0c6  simulation/px4/patches/gz-gimbal-horizon-53afcc82.patch
-d3622bcdfd57e65d51c393319d53add6b36afaaa53ff546dd08d039f4f4b186d  simulation/px4/airframes-main/4050_gz_delta_tailsitter
+66e389b30dd476f2390da7a25ec1955498c859419cb6343bfb9dc9c0a06528ec  simulation/px4/airframes-main/4050_gz_delta_tailsitter
 9513c93058361708da3ba156c9501d6bd42536576f76cf4682aa911de87a243f  simulation/px4/airframes-main/4051_gz_delta_tailsitter_gimbal
 HASHES
 )

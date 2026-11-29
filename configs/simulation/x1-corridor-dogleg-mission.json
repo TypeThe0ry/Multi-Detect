@@ -40,8 +40,8 @@
   "budget": {
     "time_s": 540.0,
     "reserve_time_s": 90.0,
-    "energy_wh": 74.0,
-    "reserve_energy_wh": 14.8
+    "energy_wh": 97.68,
+    "reserve_energy_wh": 19.536
   },
   "x1_planning": {
     "world": "rw_farm_iowa_w6km__clear_noon",

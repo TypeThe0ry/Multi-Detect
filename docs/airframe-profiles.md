@@ -44,7 +44,7 @@
 | `advanced_plane.json` | conventional，滑跑 | 4008 脚本的爬升 6、最大下沉 2.7 m/s；旋转空速为估计 |
 | `standard_vtol.json` | 4+1 quadplane | 4004 脚本的 `VT_TYPE=2`、`FW_T_CLMB_MAX=8`、`FW_T_SINK_MAX=2.7`；相机位姿来自 standard_vtol mono_cam SDF |
 | `quadtailsitter.json` | 四旋翼 tailsitter | 4018 脚本的 `FW_AIRSPD_STALL=10`、`MIN=14`、`TRIM=18`、`MAX=22`、`VT_ARSP_TRANS=15`；MC/FW 相机姿态按构型显式记录 |
-| `delta_tailsitter.json` | 四电机无舵面折叠三角翼 tailsitter | 报告方案 E：2.929 kg、4S5000、74 Wh、悬停/巡航 500/160 W；4050 自定义机架空速 10/12/15/19 m/s、过渡 13 m/s；未经实飞验证，详见 [接入说明](delta-tailsitter-sim.md) |
+| `delta_tailsitter.json` | 四电机无舵面折叠三角翼 tailsitter | 报告方案 E：2.929 kg、4S 6600 mAh（两块 4S 3300 mAh 并联）、97.68 Wh、悬停/巡航 500/160 W；4050 自定义机架空速 10/12/15/19 m/s、过渡 13 m/s；未经实飞验证，详见 [接入说明](delta-tailsitter-sim.md) |
 | `tiltrotor.json` | tiltrotor | 4020 脚本的 `VT_TYPE=1`、`VT_TILT_TRANS=0.6` 及固定翼速率；功率和续航是保守估计 |
 
 ### 当前未核实项

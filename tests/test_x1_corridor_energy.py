@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import random
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -49,13 +50,16 @@ TEST_CORRIDOR_MAX_M = 3200.0
 TEST_AREA_MAX_M = 4000.0
 
 
-def _long_range_package(*, one_way_m: float | None = None) -> object:
+def _long_range_package(*, one_way_m: float | None = None, legacy_budget: bool = False) -> object:
     doc = json.loads(LONG_RANGE.read_text(encoding="utf-8"))
     doc["task_text"] = "fly to the far marker and return"
     doc["operating_area"]["north_max_m"] = TEST_AREA_MAX_M
     doc["operating_area"]["east_max_m"] = TEST_AREA_MAX_M
     doc["x1_planning"]["corridor"]["north_max_m"] = TEST_CORRIDOR_MAX_M
     doc["x1_planning"]["corridor"]["east_max_m"] = TEST_CORRIDOR_MAX_M
+    if legacy_budget:
+        # Isolate the energy gate when the current FW-return boundary lies beyond the fence.
+        doc["budget"].update(energy_wh=74.0, reserve_energy_wh=14.8)
     if one_way_m is not None:
         doc["places"]["poi:far-marker"] = [float(one_way_m), 0.0]
     return load_mission_package(
@@ -84,7 +88,7 @@ def _long_range_plan(*, agl_m: float, fw_back: bool) -> MissionPlan:
 
 
 def _violations(one_way_m: float, *, agl_m: float, fw_back: bool) -> list[dict]:
-    package = _long_range_package(one_way_m=one_way_m)
+    package = _long_range_package(one_way_m=one_way_m, legacy_budget=fw_back)
     caps = frozenset(package.document["capabilities"])
     return x1_static_violations(_long_range_plan(agl_m=agl_m, fw_back=fw_back), package, caps)
 
@@ -108,9 +112,9 @@ def _max_passing(agl_m: float, *, fw_back: bool) -> float:
         (60.0, True, 3012.0),
         (85.0, True, 2581.0),
         (120.0, True, 1977.0),
-        (60.0, False, 709.0),
-        (85.0, False, 607.0),
-        (120.0, False, 465.0),
+        (60.0, False, 1310.0),
+        (85.0, False, 1209.0),
+        (120.0, False, 1067.0),
     ],
 )
 def test_plan_layer_matches_static_violations(agl_m, fw_back, expected_m):
@@ -119,7 +123,7 @@ def test_plan_layer_matches_static_violations(agl_m, fw_back, expected_m):
     assert abs(real - expected_m) <= 1.0, (agl_m, fw_back, real)
     model = max_one_way_m(
         "plan", agl_m=agl_m, ground_high_m=25.0,
-        return_mode="fw" if fw_back else "mc", constants=c)
+        return_mode="fw" if fw_back else "mc", usable_wh=59.2 if fw_back else None, constants=c)
     assert model == pytest.approx(real, abs=0.01)
 
 
@@ -147,7 +151,7 @@ def test_plan_formula_is_static_admission_energy():
 
 def test_proof_layer_budget_table():
     """DESIGN-corridor.md 3.3: all eleven proof-layer points, +/-2 m."""
-    c = default_constants()
+    c = replace(default_constants(), battery_wh=74.0)
     cases = [
         (50.0, 344.0, None, 1097.0),
         (50.0, 344.0, 252.5, 1758.0),
@@ -252,9 +256,9 @@ def test_proof_model_matches_motion_proof_builder(terrain, profile):  # noqa: F8
 
 
 def test_proof_precheck_rejects_before_takeoff():
-    """OP-A at the standoff gate: 2 km passes planning but exceeds the proof budget."""
+    """OP-A at the standoff gate: 2.8 km passes planning but exceeds the proof budget."""
     c = default_constants()
-    one_way_m = 2000.0
+    one_way_m = 2800.0
     conditions = dict(agl_m=60.0, ground_high_m=25.0, constants=c)
     route = dict(standoff_m=c.runout_m / 2.0, **conditions)
     assert plan_layer_energy_wh(one_way_m, **route) <= c.usable_energy_wh
@@ -267,7 +271,8 @@ def test_proof_precheck_rejects_before_takeoff():
 def test_energy_one_metre_over_limit_is_rejected(agl_m, fw_back):
     c = default_constants()
     mode = "fw" if fw_back else "mc"
-    dmax = max_one_way_m("plan", agl_m=agl_m, ground_high_m=25.0, return_mode=mode, constants=c)
+    dmax = max_one_way_m("plan", agl_m=agl_m, ground_high_m=25.0, return_mode=mode,
+                         usable_wh=59.2 if fw_back else None, constants=c)
     assert not _violations(dmax - 1.0, agl_m=agl_m, fw_back=fw_back)
     codes = {finding["code"] for finding in _violations(dmax + 1.0, agl_m=agl_m, fw_back=fw_back)}
     assert codes == {"X1_ENERGY"}
@@ -366,7 +371,7 @@ def test_constants_match_pinned_sources():
     assert c.transition_timeout_s == profile_doc["transition"]["timeout_s"]
     assert c.transition_position_margin_m == planner_doc["transition_position_margin_m"]
     assert c.runout_m == pytest.approx(505.0)
-    assert c.usable_energy_wh == pytest.approx(59.2)
+    assert c.usable_energy_wh == pytest.approx(78.144)
     assert c.ground_fw_plan_mps == pytest.approx(12.0)
     assert c.ground_mc_plan_mps == pytest.approx(5.0)
     assert math.isclose(c.fw_peak_power_w, 2 * endurance["loiter_power_w"])
@@ -380,12 +385,12 @@ def test_max_one_way_with_corridor_template_fw_power():
     c = default_constants()
     # (H, AGL, relief, standoff, max one-way at 344 W, at template power), +/-2 m.
     for height, agl_m, ground_high, standoff, at_344, at_template in [
-        (50.0, 40.0, 10.0, None, 1097.0, 755.0),
-        (50.0, 40.0, 10.0, 252.5, 1758.0, 1209.5),
-        (85.0, 60.0, 25.0, None, 716.0, 492.5),
-        (85.0, 60.0, 25.0, 252.5, 1377.0, 947.0),
-        (110.0, 85.0, 25.0, None, 443.0, 305.0),
-        (110.0, 85.0, 25.0, 252.5, 1104.0, 759.5),
+        (50.0, 40.0, 10.0, None, 2287.0, 1573.0),
+        (50.0, 40.0, 10.0, 252.5, 2948.0, 2028.0),
+        (85.0, 60.0, 25.0, None, 1905.0, 1311.0),
+        (85.0, 60.0, 25.0, 252.5, 2566.0, 1765.0),
+        (110.0, 85.0, 25.0, None, 1633.0, 1123.0),
+        (110.0, 85.0, 25.0, 252.5, 2293.0, 1578.0),
     ]:
         for power, expected in ((344.0, at_344), (template_power, at_template)):
             got = max_one_way_m(

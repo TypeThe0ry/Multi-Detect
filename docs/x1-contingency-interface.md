@@ -190,7 +190,7 @@ Iowa Clear Noon 的 `configs/simulation/x1-assumed-sim-bounds-iowa.json` 只适�
 
 SITL runner 需要显式传 `--generate-live-evidence --live-evidence-bounds CASE.site-bounds.json --assumed-sim-bounds PATH`。地形误差、着陆区、电池及后缀使用假设值。障碍覆盖仍从独立校验的 `.site-bounds.json` 获取。runner 绑定 SIM 任务模式、完整基础任务包和规范化计划、故障窗口、插件、SDF、DEM、机型和镜像。只规范化模型的 `goal` 文案和步骤 ID（含分支引用），不改变任务图或动作。原始计划仍记在 `result.json` 的 `plan_json`。`--plan-only` 核对声明的镜像，启动前再核对不可变镜像 ID。真实、HIL 和无显式运行模式的加载入口拒绝此模板及带标记的任务包。通用 SIM 任务包入口也拒绝带标记的任务包。`mission-package.json` 的 `x1_live_evidence`、`result.json`、决策回执及生成的 `MotionProof` 记录 `basis: ASSUMED_SIM`。归档和评分保留这一标记。
 
-SIM 采用 12 m DEM 假设、16 m 着陆半径和 13 m 着陆高程误差。72 Wh 由 5 Ah × 14.4 V 得到。该验收场景在预武装时设置并读回 `SIM_BAT_DRAIN=1800` 和 `SIM_BAT_MIN_PCT=50`，使正常场景在短任务内有足够的模拟 SOC 区分度。电池故障使用 1 s 和 17% 的现有注入。假定从 PX4 生成到决策至多 500 ms，正常和故障的 SOC 下界分别扣 4 和 54 个百分点，包含模型斜率、滤波与量化余量。接收时钟和 PX4 接收侧时钟两项门限必须同时通过。只有固定 SIM 模型的无计量组合 `energy_consumed=-1`、`current_consumed=0` 可以用带标记的 SOC 下界。时间、能量储备、机型、围栏、地形和障碍检查仍适用。该假设不提供实体电池校准。
+SIM 采用 12 m DEM 假设、16 m 着陆半径和 13 m 着陆高程误差。SITL 按原降额口径，6.6 Ah × 4 × 3.6 V = 95.04 Wh。预武装设置并读回 `BAT1_CAPACITY=6600`。该验收场景在预武装时设置并读回 `SIM_BAT_DRAIN=1800` 和 `SIM_BAT_MIN_PCT=50`，使正常场景在短任务内有足够的模拟 SOC 区分度。电池故障使用 1 s 和 17% 的现有注入。假定从 PX4 生成到决策至多 500 ms，正常和故障的 SOC 下界分别扣 4 和 54 个百分点，包含模型斜率、滤波与量化余量。接收时钟和 PX4 接收侧时钟两项门限必须同时通过。只有固定 SIM 模型的无计量组合 `energy_consumed=-1`、`current_consumed=0` 可以用带标记的 SOC 下界。时间、能量储备、机型、围栏、地形和障碍检查仍适用。该假设不提供实体电池校准。
 
 后缀只覆盖已编译的 `continue` 路径。受控的试验 runner 在路线步骤失败时停止后续路线写入，PX4 保持原生保底。
 
@@ -203,19 +203,19 @@ SIM 采用 12 m DEM 假设、16 m 着陆半径和 13 m 着陆高程误差。72 W
 | `hold:yard-orbit`（FW，步骤 1） | 航点 (320, 0) 上空巡航高度，以 `DO_ORBIT` 设置 80 m 半径；15 m/s 是机型的校准配平空速，不是固定翼 orbit 命令的速度覆盖。水平余量 120 m，垂向 12 m，进入加驻留 180 s，两倍盘旋功率。 |
 | `hold:mc-here`（MC，步骤 3） | 原地 AUTO.LOITER，水平 20 m、垂向 5 m，120 s，最高功率。 |
 
-`configs/simulation/x1-native-handoff-faults-v1.json` 在 MC 回家段放一个 50–58 s 的 `link_loss` 窗口，范围摘要以 `link_loss:mc_return` 登记，用于原生 `return` 的验收。`configs/simulation/x1-mc-battery-faults-v1.json` 另登记同一航线的 50–62 s 电池窗口；此绑定不提供低电量放行。17% 的 `battery_drop` 仍不是固定翼返航特例：未建立证明仍拒绝；即使有证明，17% × 72 Wh 也低于 14.8 Wh 的返航储备。接管后仍不能 `continue`/`retask`。
+`configs/simulation/x1-native-handoff-faults-v1.json` 在 MC 回家段放一个 50–58 s 的 `link_loss` 窗口，范围摘要以 `link_loss:mc_return` 登记，用于原生 `return` 的验收。`configs/simulation/x1-mc-battery-faults-v1.json` 另登记同一航线的 50–62 s 电池窗口；此绑定不提供低电量放行。17% 的 `battery_drop` 仍不是固定翼返航特例：未建立证明仍拒绝；即使有证明，17% × 95.04 Wh = 16.1568 Wh，仍低于 19.536 Wh 的返航储备。接管后仍不能 `continue`/`retask`。
 
 ### 多段固定翼走廊
 
 `configs/simulation/x1-assumed-sim-bounds-iowa-corridor.json` 是宿主校验的 `ASSUMED_SIM`、`SITL-only` 模板。它只在显式允许 `ASSUMED_SIM` 的 SIM 入口与无签名任务包绑定，同时校验任务图、运动作用域和场地证据。模型侧沿用现有计划和动作格式。`continue` 的 MotionProof 从当前遥测位置逐腿重建扫掠，覆盖当前剩余腿、后续 FW 腿（含计划内飞回 home）、后过渡跑出区、MC 返航和着陆。静态准入保留原有规划检查，并以 `X1_ENERGY_PROOF` 提前拒绝证明层预算不足的走廊。
 
-当前 OP-A 采用 500 W 的 FW 腿证明功率和 59.2 Wh 的名义可用能量（74 Wh 扣除 14.8 Wh 储备）。首个 FW tick 的可用量还要扣除爬升、前过渡，以及任务包额外要求的储备。500 W 是模板中的仿真假设，依据推力与转速反推。下表沿用 `REPORT-power500.md` 的证明层估算，standoff 门关闭，MC 返航距离项取 505 m，FW 按 12 m/s 对称去回。
+当前 OP-A 采用 500 W 的 FW 腿证明功率和 78.144 Wh 的名义可用能量（97.68 Wh 扣除 19.536 Wh 储备）。首个 FW tick 的可用量还要扣除爬升、前过渡，以及任务包额外要求的储备。500 W 是模板中的仿真假设，依据推力与转速反推。下表沿用 `REPORT-power500.md` 的证明层口径并代入当前容量，standoff 门关闭，MC 返航距离项取 505 m，FW 按 12 m/s 对称去回。
 
 | H = AGL + 地形起伏 | 最大可证明单程 FW 距离（约） |
 | ---: | ---: |
-| 50 m（40 + 10 m） | 755 m |
-| 85 m（60 + 25 m） | 493 m |
-| 110 m（85 + 25 m） | 305 m |
+| 50 m（40 + 10 m） | 1573 m |
+| 85 m（60 + 25 m） | 1311 m |
+| 110 m（85 + 25 m） | 1123 m |
 
 表中距离按 `max_one_way_m(layer="proof", ...)` 的对称航程折算。折线应按各腿实际路程累计，并以 `x1_static_violations` 检查整条航线。3 km 单程／10 分钟目标超出 OP-A 的范围。OP-B 是设计中的另行评审选项。
 

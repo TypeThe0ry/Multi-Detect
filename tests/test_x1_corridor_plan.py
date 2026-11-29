@@ -128,8 +128,11 @@ def test_default_standoff_gate_does_not_relax_the_mc_return_item():
     assert "X1_ENERGY_PROOF" not in _codes(gated, ["poi:far", "home"])
 
     # A plan beyond the planning-layer bound still reports both independent codes.
-    plan_limit = max_one_way_m("plan", agl_m=60.0, ground_high_m=10.0, constants=constants)
-    near = _package({"poi:far": [plan_limit + 1.0, 0.0]}, rect=(-3500.0, 3500.0))
+    # Use a tighter package energy budget to reach the planning boundary inside the fence.
+    budget = {**package.document["budget"], "energy_wh": 74.0, "reserve_energy_wh": 14.8}
+    plan_limit = max_one_way_m("plan", agl_m=60.0, ground_high_m=10.0,
+                               usable_wh=59.2, constants=constants)
+    near = _package({"poi:far": [plan_limit + 1.0, 0.0]}, rect=(-3500.0, 3500.0), budget=budget)
     varied = replace(near, assumed_sim_corridor=replace(near.assumed_sim_corridor, standoff_m=1.0))
     expected = _findings(near, ["poi:far", "home"])
     assert {f["code"] for f in expected} == {"X1_ENERGY", "X1_ENERGY_PROOF"}
@@ -137,7 +140,7 @@ def test_default_standoff_gate_does_not_relax_the_mc_return_item():
 
 
 def test_gate_does_not_shorten_a_return_that_has_no_fw_home_leg():
-    package = _package({"poi:far": [550.0, 0.0]})
+    package = _package({"poi:far": [950.0, 0.0]})
     gated = replace(
         package,
         assumed_sim_corridor=replace(package.assumed_sim_corridor, standoff_gate_enabled=True))
@@ -182,7 +185,7 @@ def test_observation_diversion_counts_in_proof_energy():
 
 def test_time_proof_uses_corridor_speed_bound():
     package = _package({"poi:a": [400.0, 0.0]}, budget={
-        "time_s": 320.0, "reserve_time_s": 45.0, "energy_wh": 74.0, "reserve_energy_wh": 14.8,
+        "time_s": 320.0, "reserve_time_s": 45.0, "energy_wh": 97.68, "reserve_energy_wh": 19.536,
     })
     refs = ["poi:a", "home"]
     assert _codes(package, refs) == set()
