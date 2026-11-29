@@ -830,6 +830,32 @@ class CollectorScenario:
             extra = {"step_boundary": step_boundary} if retask_enabled else {}
             if perception is not None:
                 extra["perception"] = perception
+            if sidecar and getattr(sidecar[0], "visible_proof", None) is not None:
+                # Freeze only on a real ticket, after its exact menu and K exist.
+                motion = self.motion_evidence
+                owner = self.route_gate.owner
+                mode_readback = self._fresh_sample("HEARTBEAT", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
+                                                  state=state, now_ns=now_ns) or {}
+
+                mode_vtol = self._fresh_sample("EXTENDED_SYS_STATE", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
+                                               state=state, now_ns=now_ns) or {}
+
+                def visible_ticket(admitted, request):
+                    if admitted.position_ne_amsl is None:
+                        # Use the collector's fresh position, never the provider's claimed position.
+                        global_row = self._fresh_sample("GLOBAL_POSITION_INT", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
+                                                        state=state, now_ns=now_ns)
+                        admitted = replace(admitted, position_ne_amsl=self._motion_position(global_row))
+                    return motion.preview_visible_ticket(
+                        admitted, request,
+                        custom_mode=mode_readback.get("custom_mode") if (
+                            VTOL_STATES.get(mode_vtol.get("vtol_state")) == admitted.vtol_state
+                            and mode_vtol.get("landed_state") == 2) else None,
+                        lifecycle=lifecycle,
+                        route_owner=owner, native_available=self.native is not None,
+                        plan_digest=self.decision.plan_digest)
+
+                extra["visible_ticket"] = visible_ticket
             cadence = {}
             if self.cadence_steps:
                 cadence = {
@@ -1074,8 +1100,12 @@ class CollectorScenario:
                 battery_quality = (Quality.INVALID if clock_quality is Quality.INVALID else Quality.MISSING)
             visible = {}
             if getattr(self.motion_evidence, "visible_provider", None) is not None and clock_valid:
+                preview_point = point
+                if (type(global_boot) is int and 0 < global_boot < 2**32
+                        and abs(local_boot - global_boot) <= age):
+                    preview_point = self._motion_position(global_position)
                 visible["visible_proof"] = self.motion_evidence.capture_visible_proof(
-                    state=state, now_ns=now_ns, boot_ms=max(local_boot, boot_ms), point=point,
+                    state=state, now_ns=now_ns, boot_ms=max(local_boot, boot_ms), point=preview_point,
                     global_boot_ms=global_boot, index=index)
             sidecar = (self.motion_evidence.mission_first_inputs(
                 battery, battery_quality=battery_quality, clock_quality=clock_quality,

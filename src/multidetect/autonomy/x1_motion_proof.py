@@ -837,7 +837,8 @@ class X1MotionProofBuilder:
         return Fraction(required_wh) if exact else required_wh
 
     def build(self, decision: Decision, frame: RuntimeFrame, sweep: ExecutionSweep | None,
-              *, retask_anchors=None, installed_continue=False, native_fw_rtl=False) -> MotionProof:
+              *, retask_anchors=None, installed_continue=False, native_fw_rtl=False,
+              preview_terminal=False, preview_turn_error_m=0.0) -> MotionProof:
         closed = MotionProof(
             frame.frame_id, decision.digest, geofence_clear=False, obstacle_margin_m=None,
             terrain_margin_m=None, required_energy_wh=None, available_energy_wh=None,
@@ -876,6 +877,11 @@ class X1MotionProofBuilder:
                          "mc": {("mc", "landing"), ("landing",)}}
                 if decision.action != "continue" or phases not in legal.get(frame.vtol_state, ()):
                     return closed
+            elif preview_terminal:
+                home = (*self.home_ne, self.home_z)
+                if (decision.action != "continue" or frame.vtol_state != "mc" or len(legs) != 1
+                        or legs[0].phase != "landing" or legs[0].end != home or sweep.landing_pad is None):
+                    return closed
             elif retask_anchors is None:
                 if not self._route_matches(decision, frame, sweep, boxes, native_fw_rtl=native_fw_rtl):
                     return closed
@@ -891,8 +897,8 @@ class X1MotionProofBuilder:
             ):
                 return closed
             if (self._corridor is not None and retask_anchors is None
-                    and decision.action == "continue"):
-                turn_pad = self._corridor_turn_pad_m()
+                    and decision.action == "continue" and not preview_terminal):
+                turn_pad = self._corridor_turn_pad_m() + preview_turn_error_m
                 fw_padding_alt = max((leg.padding_alt_m for leg in legs if leg.phase == "fw"), default=0.0)
                 turns = tuple(SweptLeg("fw", leg.start_amsl, leg.start_amsl, turn_pad,
                                        fw_padding_alt, 0.0, 0.0)

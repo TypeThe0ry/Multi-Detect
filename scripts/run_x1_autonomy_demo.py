@@ -762,7 +762,8 @@ def make_scenario(args, mission, steps, record):
                 corridor_options["mission_first_enabled"] = True
                 if mission.get("visible_proof_provider") is not None:
                     corridor_options.update(visible_provider=mission["visible_proof_provider"],
-                                            mission_first_capability=capability)
+                                            mission_first_capability=capability,
+                                            visible_site_bounds=mission.get("visible_site_bounds"))
             motion_evidence = LiveContinueEvidence(package, profile, mission["terrain"], steps,
                                                    scope=scope, assumed_sim=assumed, **corridor_options)
 
@@ -1254,6 +1255,8 @@ def run(args, *, post, launch=fly):
                 mission["assumed_sim"] = assumed
                 if mission_first_profile is not None:
                     capability = assumed["mission_first_policy"]
+                    mission["visible_site_bounds"] = {k: bounds[k] for k in (
+                        "scope_sha256", "dem_sha256", "base_mission_sha256", "obstacle_coverage", "obstacles")}
                     record["contingency_scenario"]["mission_first_profile"] = capability.profile_id
             generated_path = args.output / "mission-package.json"
             write_result(generated_path, package.document)

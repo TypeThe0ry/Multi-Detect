@@ -1,0 +1,234 @@
+"""PR2b C1 proof vocabulary, ASSUMED_SIM. No wire rollout or command dispatch."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from enum import Enum, IntFlag
+from fractions import Fraction
+from math import ceil, floor
+from typing import TYPE_CHECKING
+
+from .x1_mission_first import Bounds, HardClock, HardClockStatus, Resources
+from .x1_visible_battery import _scalar
+from .x1_visible_calibration import FrameStamp, _digest
+
+if TYPE_CHECKING:
+    from .x1_motion_proof import SweptLeg
+
+PRODUCER_ID = "x1-visible-c1-pr2b/v1"
+CLOCK_SOURCES = frozenset(
+    {
+        "effective_px4_parameters_and_actions",
+        "mission_and_mode",
+        "runner_and_watchdog",
+        "active_fault_scope",
+        "hrt_and_gazebo_clock",
+    }
+)
+
+
+class ClockRule(str, Enum):
+    NONE = "no_independent_deadline"
+    TOUCHDOWN_REQUIRED = "independent_touchdown_required"
+
+
+@dataclass(frozen=True, slots=True)
+class ClockReadback:
+    """Trusted runtime audit, not a plan timer or a look into the fault schedule.
+
+    The audit hash covers effective FC parameters/actions, mission authorization,
+    runner and watchdog policy and the observed PX4 HRT/Gazebo clock relation.
+    NONE also requires checking that all runner/owner limits are nonbinding in
+    the claimed window. TOUCHDOWN_REQUIRED is a common physical/experiment
+    cutoff expressly requiring touchdown, not a timed RTL or command timeout.
+    """
+
+    frame: FrameStamp
+    source_us: int
+    received_us: int
+    timebase: str
+    audit_sha256: str
+    audited_sources: frozenset[str]
+    continuous_and_aligned: bool
+    scope_rule: ClockRule
+    candidate_rules: tuple[tuple[str, ClockRule], ...]
+    now_s: Bounds | None = None
+    deadline_s: Bounds | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClockPreview:
+    status: HardClockStatus = HardClockStatus.UNKNOWN
+    h: tuple[int, ...] | None = None
+    reason: str = "missing_clock_audit"
+
+    def apply_v2(self, resources: Resources) -> Resources:
+        """Use only the public, outward-rounded interval (not tighter audit values)."""
+        clock = (
+            HardClock(Bounds(0, 0), Bounds(*self.h))
+            if self.status is HardClockStatus.PRESENT
+            else None
+        )
+        return replace(resources, hard_clock=clock, hard_clock_status=self.status)
+
+
+def quantize(lo, hi, *, scale=1, max_units=9999):
+    """Validate before rounding; never silently saturate or half-fill a pair."""
+    try:
+        a = lo if isinstance(lo, Fraction) else _scalar(lo)
+        b = hi if isinstance(hi, Fraction) else _scalar(hi)
+        if 0 <= a <= b <= Fraction(max_units, scale):
+            low, high = floor(a * scale), ceil(b * scale)
+            return (low, high) if scale == 1 else (low / scale, high / scale)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def preview_clock(
+    frame: FrameStamp,
+    audit: ClockReadback | None,
+    candidates: frozenset[str],
+    *,
+    continuous: bool,
+    control_current: bool,
+) -> ClockPreview:
+    if audit is None:
+        return ClockPreview()
+    if (
+        not continuous
+        or not control_current
+        or type(audit) is not ClockReadback
+        or audit.frame != frame
+        or audit.audited_sources != CLOCK_SOURCES
+        or audit.continuous_and_aligned is not True
+        or not _digest(audit.audit_sha256)
+        or frame.age(
+            source_us=audit.source_us, received_us=audit.received_us, timebase=audit.timebase
+        )
+        is None
+    ):
+        return ClockPreview(reason="unverified_clock_domain_or_control")
+    try:
+        rules = dict(audit.candidate_rules)
+        if (
+            not candidates
+            or rules.keys() != candidates
+            or len(rules) != len(audit.candidate_rules)
+            or not isinstance(audit.scope_rule, ClockRule)
+            or not all(rule is audit.scope_rule for rule in rules.values())
+        ):
+            return ClockPreview(reason="incomplete_or_mixed_candidate_clock_audit")
+        if audit.scope_rule is ClockRule.NONE:
+            if audit.now_s is None and audit.deadline_s is None:
+                return ClockPreview(
+                    HardClockStatus.ABSENT_CERTIFIED, (), "certified_no_independent_deadline"
+                )
+        elif isinstance(audit.now_s, Bounds) and isinstance(audit.deadline_s, Bounds):
+            nlo, nhi = _scalar(audit.now_s.lower), _scalar(audit.now_s.upper)
+            dlo, dhi = _scalar(audit.deadline_s.lower), _scalar(audit.deadline_s.upper)
+            if 0 <= nlo <= Fraction(frame.hrt_us, 1_000_000) <= nhi and 0 <= dlo <= dhi:
+                h = quantize(max(0, dlo - nhi), max(0, dhi - nlo))
+                if h is not None:
+                    return ClockPreview(
+                        HardClockStatus.PRESENT, h, "verified_independent_touchdown_deadline"
+                    )
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return ClockPreview(reason="invalid_or_unrepresentable_clock_bounds")
+
+
+class JMask(IntFlag):
+    TERRAIN_CLEAR = 1 << 0
+    OBSTACLE_CLEAR = 1 << 1
+    LANDING_SURVEY = 1 << 2
+    ACTION_EXECUTABLE = 1 << 3
+    TERRAIN_COLLISION = 1 << 4
+    OBSTACLE_COLLISION = 1 << 5
+    ENERGY_NECESSARY = 1 << 6
+    IMMEDIATE = 1 << 7
+
+
+@dataclass(frozen=True, slots=True)
+class PathReadback:
+    """One trusted collector snapshot, same boot/parameter/fault generation.
+
+    A semantic check covers the pinned controller and full terminal behavior
+    (including entry capture, timeout/revalidation and touchdown), not simply
+    a successful parameter set/GET. The suffix verification covers the inflated
+    entry, transitions/failure branches within the claimed bounds, C1 wind,
+    global horizontal speed cap and installed landing target. Current local
+    altitude/error, speed and target use the same captured datum. Installed
+    suffix and native bindings are optional; missing inputs grant no proof.
+    """
+
+    frame: FrameStamp
+    source_us: int
+    received_us: int
+    timebase: str
+    source_sha256: str
+    px4_mode: tuple[int, int]
+    point_ne_amsl: tuple[float, float, float]
+    altitude_error_m: float
+    ground_speed_upper_mps: float
+    installed_suffix_sha256: str | None = None
+    confirmed_step_id: str | None = None
+    revision: int | None = None
+    confirmed_terminal_step_id: str | None = None
+    suffix_envelope_verified: bool = False
+    confirmed_step_index: int | None = None
+    confirmed_terminal_primitive: str | None = None
+    native_home_ne_amsl: tuple[float, float, float] | None = None
+    native_parameters: tuple[tuple[str, float], ...] = ()
+    verified_native_actions: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class PrimitivePreview:
+    command: str
+    mode_after_command: str | None
+    target_ne_amsl: tuple[float, float, float]
+    expected_readbacks: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PathPreview:
+    action: str
+    j: tuple[float | int | None, ...]
+    legs: tuple[SweptLeg, ...]
+    turn_boxes: tuple[tuple[float, ...], ...]
+    primitive: PrimitivePreview
+    distance_m: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AlternateLandingPreview:
+    """Future adapter input. Hold alone confers no landing authorization."""
+
+    pad: int
+    hold_ref: str
+    reason: str = "explicit_landing_authorization_survey_target_binding_and_adapter_required"
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryPreview:
+    request_key: tuple
+    installed_suffix_sha256: str | None
+    clock: ClockPreview
+    paths: tuple[PathPreview, ...]
+    gaps: tuple[tuple[str, str], ...]
+    alternates: tuple[AlternateLandingPreview, ...] = ()
+
+    def recovery(self):
+        paths = {path.action: path for path in self.paths}
+        fields = {}
+        if "continue" in paths:
+            fields["c"] = list(paths["continue"].j)
+        if self.clock.h is not None:
+            fields["h"] = list(self.clock.h)
+        if "return" in paths and paths["return"].distance_m is not None:
+            path = paths["return"]
+            fields["l"] = [[0, *path.distance_m, *path.j]]
+        if "land-now" in paths and paths["land-now"].j[-1] & JMask.IMMEDIATE:
+            fields["n"] = [0, *paths["land-now"].j]
+        return fields
