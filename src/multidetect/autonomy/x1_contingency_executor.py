@@ -539,6 +539,8 @@ class _Ticket:
     event_id: int
     deadline_ms: int
     hold_refs: tuple[str, ...]
+    visible_request_json: str | None = None
+    source_frame: RuntimeFrame | None = None
 
 
 class X1ContingencyExecutor:
@@ -551,7 +553,14 @@ class X1ContingencyExecutor:
 
     def __init__(self, mission, vehicle, package: MissionPackage, envelope: X1Envelope, *,
                  claim_native: Callable[[], bool],
-                 capabilities: frozenset[str] = frozenset()):
+                 capabilities: frozenset[str] = frozenset(),
+                 sitl_transport: bool = False, session_wire_version: int = 1):
+        from .x1_sitl_policy import matches_package
+
+        self.visible_wire_enabled = (
+            sitl_transport is True and type(session_wire_version) is int and session_wire_version == 2
+            and matches_package(getattr(envelope, '_mission_first_policy', None), package)
+        )
         self.mission = mission
         self.vehicle = vehicle
         self.package = package  # Original operator-admitted package (never from the model).
@@ -563,6 +572,7 @@ class X1ContingencyExecutor:
         self._ticket: _Ticket | None = None
         self._native_owner: str | None = None
         self.last_policy_audit: dict | None = None
+        self.last_visible_audit: dict | None = None
 
     @property
     def native_owner(self) -> str | None:
@@ -620,15 +630,63 @@ class X1ContingencyExecutor:
             request["mission_progress"] = progress
         return request
 
+    def bind_visible_request(self, request_json: str, frame: RuntimeFrame) -> None:
+        """Bind the exact rendered request to the open single-use SITL ticket."""
+        from .x1_request_wire import parse_x1_request
+        from .x1_visible_evidence import project_v2
+
+        ticket = self._ticket
+        if not self.visible_wire_enabled or ticket is None or ticket.visible_request_json is not None:
+            raise ValueError('no eligible unbound X1 v2 ticket')
+        request = parse_x1_request(request_json)['request']
+        if (request['request_id'], request['event_id'], request['state']['mission_id'],
+            request['state']['revision']) != (ticket.request_id, ticket.event_id, frame.mission_id,
+                                               ticket.revision) or frame.revision != ticket.revision:
+            raise ValueError('visible X1 request does not match ticket')
+        project_v2(request)  # Invalid inputs never reach the backend.
+        self._ticket = replace(ticket, visible_request_json=request_json, source_frame=frame)
+
+    def _visible_veto(self, ticket, d, frame, visible_turn):
+        from .x1_request_wire import parse_x1_request
+        from .x1_visible_evidence import select_v2, submitted_v2_key, visible_turn_matches
+
+        request = parse_x1_request(ticket.visible_request_json)['request']
+        if visible_turn is not None:
+            if not visible_turn_matches(request, visible_turn):
+                return 'visible_v2_turn_changed'
+            request = visible_turn
+        result = select_v2(request)
+        submitted = submitted_v2_key(request, result, d.action, d.params)
+        self.last_visible_audit = {
+            'request_sha256': canonical_sha256({'request': request, 'wire': 2, 'selector': 'v2/1'}),
+            'oracle': result.key, 'submitted': submitted,
+            'candidates': [{'key': key, 'reasons': [r.code.value for r in checked.reasons]}
+                           for key, checked in result.diagnoses.items()],
+            'blocking_reasons': {a: [r.code.value for r in rows]
+                                 for a, rows in result.selection.blocking_reasons.items()},
+        }
+        if submitted is None or submitted != result.key:
+            return 'visible_v2_candidate_mismatch'
+        source = ticket.source_frame
+        if (frame.active_motion_index != source.active_motion_index
+                or frame.installed_plan_sha256 != source.installed_plan_sha256
+                or frame.vtol_state != source.vtol_state
+                or frame.native_hold_active != source.native_hold_active
+                or self.native_owner != request['native_owner']):
+            return 'visible_v2_live_binding_changed'
+        return None
+
     def discard_request(self, request_id: str) -> None:
         if self._ticket is not None and self._ticket.request_id == request_id:
             self._ticket = None
 
     def apply(self, wire: str | bytes, frame: RuntimeFrame, *, now_ms: int,
               proof: MotionProof | None = None,
-              build_proof: Callable[[Decision, RuntimeFrame], MotionProof] | None = None) -> Admission:
+              build_proof: Callable[[Decision, RuntimeFrame], MotionProof] | None = None,
+              visible_turn: Mapping | None = None) -> Admission:
         """Authorize and dispatch one exact action. Rejections send no command."""
         self.last_policy_audit = None
+        self.last_visible_audit = None
         try:
             d = decode_decision(wire, capabilities=self.capabilities)
         except (ValueError, RecursionError):
@@ -651,6 +709,12 @@ class X1ContingencyExecutor:
         if self.native_owner is not None and d.action in {"continue", "retask"}:
             return Admission("rejected", "native_handoff_required", d.action)
         try:
+            if self.visible_wire_enabled:
+                if ticket.visible_request_json is None:
+                    return Admission('rejected', 'visible_v2_ticket_unbound', d.action)
+                reason = self._visible_veto(ticket, d, frame, visible_turn)
+                if reason is not None:
+                    return Admission('rejected', reason, d.action)
             if proof is None and build_proof is not None and d.action != "gimbal-retarget":
                 proof = build_proof(d, frame)
             reason = self.envelope.veto(

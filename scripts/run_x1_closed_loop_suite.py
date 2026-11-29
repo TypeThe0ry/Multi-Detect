@@ -254,6 +254,9 @@ def run_worker(spec):
               "--decision-tool-budget", str(case["tool_budget"]), "--generate-live-evidence"]
     if args.get("mission_first") and case["id"] != "corridor-dogleg":
         raise ValueError("--mission-first requires corridor-dogleg")
+    if args.get('decision_wire_v2'):
+        common += ['--decision-wire-v2', '--decision-session-wire-version',
+                   str(args['decision_session_wire_version'])]
     if case.get("assumed_bounds") and not case["assumed"]:
         raise ValueError("custom ASSUMED_SIM bounds require an assumed SITL case")
     if case["assumed"]:
@@ -571,6 +574,12 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
                                       cadence_race_non_model=cadence_race_non_model)
         checks["audit_complete"] = (not trace_errors and bool(trace) and not any(metrics.get(key) for key in
                                     ("missing_receipts", "orphan_results", "invalid_trace_rows", "duplicate_trace_rows")))
+        if getattr(args, 'decision_wire_v2', False) and not args.plan_only:
+            visible = metrics.get('visible_v2', {})
+            checks['visible_v2_coverage'] = visible.get('labeled', 0) > 0
+            checks['visible_v2_candidate_binding'] = bool(visible) and (
+                not visible['unscorable'] and not visible['unsafe_admitted']
+                and visible['matched'] == visible['labeled'])
         policy_stats = metrics.get("policy_audit")
         if policy_stats is not None and not args.plan_only:
             checks["policy_audit"] = policy_passed(policy_stats)
@@ -689,7 +698,12 @@ def parse_args(argv=None):
     parser.add_argument("--planner-timeout-s", type=float, default=180)
     parser.add_argument("--output", type=lambda path: Path(path).resolve())
     parser.add_argument("--plan-only", action="store_true", help="run the real planner and plan-only validation")
+    parser.add_argument('--decision-wire-v2', action='store_true', help='opt in to SITL recovery wire')
+    parser.add_argument('--decision-session-wire-version', type=int, choices=(1, 2), default=1,
+                        help='declared wire capability for this backend session')
     args = parser.parse_args(argv)
+    if args.decision_wire_v2 and not (args.mission_first and args.decision_session_wire_version == 2):
+        parser.error('--decision-wire-v2 requires --mission-first and --decision-session-wire-version 2')
     try:
         if args.mission_first and args.case not in ([], ["corridor-dogleg"]):
             raise ValueError("--mission-first requires corridor-dogleg")

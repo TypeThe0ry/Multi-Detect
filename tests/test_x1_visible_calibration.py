@@ -194,10 +194,12 @@ def test_same_battery_on_live_and_visible_c1_request(c1):
     evaluated = evidence_from_request(req, profile=profile, package_constants=proof.constants)
     costs = evaluated[Action.CONTINUE].resources
     battery, quality = _battery_bounds(costs.battery)
-    assert live.battery == costs.battery and quality is Quality.VERIFIED
+    live_bounds, live_quality = _battery_bounds(live.battery)
+    assert live_quality is quality
+    assert (live_bounds.lower, live_bounds.upper) == pytest.approx((battery.lower, battery.upper))
+    assert quality is Quality.VERIFIED
     assert (battery.lower, battery.upper) == pytest.approx((69.2, 69.5))
-    assert 70 < costs.demand_wh.upper < 85 and 350 < costs.duration_s.upper < 390
-    assert costs.demand_wh.lower == 0 and 4 < costs.duration_s.lower < 6
+    assert costs.demand_wh.lower is None and costs.duration_s.upper is None
     assert evaluated[Action.RETURN].resources.demand_wh.upper is None
     assert not evaluated[Action.RETURN].action_valid
     assert proof.ledger(request_key=("r", 1, "m", 3, "d"))["distance_error_m"] == 20.5
@@ -210,5 +212,6 @@ def test_same_battery_on_live_and_visible_c1_request(c1):
     req["recovery"] = {}
     assert evidence_from_request(req, profile=profile, package_constants=proof.constants)[Action.CONTINUE].resources.battery.quality is Quality.MISSING
     req["recovery"] = {"b": [69.5, 69.2]}
-    assert evidence_from_request(req, profile=profile, package_constants=proof.constants)[Action.CONTINUE].resources.battery.quality is Quality.INVALID
+    with pytest.raises(ValueError, match=r"recovery\.b"):
+        evidence_from_request(req, profile=profile, package_constants=proof.constants)
     assert _battery_bounds(battery_from_visible_wh([95., 95.1], 95.04))[0].upper == pytest.approx(95.04)

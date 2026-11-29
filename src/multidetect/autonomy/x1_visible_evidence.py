@@ -3,30 +3,45 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from fractions import Fraction
 from math import inf, nextafter
 from re import fullmatch
 from sys import float_info
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from .x1_contingency_state import GROUPS, require_token
+from .x1_plan import X1_CAPABILITY
 from .x1_mission_first import (
     Action,
     Battery,
     Bounds,
+    Clearance,
+    Decision,
+    DelayWindow,
     Code,
     Emergency,
     Environment,
     Evidence,
+    HardClock,
+    HardClockStatus,
     ImmediateLanding,
+    Level,
     Policy,
     Quality,
+    RecoveryCandidate,
     Resources,
+    Selection,
+    VisibleBattery,
+    VisibleEnvironment,
+    evaluate,
+    select_action,
 )
-from .x1_request_wire import negotiate_x1_wire_version
-from .x1_retask_menu import project_retask_resources
-from .x1_visible_battery import BASIS, battery_from_visible_wh
+from .serialization import AutonomyContractError, canonical_sha256
+from .x1_request_wire import negotiate_x1_wire_version, recovery_values
+from .x1_retask_menu import menu
+from .x1_visible_battery import BASIS
 
 if TYPE_CHECKING:
     from .airframe_profile import AirframeProfile
@@ -245,8 +260,8 @@ def _route_bounds(action, progress, phase, mode, profile, constants, watts):
 def evidence_from_request(
     request: Mapping,
     *,
-    profile: AirframeProfile,
-    package_constants: VisiblePackageConstants,
+    profile: AirframeProfile | None = None,
+    package_constants: VisiblePackageConstants | None = None,
     tool_results: Sequence[Mapping] | None = None,
 ) -> Mapping[Action, Evidence]:
     """Project one exact visible turn; sidecars, clocks, and executor state are not inputs.
@@ -254,29 +269,21 @@ def evidence_from_request(
     If present, request.perception.results is authoritative. Otherwise tool_results
     may carry the ordered, model-visible results logged separately for this turn.
     """
+    if negotiate_x1_wire_version(request) == 2:
+        return project_v2(request)
+    if profile is None or package_constants is None:
+        raise TypeError('v1 requires profile and package_constants')
     constants = package_constants
     progress = _object(request.get("mission_progress"))
     telemetry = _object(_object(request.get("state")).get("telemetry"))
     perception = _object(request.get("perception"))
     results = _array(perception.get("results", tool_results))
     endurance = profile.endurance
-    v2 = negotiate_x1_wire_version(request) == 2
-    scoped = constants.basis == BASIS and constants.scope == "SITL-only"
     capacity = _number(endurance.battery_wh, positive=True)
-    if not v2 and scoped:
+    if constants.basis == BASIS and constants.scope == 'SITL-only':
         # A legacy request is never reinterpreted with PR2a calibrations.
         constants = VisiblePackageConstants()
-    if v2:
-        # PR2a consumes only the frozen, visible Wh pair. A later tool result,
-        # legacy pct or progress field must not supersede a frozen v2 reading.
-        recovery = request.get("recovery")
-        battery = battery_from_visible_wh(
-            _object(recovery).get("b"), constants.battery_capacity_wh if scoped else None
-        )
-        if not isinstance(recovery, Mapping) or ("b" in recovery and recovery["b"] is None):
-            battery = Battery(None, None, battery.capacity_wh, quality=Quality.INVALID)
-    else:
-        battery = _battery(progress, telemetry, capacity, constants, results)
+    battery = _battery(progress, telemetry, capacity, constants, results)
     powers = tuple(
         _number(p, positive=True)
         for p in (
@@ -307,16 +314,6 @@ def evidence_from_request(
     actions = _array(request.get("actions"))
     budget = _rounded(_number(progress.get("remaining_time_s")), upper=True)
     reserve = (capacity or 0) * (_number(endurance.reserve_fraction) or 0)
-    if v2 and scoped:
-        reserve = _number(constants.energy_reserve_wh) or reserve
-    # These are scoped route cost envelopes, not new action or landing approvals.
-    fw_slice = (v2 and scoped and installed and mode == "fw" and phase == "cruise"
-                and progress.get("primitive") == "fw_goto_waypoint"
-                and progress.get("step_id") in constants.continue_step_ids
-                and _object(progress.get("hold")).get("active") is False)
-    terminal_mc = (v2 and scoped and installed and mode == "mc" and phase == "approach"
-                   and progress.get("primitive") == "mc_return_to_home"
-                   and progress.get("step_id") == constants.terminal_mc_step_id)
     environment = (
         Environment()
     )  # Point samples, AGL, hold refs and absence of conflict prove no sweep.
@@ -324,12 +321,11 @@ def evidence_from_request(
     candidates = {}
     for action in _ACTIONS:
         demand, duration = _UNKNOWN, _UNKNOWN
-        route_applicable = not v2 or (fw_slice if action is Action.CONTINUE else terminal_mc)
-        if action in (Action.CONTINUE, Action.RETURN) and route_applicable:
+        if action in (Action.CONTINUE, Action.RETURN):
             demand, duration = _route_bounds(
                 action, progress, phase, mode, profile, constants, watts
             )
-        elif action is Action.LAND_NOW and immediate.applicable and route_applicable:
+        elif action is Action.LAND_NOW and immediate.applicable:
             land_s = _number(constants.land_now_max_s, positive=True)
             if (land_time := _rounded(land_s, upper=True)) is not None:
                 duration = Bounds(0, land_time)
@@ -365,29 +361,234 @@ def evidence_from_request(
             authorized=installed
             if action is Action.CONTINUE
             else action in constants.authorized_actions,
-            action_valid=action.value in actions and applicable and (not v2 or route_applicable),
+            action_valid=action.value in actions and applicable,
             installed_continue=installed,
             emergency=emergency,
             quality=Quality.VERIFIED if complete else Quality.MISSING,
         )
-    if v2 and scoped and "retask_menu" in request:
-        retask = candidates[Action.RETASK]
-        projected = project_retask_resources(
-            retask.resources, request, capacity_wh=constants.battery_capacity_wh
-        )
-        if projected is not None:
-            # Replay can reproduce physical resource comparisons. It cannot
-            # certify the runtime slot, tool source or first-command readback.
-            candidates[Action.RETASK] = replace(retask, resources=projected)
     return candidates
 
 
 def label_is_trainable(
-    label: Action | str | None, live_admission: Collection[Action | str]
+    label: Action | str | tuple[Action, int | None] | None, live_admission: Collection
 ) -> bool:
     """Gate an already selected label against the live allowed-action set; never relabel."""
+    if isinstance(label, tuple):
+        return (len(label) == 2 and isinstance(label[0], Action) and
+                (label[1] is None or type(label[1]) is int) and
+                not isinstance(live_admission, (str, bytes)) and label in live_admission)
     if not isinstance(label, str) or label not in tuple(Action):
         return False
     if label == Action.CONTINUE:
         return True
     return not isinstance(live_admission, (str, bytes)) and label in live_admission
+
+
+@dataclass(frozen=True, slots=True)
+class VisibleCandidate:
+    evidence: Evidence
+    candidate_id: int | None
+    distance_m: Bounds | None = None
+    plan_sha256: str | None = None
+
+    @property
+    def key(self) -> tuple[Action, int | None]:
+        return self.evidence.action, self.candidate_id
+
+
+@dataclass(frozen=True, slots=True)
+class VisibleSelection:
+    selection: Selection
+    candidate: VisibleCandidate | None
+    candidates: Mapping[tuple[Action, int | None], VisibleCandidate]
+    diagnoses: Mapping[tuple[Action, int | None], Decision]
+
+    @property
+    def key(self) -> tuple[Action, int | None] | None:
+        return self.candidate.key if self.candidate is not None else None
+
+
+def visible_turn_matches(base: Mapping, turn: Mapping) -> bool:
+    """Only the perception transcript can change between the frozen ticket and turn."""
+    return (isinstance(turn.get('perception', {}), dict)
+            and canonical_sha256({k: v for k, v in base.items() if k != 'perception'})
+            == canonical_sha256({k: v for k, v in turn.items() if k != 'perception'}))
+
+
+def submitted_v2_key(request: Mapping, result: VisibleSelection, action: str,
+                     params: Mapping) -> tuple[Action, int | None] | None:
+    """Bind a decoded decision to the only candidate its wire can execute."""
+    if action == 'continue':
+        return Action.CONTINUE, None
+    if action == 'return':
+        return Action.RETURN, 0  # RTL is home-only.
+    if action == 'land-now':
+        return Action.LAND_NOW, 0  # Current adapter is for home-disk land-now.
+    if action == 'retask' and isinstance(request.get('retask_menu'), dict):
+        key = (Action.RETASK, request['retask_menu']['id'])
+        candidate = result.candidates.get(key)
+        if candidate is not None and canonical_sha256(params['plan']) == candidate.plan_sha256:
+            return key
+    return None
+
+
+def _v2_facts(request):
+    if negotiate_x1_wire_version(request) != 2 or request.get('schema') != _REQUEST_SCHEMA:
+        raise AutonomyContractError('expected X1 request.v1 with wire_v=2')
+    fields = recovery_values(request['recovery'])
+    state = _object(request.get('state'))
+    suffix = request.get('remaining_plan_sha256')
+    bound = (
+        _token(request.get('request_id')) and _token(state.get('mission_id'))
+        and type(request.get('event_id')) is int and 0 < request['event_id'] < 2**53
+        and type(state.get('revision')) is int and 1 <= state['revision'] <= 2**31 - 1
+        and isinstance(suffix, str) and fullmatch('[0-9a-f]{64}', suffix) is not None
+    )
+    flags = fields.get('f', 0)
+    progress = _object(request.get('mission_progress'))
+    if ('remaining_plan_sha256' in progress and progress['remaining_plan_sha256'] != suffix
+            or 's' in fields and 'mission_progress' in request
+            or 'p' in fields and 'remaining_time_s' in progress
+            or flags & 8 and not flags & 1 or flags & 1 and not bound):
+        raise AutonomyContractError('contradictory X1 v2 progress or installation')
+    actions = request.get('actions')
+    if (not isinstance(actions, (list, tuple)) or any(not isinstance(a, str) for a in actions)
+            or len(set(actions)) != len(actions)):
+        raise AutonomyContractError('invalid X1 v2 actions')
+    public = request.get('retask_menu')
+    if ('r' in fields) != ('retask_menu' in request) or (
+        'r' in fields and (public != menu() or type(_object(public).get('id')) is not int
+                           or public['id'] != fields['r'][0])
+    ):
+        raise AutonomyContractError('unbound X1 v2 retask recipe')
+    b = fields.get('b')
+    battery = VisibleBattery(None, None, None, quality=Quality.MISSING if b is None else Quality.VERIFIED,
+                             visible_interval_wh=Bounds(*b) if b is not None else None)
+    h = fields.get('h')
+    clock_status = (HardClockStatus.PRESENT if h else HardClockStatus.ABSENT_CERTIFIED
+                    if h == [] else HardClockStatus.UNKNOWN)
+    vtol = _object(_object(state.get('telemetry')).get('vtol'))
+    mc = _fresh(vtol, GROUPS['vtol'][0]) and vtol.get('state') == 'mc'
+    owner_clear = 'native_owner' in request and request['native_owner'] is None
+    holds = _array(request.get('hold_refs'))
+    retask_capable = X1_CAPABILITY in _array(request.get('capabilities'))
+
+    def pad_bound(pad):
+        # Public named-pad adapters (9/10) are not implemented in this revision.
+        return pad == 0 or 1 <= pad <= min(8, len(holds)) and _token(holds[pad - 1])
+
+    rows = fields.get('l', [])
+    n = fields.get('n')
+    if any(not pad_bound(row[0]) for row in rows) or n is not None and not pad_bound(n[0]):
+        raise AutonomyContractError('unbound X1 v2 landing pad')
+    if n is not None and n[-1] & 128 and not mc:
+        raise AutonomyContractError('X1 v2 immediate landing contradicts visible MC mode')
+    u = fields.get('u', [0, None, None])
+    tag, lo, hi = u[:3]
+    emergency = Emergency(
+        Bounds(lo, hi), uncontrolled_contact_proven=tag in (1, 2), recovery_set_complete=tag == 2,
+        alternatives=tuple(RecoveryCandidate(Bounds(*row[5:7]), Bounds(*row[3:5]),
+                                             bool(row[-1] & 64)) for row in rows) if tag == 2 else (),
+        delay=DelayWindow(*u[3:], covers_all_delays=True) if tag == 1 else None,
+        immediate=ImmediateLanding(bool(n and n[-1] & 128 and mc and owner_clear),
+                                   bool(n and n[-1] & 4)),
+    )
+    p = fields.get('p')
+    if 'remaining_time_s' in progress:
+        value = progress['remaining_time_s']
+        p = recovery_values({'p': [value, value]}, quantizing=True)['p']
+    q = fields.get('q')
+    control = bool(flags & 2) and owner_clear
+
+    def candidate(action, row, *, candidate_id=None, distance=None, digest=None, authorized=True):
+        wh0, wh1, s0, s1, mask = row
+        resources = Resources(
+            Bounds(wh0, wh1), Bounds(s0, s1), battery,
+            hard_clock=HardClock(Bounds(0, 0), Bounds(*h)) if h else None,
+            energy_reserve_wh=q[0] if q and action is not Action.LAND_NOW else 0,
+            time_reserve_s=q[1] if q and action in (Action.CONTINUE, Action.RETASK) else 0,
+            plan_remaining_s=Bounds(*p) if p is not None else None,
+            hard_clock_status=clock_status,
+        )
+        ev = Evidence(
+            action, resources, VisibleEnvironment(
+                terrain_summary=Clearance.COLLISION if mask & 16 else
+                                Clearance.CLEAR if mask & 1 else Clearance.UNKNOWN,
+                obstacle=Clearance.COLLISION if mask & 32 else
+                         Clearance.CLEAR if mask & 2 else Clearance.UNKNOWN,
+                landing_survey_verified=bool(mask & 4),
+            ),
+            proof_bound=bound, control_verified=control, authorized=authorized and bool(mask & 8),
+            action_valid=(action.value in actions and
+                          (action is Action.CONTINUE or candidate_id is not None) and
+                          (action is not Action.LAND_NOW or bool(mask & 128)) and
+                          (action is not Action.RETASK or retask_capable)),
+            installed_continue=bool(flags & 1), emergency=emergency,
+            quality=Quality.VERIFIED if b is not None and None not in row[:4]
+            and (q is not None or action is Action.LAND_NOW) else Quality.MISSING,
+        )
+        return VisibleCandidate(ev, candidate_id, distance, digest)
+
+    c = candidate(Action.CONTINUE, fields.get('c', [None, None, None, None, 0]))
+    # Only proven physical failure, not missing evidence or a policy preference,
+    # defeats an unfinished task. A complete offered retask set must also fail.
+    hard_path = {Code.ENERGY_UNREACHABLE, Code.TIME_UNREACHABLE, Code.TERRAIN_COLLISION,
+                 Code.OBSTACLE_COLLISION}
+
+    def infeasible(option):
+        # A known collision remains a finding even if the path is not executable.
+        e = option.evidence
+        return (e.proof_bound and any(r.level is Level.HARD and r.code in hard_path for r in
+                evaluate(VISIBLE_LABEL_POLICY, e, report_bound_hazards=True).reasons))
+
+    r = fields.get('r')
+    retask = candidate(Action.RETASK, r[1:], candidate_id=r[0],
+                       digest=canonical_sha256(public['plan'])) if r is not None else None
+    return_ok = bool(flags & 32 and not flags & 8 and
+                     (flags & 4 or flags & 16 and infeasible(c) and
+                      (retask is None or infeasible(retask))))
+    landings = [candidate(Action.RETURN, row[3:], candidate_id=row[0], distance=Bounds(*row[1:3]),
+                          authorized=return_ok) for row in rows]
+    immediate = candidate(Action.LAND_NOW, n[1:], candidate_id=n[0]) if n is not None else None
+
+    def return_choice():
+        if not return_ok:
+            return None
+        viable = [v for v in landings if v.evidence.authorized and not infeasible(v)]
+        for v in viable:
+            if v.evidence.quality is not Quality.VERIFIED or not evaluate(
+                    VISIBLE_LABEL_POLICY, v.evidence, report_bound_hazards=True).passes:
+                continue
+            a = v.distance_m
+            if all(other is v or a.upper <= other.distance_m.lower and (
+                (a.lower, a.upper) != (other.distance_m.lower, other.distance_m.upper)
+                or v.candidate_id < other.candidate_id
+            ) for other in viable):
+                # No alternate RTL adapter, even when an alternate wins.
+                return v if v.candidate_id == 0 else None
+        return None
+
+    chosen = (c, return_choice(), immediate, retask)
+    projected = {action: option if option is not None else
+                 candidate(action, [None, None, None, None, 0])
+                 for action, option in zip(_ACTIONS, chosen, strict=True)}
+    all_candidates = (c, *landings, *(v for v in (immediate, retask) if v is not None))
+    return projected, all_candidates, (emergency, battery.visible_interval_wh)
+
+
+def project_v2(request: Mapping) -> dict[Action, Evidence]:
+    """Project only the frozen wire. No clock, profile, capacity or tool sidecar."""
+    projected, _, _ = _v2_facts(request)
+    return {action: value.evidence for action, value in projected.items()}
+
+
+def select_v2(request: Mapping) -> VisibleSelection:
+    """Shared candidate-ID oracle used by training replay and the executor gate."""
+    projected, candidates, emergency = _v2_facts(request)
+    selection = select_action(VISIBLE_LABEL_POLICY, {k: v.evidence for k, v in projected.items()},
+                              strict=True, global_emergency=emergency)
+    return VisibleSelection(selection, projected.get(selection.action),
+                            MappingProxyType({c.key: c for c in candidates}),
+                            MappingProxyType({c.key: evaluate(VISIBLE_LABEL_POLICY, c.evidence,
+                                                               report_bound_hazards=True)
+                                              for c in candidates}))

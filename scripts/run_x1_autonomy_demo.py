@@ -730,6 +730,11 @@ def make_scenario(args, mission, steps, record):
     if capability is not None and (not cadence_s or mission.get("nominal_mc") or (
             args.decision_port is None and fixture is None)):
         raise ValueError("mission-first requires a live corridor cadence decision backend")
+    visible_wire = getattr(args, 'decision_wire_v2', False)
+    session_wire_version = getattr(args, 'decision_session_wire_version', 1)
+    if visible_wire and (capability is None or args.decision_port is None or fixture is not None
+                         or session_wire_version != 2):
+        raise ValueError('v2 requires the verified SITL policy and a v2 decision session')
     if not faults and not cadence_s:
         return None
     make_decision = motion_evidence = perception_tick = None
@@ -744,7 +749,8 @@ def make_scenario(args, mission, steps, record):
                     handle.write(json.dumps(row, allow_nan=False) + "\n")
         decision_sentence = getattr(args, "decision_sentence", None) or args.sentence
         backend = (llama_decisions(args.decision_port, decision_sentence,
-                                   **({} if audit_sink is None else {"audit": audit_sink}))
+                                   **({} if audit_sink is None else {"audit": audit_sink}),
+                                   **({"wire_version": 2} if visible_wire else {}))
                    if fixture is None
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
         profile = load_airframe_profile(PROFILE)
@@ -786,7 +792,10 @@ def make_scenario(args, mission, steps, record):
                 return True
 
             extra.update(mission_first_policy=capability, mission_first_event=mission_first_event)
-            if mission.get("visible_proof_provider") is not None:
+            if visible_wire:
+                # make_scenario is the pinned PX4 SITL collector, never a HIL/field entry.
+                extra.update(visible_wire=True, sitl_transport=True)
+            if visible_wire and mission.get("visible_proof_provider") is not None:
                 extra["scoped_retask_task"] = decision_sentence
         if getattr(args, "perception_tools", False) or fixture is not None:
             tool_options = ({"max_calls": args.decision_tool_budget}
@@ -1322,6 +1331,9 @@ def main(argv=None, *, shared_post=None):
                         help="replace stock Gazebo AirSpeed for a selected wind_step (default: off)")
     parser.add_argument("--decision-port", type=int, metavar="PORT",
                         help="local onboard Altair llama-server port for live contingency requests")
+    parser.add_argument('--decision-wire-v2', action='store_true', help='opt in to SITL-only recovery wire')
+    parser.add_argument('--decision-session-wire-version', type=int, choices=(1, 2), default=1,
+                        help='trusted capability of the checkpoint served by --decision-port (FL13: 1)')
     parser.add_argument("--decision-audit", type=Path, help="append exact decision turns and receipts to JSONL")
     parser.add_argument("--decision-tool-budget", type=int, choices=range(4),
                         help="cap perception calls without extending the decision deadline")

@@ -26,7 +26,8 @@ from multidetect.autonomy.serialization import canonical_sha256, strict_json_loa
 from multidetect.autonomy.x1_contingency_state import X1StateBuilder
 from multidetect.autonomy.x1_mission import X1PlanError
 from multidetect.autonomy.x1_perception_tools import TOOL_SCHEMA, ToolProtocolError
-from multidetect.autonomy.x1_request_wire import render_x1_request
+from multidetect.autonomy.x1_request_wire import V2_LEGEND, VisibleTicketFacts, render_x1_request
+from multidetect.autonomy.x1_visible_recovery import JMask
 
 from .x1_scenario_observation import injected_target_reading
 
@@ -44,13 +45,17 @@ def _emit_audit(audit, **record):
         pass
 
 
-def llama_decisions(port, sentence, *, audit=None):
+def llama_decisions(port, sentence, *, audit=None, wire_version=1):
     """Return a backend that can synchronously audit each outbound model turn."""
     def post(request):
         rendered = render_x1_request(task=sentence, base_request=request)
         tools = ""
+        if wire_version == 2:
+            if request.get('wire_v') != 2:
+                raise ValueError('v2 model session received an unnegotiated X1 ticket')
+            tools += V2_LEGEND
         if "perception" in request:
-            tools = (
+            tools += (
                 f" If you need one more observation and perception.tools lists its name, you may instead "
                 f"return one {TOOL_SCHEMA} JSON object with schema, tool, args={{}}, request_id and "
                 "call_index (echo perception.call_index). The next request has the same state and ordered "
@@ -97,6 +102,8 @@ def llama_decisions(port, sentence, *, audit=None):
                             latency_ms=(time.monotonic_ns() - started_ns) / 1_000_000,
                             model_output=wire if backend_error is None else None, backend_error=backend_error)
         return wire
+    post.x1_wire_version = wire_version
+    post.x1_task = sentence
     return post
 
 
@@ -188,7 +195,8 @@ class DecisionTick:
                  revision=1, peer=(1, 1), now_ms=lambda: time.monotonic_ns() // 1_000_000,
                  build_proof=None, cpu_replay=False, native_port=None, decision_cadence_s=0, tool_runner=None,
                  replace_remaining=None, recorded_cadence_followup=False, audit=None, target_cadence_only=False,
-                 mission_first_policy=None, mission_first_event=None, scoped_retask_task=None):
+                 mission_first_policy=None, mission_first_event=None, scoped_retask_task=None,
+                 visible_wire=False, sitl_transport=False):
         if not math.isfinite(decision_cadence_s) or decision_cadence_s < 0:
             raise ValueError("decision cadence must be finite and nonnegative")
         if cpu_replay and (gimbal_port is not None or native_port is not None):
@@ -220,6 +228,8 @@ class DecisionTick:
             X1AirbornePlanAdapter(revision, replace_remaining=replace_remaining or (lambda *_: False)),
             port, package, X1Envelope(profile, mission_first_policy=mission_first_policy), claim_native=claim,
             capabilities=frozenset(package.document["capabilities"]),
+            sitl_transport=sitl_transport is True and not cpu_replay,
+            session_wire_version=getattr(backend, 'x1_wire_version', 1) if visible_wire is True else 1,
         )
         self.mission_id = package.mission_id
         self.revision = revision
@@ -361,6 +371,7 @@ class DecisionTick:
                                              mission_progress=progress,
                                              ticket_kind="event" if event_due else "cadence")
         visible_proof = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
+        preview = None
         if visible_proof is not None:
             key = (request["request_id"], request["event_id"], snapshot["mission_id"],
                    snapshot["revision"], request["remaining_plan_sha256"])
@@ -395,7 +406,8 @@ class DecisionTick:
                 from .x1_visible_retask import PRODUCER_ID
 
                 candidate = self.pending_retask
-                request.update(candidate.wire())
+                if not self.executor.visible_wire_enabled:
+                    request.update(candidate.wire())  # Existing PR2d scoped path.
                 self.record({"message_type": "scenario_visible_pr2d", "producer_id": PRODUCER_ID,
                              "basis": "ASSUMED_SIM", "scope": "SITL-only",
                              "confidence": "A (fault finding)+T+D",
@@ -406,6 +418,16 @@ class DecisionTick:
                              "plan_sha256": candidate.plan_sha256,
                              "install_cas": candidate.install_template(),
                              "j": candidate.path.j})
+        if self.executor.visible_wire_enabled:
+            try:
+                request = self._render_visible_ticket(request, frame, visible_proof, preview, cadence_progress)
+            except (ValueError, ImportError, OSError, RuntimeError) as exc:
+                self._finish(request, now, Admission('rejected', 'visible_v2_render_failed'),
+                             error=type(exc).__name__, detail=str(exc))
+                if event_due:
+                    self.last_requested = event_id
+                self.last_submit_ms = now
+                return
         if self.audit is not None:
             _emit_audit(self.audit, kind="request_opened", request_id=request["request_id"], request=request)
         if event_due:
@@ -425,10 +447,88 @@ class DecisionTick:
             self.future = self.pool.submit(self.tool_runner.run_window, request, self.backend,
                                            request["deadline_ms"], cancelled=self.tool_cancel)
 
+    def _render_visible_ticket(self, request, frame, proof, preview, progress=None):
+        """Integrate producer fragments without filling producer gaps with guesses."""
+        fragments = proof.recovery_b() if proof is not None else {}
+        flags = 0
+        budget = self.executor.package.document['budget']
+        if preview is not None:
+            fragments.update(preview.recovery())
+            if preview.installed_suffix_sha256 is not None:
+                flags |= 1
+                # On an event, the legacy digest identifies the base plan, not the suffix.
+                request = {**request, 'remaining_plan_sha256': preview.installed_suffix_sha256}
+                if 'mission_progress' in request:
+                    request['mission_progress'] = {**request['mission_progress'],
+                        'remaining_plan_sha256': preview.installed_suffix_sha256}
+            if any(path.j[-1] & JMask.ACTION_EXECUTABLE for path in preview.paths):
+                flags |= 2
+            if fragments.get('u', [None])[0] == 2:
+                flags |= 32  # PR2c verifies the exact complete list digest for tag 2.
+        plan = getattr(getattr(frame, 'mission_first_inputs', None), 'plan_remaining_s', None)
+        # The separately visible plan budget is never a substitute for h.
+        if plan is not None and plan.lower is not None and plan.upper is not None:
+            fragments['p'] = (plan.lower, plan.upper)
+        offer = self.pending_retask
+        if offer is not None:
+            scoped_wire = offer.wire()
+            scoped = scoped_wire['recovery']
+            for common in 'bh':
+                if common in fragments and common in scoped and list(fragments[common]) != list(scoped[common]):
+                    raise ValueError(f'scoped retask and recovery have different frozen {common}')
+                if common in scoped:
+                    fragments[common] = scoped[common]
+            fragments['r'] = scoped['r']
+            # Producer validates the installed identity and sole authorized recipe.
+            flags |= scoped['f']
+            request = {**request, 'retask_menu': scoped_wire['retask_menu']}
+            if request['remaining_plan_sha256'] != offer.previous_suffix_sha256:
+                raise ValueError('retask suffix not confirmed by the ticket path producer')
+            self.pending_retask = replace(offer, key=(*offer.key[:4], offer.previous_suffix_sha256))
+        if not flags & 1 and request.get('trigger') != 'cadence':
+            request = {**request, 'remaining_plan_sha256': None}
+        if flags & 1 and 'mission_progress' not in request and progress is not None:
+            phases = ('takeoff', 'transition', 'cruise', 'hold', 'approach')
+            stage, phase = progress.get('step_index'), progress.get('phase')
+            if type(stage) is int and 0 <= stage <= 63 and phase in phases:
+                fragments['s'] = (stage, phases.index(phase))
+        fragments['f'] = flags
+        profile = self.executor.envelope.profile
+        fragments['q'] = (
+            max(budget['reserve_energy_wh'], profile.endurance.reserve_fraction * profile.endurance.battery_wh),
+            budget['reserve_time_s'],
+        )
+        # The old cap remains live. Encode the pre-qualification in bit 3;
+        # never alter the physical battery interval to hide that policy cap.
+        limit = min(budget['energy_wh'], profile.endurance.battery_wh)
+        from multidetect.autonomy.x1_request_wire import recovery_values
+
+        fragments = recovery_values(fragments, quantizing=True)
+        q = fragments['q']
+
+        def qualify(row, *, energy_reserve, time_reserve):
+            if (row[1] is None or row[3] is None or row[1] + energy_reserve > limit
+                    or row[3] + time_reserve > budget['time_s']):
+                row[4] &= ~(int(JMask.ACTION_EXECUTABLE) | int(JMask.IMMEDIATE))
+            return row
+        if 'c' in fragments:
+            qualify(fragments['c'], energy_reserve=q[0], time_reserve=q[1])
+        if 'l' in fragments:
+            fragments['l'] = [row[:3] + qualify(row[3:], energy_reserve=q[0], time_reserve=0)
+                              for row in fragments['l']]
+        for k in {'n', 'r'} & fragments.keys():
+            fragments[k] = fragments[k][:1] + qualify(fragments[k][1:],
+                energy_reserve=q[0] if k == 'r' else 0, time_reserve=q[1] if k == 'r' else 0)
+        rendered = render_x1_request(task=self.backend.x1_task, base_request=request,
+                                     wire=VisibleTicketFacts(**fragments))
+        self.executor.bind_visible_request(rendered.user_content, frame)
+        return dict(rendered.request)
+
     def _apply_reply(self, request, offered, frame, now, *, finding, visible_retask=None):
         proof = None
         proved = None
         injected_results = ()
+        visible_turn = None
         scoped = self.pending_retask
 
         def record_proof(decision, current_frame):
@@ -464,6 +564,7 @@ class DecisionTick:
                 reply.check_fresh(now)
                 wire = reply.wire
                 injected_results = reply.injected_results
+                visible_turn = getattr(reply, 'visible_turn', None)
             else:
                 wire = reply
         except ToolProtocolError as exc:
@@ -491,7 +592,12 @@ class DecisionTick:
         holds = {ref: site for ref, site in frame.hold_sites.items() if offered.get(ref) == site}
         proof_builder = record_proof if self.build_proof or self.scoped_retask_task is not None else None
         admission = self.executor.apply(
-            wire, replace(frame, hold_sites=holds), now_ms=now, build_proof=proof_builder)
+            wire, replace(frame, hold_sites=holds), now_ms=now, build_proof=proof_builder,
+            **({'visible_turn': visible_turn} if self.executor.visible_wire_enabled else {}))
+        if self.executor.last_visible_audit is not None:
+            self.record({'message_type': 'scenario_visible_pr3', 'frame_id': frame.frame_id,
+                         'request_id': request['request_id'], 'live_status': admission.status,
+                         'live_reason': admission.reason, **self.executor.last_visible_audit})
         wire = wire.decode("utf-8", errors="replace") if isinstance(wire, bytes) else wire if isinstance(wire, str) else None
         self.last_admission = admission, proof, now, wire
         cadence_continue = request.get("trigger") == "cadence" and admission.action == "continue"

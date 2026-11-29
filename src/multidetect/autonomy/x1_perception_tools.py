@@ -561,6 +561,7 @@ class ToolReply:
     deadline_ms: int
     observations_valid_through_ms: int | None
     injected_results: tuple[dict, ...] = ()
+    visible_turn: dict | None = None
 
     def check_fresh(self, now_ms):
         if now_ms >= self.deadline_ms:
@@ -703,7 +704,8 @@ class ToolRunner:
                      if was_ok),
                     default=None,
                 )
-                final = ToolReply(raw, deadline, valid_through, injected)
+                final = ToolReply(raw, deadline, valid_through, injected,
+                                  message if request.get('wire_v') == 2 else None)
                 final.check_fresh(self._clock())
                 return final
             if reply.get("schema") != TOOL_SCHEMA:

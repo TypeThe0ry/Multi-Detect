@@ -217,7 +217,12 @@ def parse_args(argv=None):
                         help="treat cadence_mode_changed/cadence_step_changed receipts as non-model timing")
     parser.add_argument("--mission-first", action="store_true", help="gate the opt-in SITL dogleg policy line")
     parser.add_argument("--port", type=int, default=9957)
+    parser.add_argument('--decision-wire-v2', action='store_true', help='opt in to SITL recovery wire')
+    parser.add_argument('--decision-session-wire-version', type=int, choices=(1, 2), default=1,
+                        help='declared wire capability for this backend session')
     args = parser.parse_args(argv)
+    if args.decision_wire_v2 and not (args.mission_first and args.decision_session_wire_version == 2):
+        parser.error('--decision-wire-v2 requires --mission-first and --decision-session-wire-version 2')
     if not LABEL.fullmatch(args.label):
         parser.error("--label must be one safe path component (1–80 characters)")
     if (args.cuda_device is not None and args.cuda_device < 0) or not 1 <= args.port <= 65535:
@@ -242,6 +247,9 @@ def run_stage(args, run_dir, name, lock_fd):
         command += ["--cadence-race-non-model"]
     if getattr(args, "mission_first", False):
         command += ["--mission-first"]
+    if getattr(args, 'decision_wire_v2', False):
+        command += ['--decision-wire-v2', '--decision-session-wire-version',
+                    str(args.decision_session_wire_version)]
     if name == "preflight":
         command += ["--plan-only"]
     env = {**os.environ, FLIGHT_LOCK_FD_ENV: str(lock_fd), "TMPDIR": str(run_dir)}
@@ -406,6 +414,9 @@ def run_gate(args, *, run=run_stage, lock_path=LOCK):
     if policy_reports or policy_enabled:
         report.update(policy_line="mission-first" if policy_enabled else "legacy",
                       policy_checks=policy_checks, policy_audit=policy_reports)
+    if getattr(args, 'decision_wire_v2', False):
+        report['visible_v2'] = {row['case']['id']: row.get('metrics', {}).get('visible_v2', {})
+                                for row in summary.get('cases', ())}
     if args.cadence_race_non_model:
         report["cadence_race_non_model_rounds"] = sum(
             row.get("observed", {}).get("cadence_race_non_model_rounds", 0)

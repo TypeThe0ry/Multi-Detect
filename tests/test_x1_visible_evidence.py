@@ -367,7 +367,8 @@ def test_projection_uses_no_runtime_modules():
     }
     assert modules == {
         "airframe_profile", "x1_contingency_state", "x1_mission_first",
-        "x1_request_wire", "x1_retask_menu", "x1_visible_battery",
+        "x1_request_wire", "x1_retask_menu", "x1_visible_battery", "serialization",
+        "x1_plan",  # static public capability name only
     }
     # The oracle can decode the frozen interval without importing a collector,
     # calibration producer, sealed policy, or any readback dependencies.

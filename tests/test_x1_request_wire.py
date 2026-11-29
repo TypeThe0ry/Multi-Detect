@@ -16,6 +16,12 @@ from scripts.build_x1_flight_loop_sft import rows_for_window
 from test_x1_perception_tools import request
 
 
+requires_tokenizers = pytest.mark.skipif(
+    __import__("importlib.util").util.find_spec("tokenizers") is None,
+    reason="wire v2 token-budget checks need the tokenizers package (live venv-vlm has it)",
+)
+
+
 def test_render_legacy_and_add_perception_in_original_order():
     base = request()
     perception = {"tools": ["battery_status"], "call_index": 0, "results": []}
@@ -45,7 +51,8 @@ def test_unsupported_wire_version_rejects_on_both_paths(version):
             render_x1_request(task="go", base_request=base, wire=wire)
 
 
-def test_wire_version_envelope_and_unimplemented_encoding():
+@requires_tokenizers
+def test_wire_version_envelope_and_missing_proofs():
     base = request()
     assert negotiate_x1_wire_version(base) == 1
     with pytest.raises(AutonomyContractError, match="recovery requires wire_v"):
@@ -54,9 +61,8 @@ def test_wire_version_envelope_and_unimplemented_encoding():
         negotiate_x1_wire_version({**base, "wire_v": 2})
     v2 = {**base, "wire_v": 2, "recovery": {}}
     assert negotiate_x1_wire_version(v2) == 2
-    with pytest.raises(NotImplementedError, match="layout freeze"):
-        render_x1_request(task="go", base_request=v2)
-    with pytest.raises(NotImplementedError, match="layout freeze"):
+    assert render_x1_request(task="go", base_request=v2).request == v2
+    with pytest.raises(AutonomyContractError, match="one set"):
         render_x1_request(task="go", base_request=base, wire=object())
 
 
