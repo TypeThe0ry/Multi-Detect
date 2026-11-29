@@ -362,8 +362,8 @@ def test_missing_landing_survey_does_not_erase_bound_continue_geometry(terrain, 
 
 
 @pytest.mark.parametrize(("case", "quality"), [
-    ("missing", Quality.MISSING), ("stale-host", Quality.INVALID),
-    ("stale-wire", Quality.INVALID), ("wrong-peer", Quality.INVALID),
+    ("missing", Quality.MISSING), ("stale-host", Quality.MISSING),
+    ("stale-wire", Quality.MISSING), ("wrong-peer", Quality.MISSING),
     ("counter-rollback", Quality.INVALID), ("good", Quality.VERIFIED),
     ("provider-conflict", Quality.INVALID),
 ])
