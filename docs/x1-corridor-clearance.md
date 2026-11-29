@@ -74,3 +74,19 @@
 - `tests/test_x1_corridor_dogleg_clearance.py` 用实际 Iowa DEM 加独立测试障碍，覆盖三条 FW 腿、后过渡发令前仍为 FW 的入口、旧 47 m 拒绝、候选 1 的 FW 巡航接纳、超速拒绝，以及无扫掠阶段的显式断言。
 - 未改动任何判定、余量常数、onboard 配置或 `x1-model-gate-v1.json`。候选 1 的数值仅适用于该 `ASSUMED_SIM`、仅 SITL 用例。
 - 候选 1 的最小 DEM 余量仅 +0.325 m、储备后能量余量约 +5.7 Wh：它只作为机制验证几何，不代表可泛化航程，也不能外推到更长航线、其他风况或真实机体；真实模型的规划能力不由本诊断证明。
+
+## Live plan-injected flight of candidate 1 (2026-11-29)
+
+Plan-injected (recorded plan, not model planning), FL11 s57 as the decision model, SITL only. The flight completed:
+three waypoints reached, `back_transition`, MC return and landing, `flight.status=pass`, 160.5 s from takeoff
+complete to landing, 343 m maximum displacement from home.
+
+Decision rounds (19): `continue` was admitted (`continued/no_new_command`) on 3 of the 5 requests made in FW cruise
+and rejected (`unverified_clearance`) on 2. Both rejections happened right after a vertex, with the next waypoint
+238 m / 258 m away: the aircraft is still outside the new leg's 55 m tube while inside the turn pad, and the
+corridor `continue` entry uses the current leg's tube without the vertex pad (conservative by design, see the step 6
+review notes). No judgement or margin was loosened. The other phases (takeoff/MC, front transition, `back_transition`,
+MC approach) are not covered by the corridor prover and are rejected as before; three `cadence_mode_changed`
+rejections are timing races at mode changes.
+Acceptance for this case is therefore "continue admitted in FW cruise on straight legs"; admission just after a
+vertex is a known gap and a candidate follow-up for a reviewed safety change.
