@@ -24,6 +24,25 @@ from scripts.onboard_teacher_gazebo_session_v4 import ConcurrentTelemetryReceive
 from scripts.onboard_teacher_sim_operator import SourceBinding
 
 
+class LogicalWindowClock(ThreadClock):
+    """Deterministic test clock; scheduler stalls do not consume the budget."""
+
+    TICK_S = 0.001
+
+    def __init__(self):
+        super().__init__()
+        self._ticks = 0
+
+    def monotonic(self):
+        with self.lock:
+            self._ticks += 1
+            return 10.0 + self._ticks * self.TICK_S
+
+    def advance(self, seconds):
+        with self.lock:
+            self._ticks += max(1, round(seconds / self.TICK_S))
+
+
 @pytest.fixture
 def h(tmp_path):
     scenario = tmp_path / "fixture.scenario.json"
@@ -70,6 +89,7 @@ def h(tmp_path):
     )
     native_block.set()
     camera_block.set()
+    receiver_stopping = threading.Event()
     fields = message_fields()
     fields.update(
         {
@@ -94,7 +114,7 @@ def h(tmp_path):
     class Session:
         def __init__(self, selected, *, execute):
             assert selected is plan and execute is True
-            self.plan, self.clock, self.container_id = selected, ThreadClock(), "d" * 64
+            self.plan, self.clock, self.container_id = selected, LogicalWindowClock(), "d" * 64
             self.deadline_s = self.clock.monotonic() + 240
             self.receiver, self.closed, self.sequence = None, False, 0
             self.main, self.camera_thread = threading.get_ident(), None
@@ -119,6 +139,12 @@ def h(tmp_path):
 
         def reader(self, timeout):
             receive_threads.append(threading.get_ident())
+            if receiver_stopping.is_set():
+                return None
+            receiver = sessions[-1].receiver if sessions else None
+            if receiver is not None and receiver.to_mapping()["queued_packets"] >= 64:
+                time.sleep(0.001)
+                return None
             time.sleep(0.002)
             if config.no_heartbeat:
                 return None
@@ -142,6 +168,7 @@ def h(tmp_path):
             return self.receiver
 
         def stop_receiver(self):
+            receiver_stopping.set()
             if self.receiver is not None:
                 self.receiver.stop()
                 events.append("RX-stopped")
@@ -420,6 +447,24 @@ def test_real_admission_gaps_refuse_with_partial_evidence(h, field, value, error
     setattr(h.config, field, value)
     report = run(h)
     assert report["status"] == "diagnostics-failed" and error in report["error"]
+    assert not report["origin_qualified"] and report["session"]["cleanup_verified"]
+
+
+def test_drift_admission_refuses_even_when_consumer_stalls(h, monkeypatch):
+    original = window.WindowTelemetryCapture.append_batch
+    stalls = []
+
+    def append_batch(self, batch):
+        if not stalls:
+            stalls.append(True)
+            time.sleep(2.5)
+        return original(self, batch)
+
+    monkeypatch.setattr(window.WindowTelemetryCapture, "append_batch", append_batch)
+    h.config.drift_parameter = True
+    report = run(h)
+    assert stalls and report["status"] == "diagnostics-failed"
+    assert "parameters changed" in report["error"], report["error"]
     assert not report["origin_qualified"] and report["session"]["cleanup_verified"]
 
 
