@@ -828,6 +828,22 @@ def check_plan_against_package(
     return violations
 
 
+def require_unsigned_assumed_sim_corridor(
+    document: Mapping[str, Any], enabled: bool, *, mode: str | None,
+    flight_mode: bool | None = None, require_signature: bool = False,
+    key: bytes | None = None, key_path: str | Path | None = None,
+    operator_key_path: str | Path | None = None,
+) -> None:
+    """Shared fail-closed gate for the runner and the runtime-only corridor load."""
+    if (mode != "sim" or enabled is not True or flight_mode
+            or require_signature or key is not None or key_path is not None
+            or operator_key_path is not None
+            or {"signature", "signature_alg", "key_id"}.intersection(document)):
+        raise ValueError(
+            "assumed SIM corridor requires the authorized unsigned SITL scenario runner"
+        )
+
+
 def load_mission_package(
     raw: Mapping[str, Any] | Path,
     *,
@@ -848,24 +864,24 @@ def load_mission_package(
         raise ValueError("mission package must be an object")
     # Verify the exact uploaded document before normalisation or compilation.
     # Key material is never retained in the package or emitted to the log.
-    key_path = key_path or operator_key_path
     if mode is not None and (not isinstance(mode, str) or not mode.strip()):
         raise ValueError("mode must be non-empty text")
     if assumed_sim_max_distance_m is not None and (
-        mode != "sim" or allow_assumed_sim is not True or flight_mode or require_signature or key or key_path
+        mode != "sim" or allow_assumed_sim is not True or flight_mode or require_signature
+        or key or key_path or operator_key_path
     ):
         raise ValueError("the assumed SIM envelope requires the authorized SITL scenario runner")
     if assumed_sim_corridor is not None:
         if assumed_sim_max_distance_m is None:
             raise ValueError("the assumed SIM corridor requires the assumed SIM envelope")
-        if (
-            mode != "sim" or allow_assumed_sim is not True or flight_mode
-            or require_signature or key or key_path
-        ):
-            raise ValueError(
-                "the assumed SIM corridor requires the authorized SITL scenario runner")
+        require_unsigned_assumed_sim_corridor(
+            raw, allow_assumed_sim, mode=mode, flight_mode=flight_mode,
+            require_signature=require_signature, key=key, key_path=key_path,
+            operator_key_path=operator_key_path,
+        )
         if not isinstance(assumed_sim_corridor, CorridorBounds):
             assumed_sim_corridor = CorridorBounds.parse(assumed_sim_corridor)
+    key_path = key_path or operator_key_path
     if flight_mode is not None and not isinstance(flight_mode, bool):
         raise ValueError("flight_mode must be boolean")
     # Any explicit flight/real mode is fail-closed.  A configured key also
@@ -989,6 +1005,8 @@ def load_mission_package(
         if (mode != "sim" or require_signature or flight_mode or X1_CAPABILITY not in capabilities
                 or not isinstance(obj["x1_live_evidence"], Mapping)):
             raise ValueError("x1_live_evidence requires an X1 simulation package and an object")
+        if {"mission_first", "mission_first_policy"}.intersection(obj["x1_live_evidence"]):
+            raise ValueError("X1 mission-first policy is not a package evidence field")
         if "basis" in obj["x1_live_evidence"] and (
             obj["x1_live_evidence"]["basis"] != "ASSUMED_SIM" or allow_assumed_sim is not True
         ):

@@ -56,6 +56,16 @@ CORRIDOR_SCOPES = {
     "nominal": "47cd257acef732f99c02d9de18081ce7e87d5ba6e23021fbe6593bebbb1f316f",
 }
 CORRIDOR_SCHEMA = "x1.corridor.v1"
+MISSION_FIRST_SCHEMA = "x1.mission-first.v1"
+MISSION_FIRST_PROFILE_ID = "x1-mission-first-continue-gaps-v1"
+MISSION_FIRST_CONTINUE_GAPS = (
+    "mf_energy_unknown", "mf_time_unknown", "mf_terrain_unknown",
+    "mf_obstacle_unknown", "mf_landing_survey_unknown", "mf_soft_agl",
+)
+MISSION_FIRST_KEYS = frozenset({"basis", "scope", "schema", "profile_id", "continue_gaps"})
+# SHA-256 of the exact generated template and the owned Iowa SITL runtime channel.
+MISSION_FIRST_TEMPLATE_SHA256 = "57de0cfa31c179a9189210c1919d3369cbec8a6e7bcfe0bbc4336522c774e77a"
+MISSION_FIRST_RUNTIME_SHA256 = "99ba5c5077af363082a762e90ebaefb1e89711601cd3ef2ced080e1f5ba80448"
 CORRIDOR_FW_LEG_PEAK_POWER_W = 700.0
 CORRIDOR_FW_LEG_POWER_JUSTIFICATION = (
     "ASSUMED_SIM，仅 SITL：REPORT-motor-assumed 对 70 份 ULog 的非盘旋 FW 巡航电功率回放，"
@@ -281,17 +291,43 @@ def generate_corridor(*, mode, world, image, profile_path):
     return document
 
 
+def generate_mission_first(*, mode, world, image, profile_path):
+    """Generate the separate versioned corridor template that can issue one SITL policy."""
+    document = generate_corridor(mode=mode, world=world, image=image, profile_path=profile_path)
+    document["mission_first"] = {
+        "basis": BASIS, "scope": "SITL-only", "schema": MISSION_FIRST_SCHEMA,
+        "profile_id": MISSION_FIRST_PROFILE_ID,
+        "continue_gaps": list(MISSION_FIRST_CONTINUE_GAPS),
+    }
+    return document
+
+
+def mission_first_policy_section(raw):
+    """Validate the versioned policy fragment with an exact key set and values."""
+    value = raw.get("mission_first") if isinstance(raw, Mapping) else None
+    if not isinstance(value, Mapping) or set(value) != MISSION_FIRST_KEYS:
+        raise ValueError("ASSUMED_SIM mission-first section has unexpected fields")
+    if (value["basis"] != BASIS or value["scope"] != "SITL-only"
+            or value["schema"] != MISSION_FIRST_SCHEMA
+            or value["profile_id"] != MISSION_FIRST_PROFILE_ID
+            or value["continue_gaps"] != list(MISSION_FIRST_CONTINUE_GAPS)):
+        raise ValueError("ASSUMED_SIM mission-first policy version or values mismatch")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", required=True)
     parser.add_argument("--world", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--profile", type=Path, default=Path("configs/airframes/delta_tailsitter_gimbal.json"))
-    parser.add_argument("--variant", choices=("iowa", "longrange", "corridor"), default="iowa")
+    parser.add_argument("--variant", default="iowa",
+                        choices=("iowa", "longrange", "corridor", "mission-first"))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        build = {"iowa": generate, "longrange": generate_long_range, "corridor": generate_corridor}[args.variant]
+        build = {"iowa": generate, "longrange": generate_long_range, "corridor": generate_corridor,
+                 "mission-first": generate_mission_first}[args.variant]
         document = build(mode=args.mode, world=args.world, image=args.image, profile_path=args.profile)
     except ValueError as exc:
         parser.error(str(exc))

@@ -9,10 +9,11 @@ import json
 import math
 import os
 import re
+import secrets
 import sys
 import time
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, replace
+from dataclasses import InitVar, asdict, dataclass, replace
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
@@ -23,12 +24,14 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 from multidetect.autonomy.airframe_profile import load_airframe_profile  # noqa: E402
 from multidetect.autonomy.contracts import GeoPoint  # noqa: E402
 from multidetect.autonomy.mission_package import (  # noqa: E402
-    check_plan_against_package, effective_no_fly_radius, load_mission_package,
+    MissionPackage, check_plan_against_package, effective_no_fly_radius, load_mission_package,
+    require_unsigned_assumed_sim_corridor,
 )
 from multidetect.autonomy.mission_plan import PlanDecision  # noqa: E402
 from multidetect.autonomy.mission_planner import compile_mission_plan, plan_json_schema  # noqa: E402
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads  # noqa: E402
 from multidetect.autonomy.x1_mission import AGL_MIN_M, X1PlanError, build_x1_mission_steps  # noqa: E402
+from multidetect.autonomy.x1_mission_first import Code, Policy  # noqa: E402
 from multidetect.autonomy.x1_perception_tools import (  # noqa: E402
     TOOL_SCHEMA, BatteryReading, GimbalReading, PerceptionSources, RouteReading, ToolRunner,
 )
@@ -392,6 +395,8 @@ def forward_clearance(steps, dem):
 def verified_assumed_radius(path):
     """Require the generated long-range template before preflight can use its radius."""
     raw = read_object(path)
+    if "mission_first" in raw:
+        raise ValueError(CORRIDOR_BINDING_ERROR)
     radius = assumptions.envelope_max_distance(raw)
     if radius is not None:
         expected = assumptions.generate_long_range(mode="sim", world=assumptions.WORLD, image=IMAGE,
@@ -401,65 +406,161 @@ def verified_assumed_radius(path):
     return radius
 
 
-def verified_assumed_corridor(path):
-    """Require the generated corridor template and return its envelope and bounds."""
-    raw = read_object(path)
+CORRIDOR_BINDING_ERROR = "ASSUMED_SIM requires the exact Iowa corridor bounds template"
+MISSION_FIRST_FLAG = "--mission-first-profile"
+_MISSION_FIRST_SEAL = object()
+
+
+@dataclass(frozen=True, slots=True)
+class SITLMissionFirstPolicy:
+    """One verified run's policy; never a MissionPackage/model/wire field."""
+
+    profile_id: str
+    policy: Policy
+    template_sha256: str
+    base_mission_sha256: str
+    scope_sha256: str
+    site_bounds_sha256: str
+    world_sha256: str
+    dem_sha256: str
+    airframe_profile_sha256: str
+    image_id: str
+    run_nonce: str
+    _seal: InitVar[object | None] = None
+
+    def __post_init__(self, _seal):
+        if _seal is not _MISSION_FIRST_SEAL:
+            raise ValueError("mission-first policy must be issued by the verified SITL loader")
+
+
+def _corridor_template(raw, data, *, mode, world, image, mission_first_profile):
+    enabled = mission_first_profile is not None
+    if enabled != ("mission_first" in raw) or (
+        enabled and mission_first_profile != assumptions.MISSION_FIRST_PROFILE_ID
+    ):
+        raise ValueError("ASSUMED_SIM mission-first requires its named profile and exact template")
     radius = assumptions.envelope_max_distance(raw)
     bounds = assumptions.corridor_bounds(raw)
     if radius is None or bounds is None:
-        raise ValueError("ASSUMED_SIM requires the exact Iowa corridor bounds template")
-    expected = assumptions.generate_corridor(mode="sim", world=assumptions.WORLD, image=IMAGE,
-                                             profile_path=PROFILE)
+        raise ValueError(CORRIDOR_BINDING_ERROR)
+    if enabled:
+        assumptions.mission_first_policy_section(raw)
+        expected = assumptions.generate_mission_first(mode=mode, world=world, image=image,
+                                                       profile_path=PROFILE)
+        if (set(raw) != set(expected)
+                or hashlib.sha256(data).hexdigest() != assumptions.MISSION_FIRST_TEMPLATE_SHA256):
+            raise ValueError("ASSUMED_SIM mission-first full template SHA-256 mismatch")
+    else:
+        expected = assumptions.generate_corridor(mode=mode, world=world, image=image,
+                                                 profile_path=PROFILE)
     if canonical_sha256(raw) != canonical_sha256(expected):
-        raise ValueError("ASSUMED_SIM requires the exact Iowa corridor bounds template")
+        raise ValueError(CORRIDOR_BINDING_ERROR)
     return radius, bounds
 
 
-CORRIDOR_BINDING_ERROR = "ASSUMED_SIM requires the exact Iowa corridor bounds template"
+def verified_assumed_corridor(path, *, mission_first_profile=None):
+    """Preflight the exact corridor template; never issue a policy here."""
+    data = path.read_bytes()
+    raw = strict_json_loads(data, name=str(path))
+    if not isinstance(raw, dict):
+        raise ValueError(f"expected a JSON object: {path}")
+    return _corridor_template(raw, data, mode="sim", world=assumptions.WORLD, image=IMAGE,
+                              mission_first_profile=mission_first_profile)
+
+
+def _verify_mission_first_transport(plan, site):
+    """Require this runner's own Docker SITL collector and pinned runtime inputs."""
+    from scripts import collect_sim_teacher_episodes as collector
+    from scripts.realworld import x1_resume
+
+    if (type(plan) is not collector.CollectionPlan or plan.attach_container is not None
+            or plan.onboard_config is not None or plan.teacher != "explore"
+            or plan.airframe != AIRFRAME or Path(plan.scenario) != site.scenario):
+        raise ValueError("ASSUMED_SIM mission-first requires the owned Docker SITL transport")
+    runtime, truth = collector._scenario_channels(site.scenario)
+    runtime_sha = hashlib.sha256(runtime.read_bytes()).hexdigest()
+    if (Path(plan.runtime) != runtime or Path(plan.truth) != truth
+            or runtime_sha != assumptions.MISSION_FIRST_RUNTIME_SHA256):
+        raise ValueError("ASSUMED_SIM mission-first SITL runtime or transport mismatch")
+    image_id = x1_resume.image_check(plan.image)
+    if image_id != assumptions.IMAGE_ID:
+        raise ValueError("ASSUMED_SIM immutable SITL image mismatch")
+    return image_id
 
 
 def matches_assumed_corridor_plan(*, fault, scope, base_digest):
     return base_digest == assumptions.CORRIDOR_BASE_SHA and scope in assumptions.corridor_scopes_for(fault)
 
 
-def load_assumed_sim(path, *, package, site, collector_plan, faults, site_bounds, scope, base_digest):
+def load_assumed_sim(
+    path, *, package, site, collector_plan, faults, site_bounds, scope, base_digest,
+    mission_first_profile=None, allow_assumed_sim=False, site_bounds_path=None,
+    plan=None, steps=None,
+):
     """Authorize the generated template only against a verified SITL run and its site inventory."""
     data = path.read_bytes()
-    raw = strict_json_loads(data.decode("utf-8"), name=str(path))
+    raw = strict_json_loads(data, name=str(path))
+    if not isinstance(raw, dict):
+        raise ValueError(f"expected a JSON object: {path}")
+    enabled = mission_first_profile is not None
+    if enabled != ("mission_first" in raw):
+        raise ValueError("ASSUMED_SIM mission-first requires its named profile and exact template")
     corridor = "assumed_sim_corridor" in raw
     long_range = not corridor and "assumed_sim_envelope" in raw
+    if enabled and not corridor:
+        raise ValueError(CORRIDOR_BINDING_ERROR)
     if corridor:
-        generate = assumptions.generate_corridor
-    elif long_range:
-        generate = assumptions.generate_long_range
+        envelope, bounds = _corridor_template(
+            raw, data, mode=package.mode, world=site.scenario_id, image=collector_plan.image,
+            mission_first_profile=mission_first_profile,
+        )
     else:
-        generate = assumptions.generate
-    expected = generate(mode=package.mode, world=site.scenario_id,
-                        image=collector_plan.image, profile_path=PROFILE)
+        generate = assumptions.generate_long_range if long_range else assumptions.generate
+        expected = generate(mode=package.mode, world=site.scenario_id,
+                            image=collector_plan.image, profile_path=PROFILE)
     fault = faults[0].kind if len(faults) == 1 else None
     if corridor:
         binding_matches = matches_assumed_corridor_plan(fault=fault, scope=scope, base_digest=base_digest)
-        bounds = assumptions.corridor_bounds(raw)
     elif long_range:
         binding_matches = scope in assumptions.long_range_scopes_for(fault) and base_digest == assumptions.LONG_RANGE_BASE_SHA
         bounds = None
     else:
         binding_matches = scope in assumptions.scopes_for(fault) and base_digest == assumptions.BASE_SHA
         bounds = None
-    envelope = None
-    if corridor:
-        envelope = assumptions.envelope_max_distance(raw)
-        if envelope is None:
-            raise ValueError("the assumed SIM corridor requires the assumed SIM envelope")
-    elif long_range:
-        envelope = raw["assumed_sim_envelope"]["max_distance_from_home_m"]
+    if not corridor:
+        envelope = raw["assumed_sim_envelope"]["max_distance_from_home_m"] if long_range else None
+    if enabled:
+        if not binding_matches or site.world_sha256 != assumptions.WORLD_SHA:
+            raise ValueError(CORRIDOR_BINDING_ERROR)
+        if type(package) is not MissionPackage:
+            raise ValueError("ASSUMED_SIM mission-first requires a validated SIM mission package")
+        require_unsigned_assumed_sim_corridor(
+            package.document, allow_assumed_sim, mode=package.mode,
+        )
+        if (package.assumed_sim_corridor != bounds
+                or package.assumed_sim_max_distance_m != envelope
+                or plan is None or not steps or faults or "x1_live_evidence" in package.document
+                or compiled_mission_digest(package, plan) != base_digest
+                or clearance_scope(steps, faults, profile_sha256=assumptions.PROFILE_SHA,
+                                   world_sha256=site.world_sha256, image=collector_plan.image,
+                                   wind_plugin_sha256=None) != scope):
+            raise ValueError("ASSUMED_SIM mission-first route or nominal motion scope mismatch")
+        if (site_bounds_path is None
+                or not site_bounds_path.name.endswith(x1_site_evidence.BOUNDS_SUFFIX)):
+            raise ValueError("ASSUMED_SIM mission-first needs verified .site-bounds.json geometry")
+        site_bounds = _verified_site_bounds(site_bounds_path, site)
+        if (not isinstance(site_bounds, dict) or site_bounds.get("scope_sha256") != scope
+                or site_bounds.get("base_mission_sha256") != base_digest
+                or site_bounds.get("dem_sha256") != site.terrain.source_sha256):
+            raise ValueError("ASSUMED_SIM mission-first site bounds binding mismatch")
     if (envelope is not None
             and package.document["x1_planning"]["max_distance_from_home_m"] != envelope):
         raise ValueError("ASSUMED_SIM long-range mission does not match its SITL envelope")
     template_error = (
         CORRIDOR_BINDING_ERROR if corridor
         else "ASSUMED_SIM requires the exact Iowa route, fault schedule and verified site bounds")
-    if (canonical_sha256(raw) != canonical_sha256(expected) or site.world_sha256 != assumptions.WORLD_SHA
+    if ((not corridor and canonical_sha256(raw) != canonical_sha256(expected))
+            or site.world_sha256 != assumptions.WORLD_SHA
             or site.terrain.source_sha256 != assumptions.DEM_SHA
             or not binding_matches
             or set(site_bounds or ()) != {"scope_sha256", "dem_sha256", "base_mission_sha256",
@@ -489,9 +590,29 @@ def load_assumed_sim(path, *, package, site, collector_plan, faults, site_bounds
                       "suffixes": {key: entry["value"] for key, entry in raw["suffixes"].items()},
                       "native": {section: {key: entry["value"] for key, entry in entries.items()}
                                  for section, entries in raw["native"].items()}}
-    return load_mission_package(document, mode="sim", allow_assumed_sim=long_range or corridor,
-                                assumed_sim_max_distance_m=envelope,
-                                assumed_sim_corridor=bounds), assumed_bounds, state
+    loaded = load_mission_package(document, mode="sim", allow_assumed_sim=long_range or corridor,
+                                  assumed_sim_max_distance_m=envelope, assumed_sim_corridor=bounds)
+    if enabled:
+        image_id = _verify_mission_first_transport(collector_plan, site)
+        state["mission_first_policy"] = SITLMissionFirstPolicy(
+            profile_id=mission_first_profile,
+            policy=Policy(frozenset(Code(code) for code in raw["mission_first"]["continue_gaps"])),
+            template_sha256=state["sha256"], base_mission_sha256=base_digest,
+            scope_sha256=scope, site_bounds_sha256=canonical_sha256(site_bounds),
+            world_sha256=site.world_sha256, dem_sha256=site.terrain.source_sha256,
+            airframe_profile_sha256=assumptions.PROFILE_SHA, image_id=image_id,
+            run_nonce=secrets.token_hex(32), _seal=_MISSION_FIRST_SEAL,
+        )
+    return loaded, assumed_bounds, state
+
+
+def _verified_site_bounds(path, site):
+    return x1_site_evidence.verify_site_bounds(
+        path, world_path=site.world_sdf, world_sha256=site.world_sha256,
+        dem_sha256=site.terrain.source_sha256,
+        models_root=os.environ.get(x1_site_evidence.MODELS_ENV, "").strip(),
+        rtf_model_root=os.environ.get("MULTIDETECT_RTF_MODEL_ROOT", "").strip(),
+    )
 
 
 def bounded_battery_reading(package, snapshot):
@@ -929,6 +1050,9 @@ def run(args, *, post, launch=fly):
         generate_evidence = getattr(args, "generate_live_evidence", False)
         assumed_path = getattr(args, "assumed_sim_bounds", None)
         fw_rtl_path = getattr(args, "fw_rtl_host_manifest", None)
+        mission_first_profile = getattr(args, "mission_first_profile", None)
+        if mission_first_profile is not None and (assumed_path is None or fw_rtl_path is not None):
+            raise ValueError("mission-first requires its pinned ASSUMED_SIM template and image")
         if fw_rtl_path is not None and (
             assumed_path is None or tuple(f.kind for f in faults) not in {("wind_step",), ("target_found",)}
         ):
@@ -937,9 +1061,13 @@ def run(args, *, post, launch=fly):
         corridor_options = {}
         if assumed_path is not None:
             if "assumed_sim_corridor" in read_object(assumed_path):
-                envelope_max_distance, bounds = verified_assumed_corridor(assumed_path)
+                envelope_max_distance, bounds = verified_assumed_corridor(
+                    assumed_path, mission_first_profile=mission_first_profile,
+                )
                 corridor_options = {"assumed_sim_corridor": bounds}
             else:
+                if mission_first_profile is not None:
+                    raise ValueError(CORRIDOR_BINDING_ERROR)
                 envelope_max_distance = verified_assumed_radius(assumed_path)
         if assumed_path is not None and not args.plan_only and (
                 not generate_evidence or not getattr(args, "live_evidence_bounds", None)):
@@ -987,18 +1115,21 @@ def run(args, *, post, launch=fly):
                 world_sha256=site.world_sha256, image=IMAGE,
                 wind_plugin_sha256=hashlib.sha256(plugin.read_bytes()).hexdigest() if plugin is not None else None,
             )
+        if mission_first_profile is not None and (
+            faults or not cadence_s or not generate_evidence
+            or not matches_assumed_corridor_plan(
+                fault=None, scope=record["contingency_scenario"]["motion_scope_sha256"],
+                base_digest=compiled_mission_digest(package, plan),
+            )
+        ):
+            raise ValueError("mission-first requires the pinned dogleg, live evidence and cadence")
         if generate_evidence:
             base_digest = compiled_mission_digest(package, plan)
             bounds_path = getattr(args, "live_evidence_bounds", None)
             bounds = None
-            if bounds_path is not None:
+            if bounds_path is not None and (mission_first_profile is None or args.plan_only):
                 if bounds_path.name.endswith(x1_site_evidence.BOUNDS_SUFFIX):
-                    bounds = x1_site_evidence.verify_site_bounds(
-                        bounds_path, world_path=site.world_sdf, world_sha256=site.world_sha256,
-                        dem_sha256=site.terrain.source_sha256,
-                        models_root=os.environ.get(x1_site_evidence.MODELS_ENV, "").strip(),
-                        rtf_model_root=os.environ.get("MULTIDETECT_RTF_MODEL_ROOT", "").strip(),
-                    )
+                    bounds = _verified_site_bounds(bounds_path, site)
                 else:
                     bounds = read_object(bounds_path)
             provenance = {}
@@ -1008,7 +1139,8 @@ def run(args, *, post, launch=fly):
                 package, bounds, assumed = load_assumed_sim(
                     assumed_path, package=package, site=site, collector_plan=collector_plan, faults=faults,
                     site_bounds=bounds, scope=record["contingency_scenario"]["motion_scope_sha256"],
-                    base_digest=base_digest,
+                    base_digest=base_digest, mission_first_profile=mission_first_profile,
+                    allow_assumed_sim=True, site_bounds_path=bounds_path, plan=plan, steps=steps,
                 )
                 if fw_rtl_path is not None and mission.get("corridor_lowering") is not None:
                     try:
@@ -1058,7 +1190,6 @@ def run(args, *, post, launch=fly):
                     *collector_plan.extra_sim_params,
                     *((key, str(value)) for key, value in assumed["parameters"].items()),
                 ))
-                mission["assumed_sim"] = assumed
                 provenance = {"basis": assumptions.BASIS, "assumed_bounds_sha256": assumed["sha256"]}
                 record["contingency_scenario"]["live_evidence"] = {
                     **provenance, "assumed_bounds_path": str(assumed_path),
@@ -1078,6 +1209,11 @@ def run(args, *, post, launch=fly):
             package = load_mission_package({**package.document, "x1_live_evidence": evidence}, mode="sim",
                                            allow_assumed_sim=assumed_path is not None,
                                            assumed_sim_max_distance_m=envelope_max_distance, **corridor_options)
+            if assumed_path is not None and not args.plan_only:
+                mission["assumed_sim"] = assumed
+                if mission_first_profile is not None:
+                    capability = assumed["mission_first_policy"]
+                    record["contingency_scenario"]["mission_first_profile"] = capability.profile_id
             generated_path = args.output / "mission-package.json"
             write_result(generated_path, package.document)
             record["mission_package_sha256"] = canonical_sha256(package.document)
@@ -1148,6 +1284,8 @@ def main(argv=None, *, shared_post=None):
     parser.add_argument("--generate-live-evidence", action="store_true",
                         help="attach scenario-bound SIM evidence and save the generated package (default: off)")
     parser.add_argument("--assumed-sim-bounds", type=Path, help="Iowa SIM-only assumption template")
+    parser.add_argument(MISSION_FIRST_FLAG, choices=(assumptions.MISSION_FIRST_PROFILE_ID,),
+                        help="use the named mission-first SITL template (default: off)")
     parser.add_argument("--fw-rtl-host-manifest", type=Path,
                         help="opt in to separate reviewed FW RTL SITL image/bounds and sibling .validation.json")
     parser.add_argument("--live-evidence-bounds", type=Path, metavar="JSON",
