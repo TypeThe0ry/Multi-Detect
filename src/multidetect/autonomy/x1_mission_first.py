@@ -7,11 +7,13 @@ never use legacy conservative planning costs as optimistic demand bounds.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
 from math import inf, isfinite, nextafter
 from sys import float_info
+from types import MappingProxyType
 
 
 class Action(str, Enum):
@@ -20,6 +22,9 @@ class Action(str, Enum):
     RETURN = "return"
     HOLD = "loiter"
     LAND_NOW = "land-now"
+
+
+DEFAULT_PREFERENCE = (Action.RETASK, Action.CONTINUE, Action.RETURN, Action.LAND_NOW)
 
 
 class Reachability(str, Enum):
@@ -45,6 +50,7 @@ class Code(str, Enum):
     ENERGY_UNREACHABLE = "mf_proven_unreachable_energy"
     TIME_UNREACHABLE = "mf_proven_unreachable_time"
     IMMEDIATE_LANDING_REQUIRED = "mf_immediate_landing_required"
+    IMMEDIATE_LANDING_REQUIREMENT_UNPROVEN = "mf_immediate_landing_requirement_unproven"
     TERRAIN_COLLISION = "mf_terrain_collision_proven"
     OBSTACLE_COLLISION = "mf_obstacle_collision_proven"
     EMERGENCY_ACTION_UNAVAILABLE = "emergency_action_unavailable"
@@ -53,7 +59,9 @@ class Code(str, Enum):
     CONTROL_INTERLOCK = "mf_control_interlock"
     AUTHORIZATION = "mf_authorization_required"
     ACTION_INTERLOCK = "mf_action_interlock"
+    ACTION_NOT_PREFERRED = "mf_action_not_preferred"
     CONTINUE_NOT_INSTALLED = "mf_continue_not_installed"
+    MISSING_EVIDENCE = "mf_missing_evidence"
     INVALID_EVIDENCE = "mf_invalid_evidence"
     ENERGY_UNKNOWN = "mf_energy_unknown"
     TIME_UNKNOWN = "mf_time_unknown"
@@ -504,3 +512,103 @@ def evaluate(policy: Policy, evidence: Evidence) -> Decision:
 
     ordered = tuple(reason for level in Level for reason in reasons if reason.level is level)
     return Decision(ordered, energy, time, terrain, obstacle, available_wh, available_time, *slacks)
+
+
+@dataclass(frozen=True, slots=True)
+class Selection:
+    """A selected label (or None) and per-candidate screening diagnostics."""
+
+    action: Action | None
+    blocking_reasons: Mapping[Action, tuple[Reason, ...]]
+    decision: Decision | None
+    emergency_unavailable: bool = False
+
+
+_CONTINUE_INTERLOCKS = frozenset({
+    Code.UNBOUND_PROOF, Code.CONTROL_INTERLOCK, Code.AUTHORIZATION,
+    Code.ACTION_INTERLOCK, Code.CONTINUE_NOT_INSTALLED,
+})
+
+
+def select_action(
+    policy: Policy,
+    candidates: Mapping[Action, Evidence],
+    *,
+    preference: Sequence[Action] = DEFAULT_PREFERENCE,
+) -> Selection:
+    """Pure oracle/gate selection: neither authorize nor dispatch anything.
+
+    Pass same-frame, bound candidates, at most one per action. A RETURN must
+    already target the nearest reachable qualified landing site by flyable
+    path (home or alternate); Evidence has no destination or distance.
+    An installed CONTINUE is zero-command, not an assertion of reachability:
+    unknown energy may be tolerated, or bad overall observation quality may
+    leave it as the only passive option. Neither waives HARD or interlocks.
+    The chosen Decision is the unmodified evaluate result, including any
+    tolerated findings. Blocking reasons describe this selector, not executor
+    admission, and an empty tuple means no selector block for that candidate.
+    """
+    if not isinstance(policy, Policy):
+        raise TypeError("an explicit Policy is required")
+    preference = tuple(preference)
+    if any(not isinstance(action, Action) for action in (*preference, *candidates)):
+        raise TypeError("preference and candidate keys must be Action values")
+
+    decisions = {}
+    blockers = {}
+    degraded_continue = False
+    for action in Action:  # Diagnostic order does not depend on input mapping order.
+        if action not in candidates:
+            continue
+        evidence = candidates[action]
+        if evidence.action is not action:
+            blockers[action] = (Reason(Level.KEEP, Code.ACTION_INTERLOCK),)
+            continue
+        decision = decisions[action] = evaluate(policy, evidence)
+        degraded = evidence.quality is not Quality.VERIFIED
+        reasons = tuple(r for r in decision.reasons if r.level in (Level.HARD, Level.KEEP))
+        if action is Action.CONTINUE:
+            degraded_continue = degraded
+            reasons = tuple(
+                r for r in reasons
+                if r.level is Level.HARD or r.code in _CONTINUE_INTERLOCKS
+                or (not degraded and r.code is not Code.ENERGY_UNKNOWN)
+            )
+        elif degraded:
+            code = (Code.MISSING_EVIDENCE if evidence.quality is Quality.MISSING
+                    else Code.INVALID_EVIDENCE)
+            reason = Reason(Level.KEEP, code)
+            if reason not in reasons:
+                reasons += (reason,)
+        blockers[action] = reasons
+
+    def result(action: Action | None, *, unavailable: bool = False) -> Selection:
+        return Selection(action, MappingProxyType(blockers), decisions.get(action), unavailable)
+
+    immediate_required = Reason(Level.HARD, Code.IMMEDIATE_LANDING_REQUIRED)
+    if immediate_required in blockers.get(Action.CONTINUE, ()):
+        for action in blockers:
+            if action is not Action.LAND_NOW and immediate_required not in blockers[action]:
+                blockers[action] = (immediate_required, *blockers[action])
+        if blockers.get(Action.LAND_NOW) == ():
+            return result(Action.LAND_NOW)
+        unavailable = Reason(Level.KEEP, Code.EMERGENCY_ACTION_UNAVAILABLE)
+        reasons = blockers.get(Action.LAND_NOW, ())
+        if unavailable not in reasons:
+            blockers[Action.LAND_NOW] = (*reasons, unavailable)
+        return result(None, unavailable=True)
+
+    landing = decisions.get(Action.LAND_NOW)
+    if landing is not None:
+        emergency = candidates[Action.LAND_NOW].emergency
+        if emergency is None or not _emergency_required(emergency, landing.available_wh):
+            blockers[Action.LAND_NOW] += (
+                Reason(Level.KEEP, Code.IMMEDIATE_LANDING_REQUIREMENT_UNPROVEN),
+            )
+
+    for action in blockers:
+        if action not in preference:
+            blockers[action] += (Reason(Level.KEEP, Code.ACTION_NOT_PREFERRED),)
+    if degraded_continue and blockers.get(Action.CONTINUE) == ():
+        return result(Action.CONTINUE)
+    return result(next((action for action in preference if blockers.get(action) == ()), None))
