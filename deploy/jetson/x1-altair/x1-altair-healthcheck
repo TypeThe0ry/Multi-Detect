@@ -1,0 +1,28 @@
+#!/bin/sh
+# Wait for the local X1 llama-server /health endpoint.
+# Usage: x1-altair-healthcheck [seconds]
+# Reads X1_ALTAIR_HOST / X1_ALTAIR_PORT from the systemd environment file.
+set -eu
+
+host=${X1_ALTAIR_HOST:-127.0.0.1}
+port=${X1_ALTAIR_PORT:-9934}
+timeout_s=${1:-300}
+
+if [ "$timeout_s" -le 0 ] 2>/dev/null; then
+    echo "healthcheck timeout must be positive" >&2
+    exit 2
+fi
+
+elapsed=0
+while [ "$elapsed" -lt "$timeout_s" ]; do
+    if curl --fail --silent --show-error --max-time 2 \
+        "http://${host}:${port}/health" >/dev/null 2>&1; then
+        echo "x1-altair llama-server healthy on ${host}:${port}"
+        exit 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+done
+
+echo "x1-altair llama-server did not become healthy on ${host}:${port} within ${timeout_s}s" >&2
+exit 1
