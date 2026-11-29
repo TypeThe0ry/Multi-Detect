@@ -534,6 +534,7 @@ class CollectorScenario:
         self._seen_admission = None
         self.retask = AirborneRouteSlot()
         self._retask_entry_mode = None
+        self._visible_retask_readback = False
         self._observed_detection_ms = None
         if getattr(motion_evidence, "retask_bounds", None) is not None:
             motion_evidence.stage_retask = self.retask.stage
@@ -548,6 +549,67 @@ class CollectorScenario:
 
     def retask_remaining_at(self, index):
         return self.retask.remaining_at(index)
+
+    def _visible_retask_slot_matches(self, offer, route):
+        from .x1_visible_retask import suffix_sha256
+
+        return (route is not None and route.boundary == offer.boundary
+                and route.revision == self.decision.revision == offer.key[3] + 1
+                and (digest := suffix_sha256(route.steps)) == offer.suffix_sha256
+                and route.scoped_suffix_sha256 == digest
+                and route.steps[0].command == offer.steps[0].command
+                and route.steps[-1].primitive == "vtol_land")
+
+    def record_visible_retask_home(self, land_result):
+        offer = getattr(self.decision, "installed_visible_retask", None)
+        if offer is None:
+            return
+        from .x1_visible_paths import _path_observation
+        from .x1_visible_retask import PRODUCER_ID, _same_generations, final_home_matches
+
+        state = self.reader.latest_control_state()
+        now = time.monotonic_ns()
+
+        def fresh(name):
+            return self._fresh_sample(
+                name, max_age_ms=MOTION_SAMPLE_MAX_AGE_MS, state=state, now_ns=now)
+
+        row = fresh("GLOBAL_POSITION_INT")
+        ext = fresh("EXTENDED_SYS_STATE") or {}
+        heartbeat = fresh("HEARTBEAT") or {}
+        point = self._motion_position(row)
+        live = self.motion_evidence
+        route = self.retask.installed_at(offer.boundary)
+        errors = None
+        if point is not None and row is not None:
+            captured = live.capture_visible_proof(
+                state=state, now_ns=now, boot_ms=self.clock(), point=point,
+                global_boot_ms=row.get("time_boot_ms"), index=self.retask_end - 1)
+            if (captured is not None and captured.capture.scope.verified()
+                    and captured.constants.distance_error_m is not None
+                    and _same_generations(offer.frame_stamp, captured.capture.scope.frame)):
+                frame = replace(self.decision.installed_retask[1], position_ne_amsl=point,
+                                revision=self.decision.revision)
+                observation = _path_observation(
+                    captured.capture, frame, px4_mode(heartbeat.get("custom_mode")))
+                if observation is not None:
+                    errors = observation[1:3]
+        confirmed = (
+            self._visible_retask_readback and self._visible_retask_slot_matches(offer, route)
+            and errors is not None and land_result.get("status") == "landed"
+            and final_home_matches(
+                offer, revision=land_result.get("revision"), suffix_digest=route.scoped_suffix_sha256,
+                landed_state=ext.get("landed_state"), vtol_state=ext.get("vtol_state"),
+                position=point, radius_m=live.pad.radius_m - errors[0],
+                elevation_error_m=live.pad.elevation_error_m - errors[1]))
+        self.record({"message_type": "scenario_visible_pr2d_home", "basis": "ASSUMED_SIM",
+                     "producer_id": PRODUCER_ID, "request_key": offer.key,
+                     "status": "confirmed" if confirmed else "unconfirmed",
+                     "position_ne_amsl": point,
+                     "revision": getattr(route, "revision", None),
+                     "suffix_sha256": getattr(route, "scoped_suffix_sha256", None),
+                     "landed_state": ext.get("landed_state"), "vtol_state": ext.get("vtol_state"),
+                     "receive_monotonic_ns": now})
 
     def check_retask_entry(self, index, *, gimbal_ready):
         """At first dispatch, prove the same suffix from fresh PX4 state or stop."""
@@ -594,9 +656,17 @@ class CollectorScenario:
                                 agl_m=self._home_height_m(state=state), retask_gimbal_ready=gimbal_ready,
                                 position_ok=self._position_ok(samples, state=state), **evidence_fields)
                 executor = self.decision.executor
+                offer = getattr(self.decision, "installed_visible_retask", None)
                 try:
-                    proof = self.motion_evidence.reprove_installed_retask(
-                        decision, frame, self.retask.remaining_at(index))
+                    steps = self.retask.remaining_at(index)
+                    if offer is None:
+                        proof = self.motion_evidence.reprove_installed_retask(
+                            decision, frame, steps)
+                    else:
+                        from .x1_visible_retask import reprove_scoped_dispatch
+
+                        proof = reprove_scoped_dispatch(
+                            self.motion_evidence, decision, frame, offer, steps, custom_mode=mode[1])
                     reason = executor.envelope.veto(
                         decision, frame, proof, executor.package,
                         check_airborne_plan=executor.mission.check_airborne_plan)
@@ -605,7 +675,19 @@ class CollectorScenario:
                 except (ValueError, OSError, RuntimeError):
                     reason = "proof_or_envelope_error"
                 if reason is None:
-                    return
+                    if offer is None:
+                        return
+                    route = self.retask.installed_at(index)
+                    if self._visible_retask_slot_matches(offer, route):
+                        self.record({"message_type": "scenario_visible_pr2d_installed_readback",
+                                     "basis": "ASSUMED_SIM",
+                                     "request_key": offer.key, "revision": route.revision,
+                                     "suffix_sha256": route.scoped_suffix_sha256,
+                                     "active_command": route.steps[0].command.to_dict(),
+                                     "terminal_home_ne_amsl": offer.terminal_home_ne_amsl})
+                        self._visible_retask_readback = True
+                        return
+                    reason = "scoped_retask_install_readback_mismatch"
         self.record({"message_type": "collector_x1_retask_dispatch_blocked", "step_index": index,
                      "revision": self.retask.at(index).revision, "reason": reason,
                      "receive_monotonic_ns": time.monotonic_ns()})
@@ -764,6 +846,7 @@ class CollectorScenario:
         if terrain is not None:
             observations.append(("terrain", terrain, "terrain"))
         retask_enabled = getattr(self.motion_evidence, "retask_bounds", None) is not None
+        scoped_retask = getattr(self.decision, "scoped_retask_task", None)
         detection_ready = any(f.kind == "target_found" for f in self.faults)
         if retask_enabled:
             # Take the one synthetic camera sample at the serial boundary at the
@@ -771,8 +854,13 @@ class CollectorScenario:
             # timeouts still leave the base plan alone. No Gazebo pose or target truth is read.
             position = self._motion_position(self._fresh_sample(
                 "GLOBAL_POSITION_INT", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS, state=state, now_ns=now_ns))
-            detection_ready = (step_boundary and index == 2 and vtol.get("vtol_state") == 4 and position is not None and
-                               math.dist(position[:2], self.motion_evidence.builder.outbound[:2]) <= 28)
+            motion = self.motion_evidence
+            scoped_corridor = motion.corridor if scoped_retask is not None else None
+            detect_index = len(scoped_corridor.legs) + 1 if scoped_corridor is not None else 2
+            edge = (scoped_corridor.legs[-1].end_ne if scoped_corridor is not None
+                    else motion.builder.outbound[:2])
+            detection_ready = (step_boundary and index == detect_index and vtol.get("vtol_state") == 4
+                               and position is not None and math.dist(position[:2], edge) <= 28)
             detection_ready |= self._observed_detection_ms is not None
         perception = self.transport.perception_report(now) if detection_ready else None
         events = (self._new_events(samples, observations, wind, perception=perception)
@@ -830,7 +918,8 @@ class CollectorScenario:
             extra = {"step_boundary": step_boundary} if retask_enabled else {}
             if perception is not None:
                 extra["perception"] = perception
-            if sidecar and getattr(sidecar[0], "visible_proof", None) is not None:
+            if scoped_retask is not None or (
+                    sidecar and getattr(sidecar[0], "visible_proof", None) is not None):
                 # Freeze only on a real ticket, after its exact menu and K exist.
                 motion = self.motion_evidence
                 owner = self.route_gate.owner
@@ -856,6 +945,35 @@ class CollectorScenario:
                         plan_digest=self.decision.plan_digest)
 
                 extra["visible_ticket"] = visible_ticket
+                if scoped_retask is not None:
+                    from .x1_visible_retask import preview_retask
+
+                    def visible_retask(admitted, request, reading, *, offered=None, decision=None):
+                        writer = self.decision.executor.mission.replace_remaining
+                        candidate = preview_retask(
+                            motion, admitted, request, reading, task=scoped_retask,
+                            route_slot=self.retask,
+                            executor_supported=writer == self.retask.replace_remaining,
+                            custom_mode=mode_readback.get("custom_mode") if (
+                                VTOL_STATES.get(mode_vtol.get("vtol_state")) == admitted.vtol_state
+                                and mode_vtol.get("landed_state") == 2) else None,
+                            lifecycle=lifecycle, route_owner=owner,
+                            native_available=self.native is not None,
+                            plan_digest=self.decision.plan_digest, offered=offered)
+                        if decision is None or candidate is None:
+                            return candidate
+                        if (not candidate.resources_reachable()
+                                or candidate.suffix_sha256 != offered.suffix_sha256
+                                or candidate.path.j[1] > offered.path.j[1]
+                                or candidate.path.j[3] > offered.path.j[3]):
+                            return None
+                        proof = candidate.build_motion_proof(motion, decision, admitted)
+                        if not self.retask.stage_scoped(
+                                decision.plan, admitted.revision, candidate):
+                            return None
+                        return proof
+
+                    extra["visible_retask"] = visible_retask
             cadence = {}
             if self.cadence_steps:
                 cadence = {
@@ -871,10 +989,16 @@ class CollectorScenario:
             except MissionFirstAuditError:
                 self.route_gate.claim("mission_first_audit_loss")
                 raise
+            finally:
+                if scoped_retask is not None:
+                    self.retask.prepared = None
             if self.retask.starts_at(index) and self._retask_entry_mode is None:
                 self._retask_entry_mode = base_mode, heartbeat.get("custom_mode"), vtol.get("landed_state")
             self._after_decision()
-            if (_boundary_waits and step_boundary and index == 2 and perception is not None and event_current
+            candidate = self.decision.pending_retask if scoped_retask is not None else None
+            if (_boundary_waits and step_boundary and (
+                    index == 2 or (candidate is not None and candidate.boundary == index))
+                    and perception is not None and event_current
                     and retask_enabled and self.retask_end is None and self.decision.future is not None
                     and frame.px4_failsafe is False and frame.armed_in_air is True):
                 # A fast reply may be scheduled here. Budget one turn to drain a

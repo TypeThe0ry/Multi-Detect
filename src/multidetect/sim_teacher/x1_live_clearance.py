@@ -1141,12 +1141,12 @@ class LiveContinueEvidence:
         proof = self.builder.build(decision, frame, sweep, retask_anchors=anchors, installed_continue=True)
         return _replace_proof(proof, basis=self.basis, plan_revision=route.revision, plan_sha256=route.plan_sha256)
 
-    def _retask_proof(self, decision, frame, *, installed_steps=None):
-        closed = _replace_proof(self.builder.build(decision, frame, None), basis=self.basis)
+    def retask_sweep(self, decision, frame, *, installed_steps=None, limits=None):
+        """Compile and bind a sweep without writing the route slot."""
         index, start = frame.active_motion_index, frame.position_ne_amsl
         if (self.basis != "ASSUMED_SIM" or frame.retask_boundary is not True or frame.revision != 1
                 or not self._entered(("retask", index), start) or self.stage_retask is None):
-            return closed
+            return None
         profile = self.builder.profile
         if self.corridor is not None:
             n = len(self.corridor.legs)
@@ -1155,15 +1155,15 @@ class LiveContinueEvidence:
                     or X1AirbornePlanAdapter.check_airborne_plan(
                         decision.plan, frame, package=self.builder.package) is not None
                     or (frame.vtol_state == "fw" and not self._airspeed_ok(frame, *bound.airspeed))):
-                return closed
+                return None
         else:
             if X1AirbornePlanAdapter.check_airborne_plan(decision.plan, frame) is not None:
-                return closed
+                return None
             bound = self.suffixes[index]
             if frame.vtol_state == "fw" and (index != 2 or not self._airspeed_ok(frame, *bound.airspeed)):
-                return closed
+                return None
             if frame.vtol_state == "mc" and index != 3:
-                return closed
+                return None
         self.builder.package.validate_plan(decision.plan)
         finding = frame.retask_finding_ne
         error = frame.retask_finding_error_m
@@ -1173,7 +1173,8 @@ class LiveContinueEvidence:
             try:
                 steps = lower_airborne_suffix(
                     self.builder.package, decision.plan, frame, terrain=self.terrain,
-                    profile=profile, limits=self.retask_bounds, finding=finding)
+                    profile=profile, limits=self.retask_bounds if limits is None else limits,
+                    finding=finding)
             except X1PlanError:
                 raise
             except ValueError as exc:
@@ -1190,11 +1191,18 @@ class LiveContinueEvidence:
         low, high = bound.airspeed
         sweep = self._sweep(decision, frame, legs, bound, low=low, high=high, pad=self.pad,
                             failure_revalidation_enforced=True)
+        return sweep, anchors, tuple(steps), error if finding is not None else None
+
+    def _retask_proof(self, decision, frame, *, installed_steps=None):
+        preview = self.retask_sweep(decision, frame, installed_steps=installed_steps)
+        if preview is None:
+            return _replace_proof(self.builder.build(decision, frame, None), basis=self.basis)
+        sweep, anchors, steps, error = preview
         proof = self.builder.build(decision, frame, sweep, retask_anchors=anchors)
         if installed_steps is None:
             self.stage_retask(decision.plan, decision.revision, steps,
                               plan_sha256=canonical_sha256(decision.params["plan"]),
-                              finding_error_m=error if finding is not None else None)
+                              finding_error_m=error)
         return _replace_proof(proof, basis=self.basis)
 
     def _airborne_legs(self, start, steps, finding_ids, error, *, active=False, frame=None):

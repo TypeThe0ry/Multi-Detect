@@ -9943,6 +9943,8 @@ def run_episode(
                 _progress("landing_skipped", reason=exc.reason)
             if land_result.get("end_reason") in _EPISODE_RESOURCE_STOP_REASONS:
                 recorder.meta["end_reason"] = land_result["end_reason"]
+            if x1_scenario is not None:
+                x1_scenario.record_visible_retask_home(land_result)
             land_result["flight_state"] = _flight_state_snapshot(mav_reader.state)
             landing_stamp_ns = _pose_sim_stamp_ns(mav_reader.state)
             recorder.record_mavlink({"message_type": "collector_landing_complete", **land_result,

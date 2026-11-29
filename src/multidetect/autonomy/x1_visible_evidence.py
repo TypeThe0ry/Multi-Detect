@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from math import inf, nextafter
 from re import fullmatch
@@ -11,8 +11,6 @@ from sys import float_info
 from typing import TYPE_CHECKING
 
 from .x1_contingency_state import GROUPS, require_token
-from .x1_request_wire import negotiate_x1_wire_version
-from .x1_visible_battery import BASIS, battery_from_visible_wh
 from .x1_mission_first import (
     Action,
     Battery,
@@ -26,6 +24,9 @@ from .x1_mission_first import (
     Quality,
     Resources,
 )
+from .x1_request_wire import negotiate_x1_wire_version
+from .x1_retask_menu import project_retask_resources
+from .x1_visible_battery import BASIS, battery_from_visible_wh
 
 if TYPE_CHECKING:
     from .airframe_profile import AirframeProfile
@@ -369,6 +370,15 @@ def evidence_from_request(
             emergency=emergency,
             quality=Quality.VERIFIED if complete else Quality.MISSING,
         )
+    if v2 and scoped and "retask_menu" in request:
+        retask = candidates[Action.RETASK]
+        projected = project_retask_resources(
+            retask.resources, request, capacity_wh=constants.battery_capacity_wh
+        )
+        if projected is not None:
+            # Replay can reproduce physical resource comparisons. It cannot
+            # certify the runtime slot, tool source or first-command readback.
+            candidates[Action.RETASK] = replace(retask, resources=projected)
     return candidates
 
 
