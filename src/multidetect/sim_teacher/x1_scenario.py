@@ -1054,8 +1054,8 @@ class CollectorScenario:
             clock_quality = (Quality.VERIFIED if clock_valid else Quality.MISSING
                              if (local_boot is None and state.get("LOCAL_POSITION_NED") is None)
                              or boot_ms is None else Quality.INVALID)
-            battery_quality = (Quality.VERIFIED if battery is not None else Quality.MISSING
-                               if state.get("BATTERY_STATUS") is None else Quality.INVALID)
+            # A stale or absent sample is an unknown reading, not corrupt evidence.
+            battery_quality = Quality.VERIFIED if battery is not None else Quality.MISSING
         if self.motion_evidence.assumed_sim is not None:
             # BATTERY_STATUS has no source time; the reader stamps it with its wire clock.
             wire_boot = state.vehicle_time_boot_ms
@@ -1070,9 +1070,8 @@ class CollectorScenario:
         sidecar = ()
         if include_mission_first:
             if battery is None and battery_quality is Quality.VERIFIED:
-                battery_quality = (Quality.INVALID if clock_quality is Quality.INVALID
-                                   else Quality.MISSING if wire_boot is None or stamp is None
-                                   or clock_quality is Quality.MISSING else Quality.INVALID)
+                # Too old or out of order is unknown; only an invalid clock invalidates it.
+                battery_quality = (Quality.INVALID if clock_quality is Quality.INVALID else Quality.MISSING)
             sidecar = (self.motion_evidence.mission_first_inputs(
                 battery, battery_quality=battery_quality, clock_quality=clock_quality,
                 boot_ms=max(local_boot, boot_ms) if clock_valid else None),)
