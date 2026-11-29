@@ -1,4 +1,4 @@
-"""Produce host-only PR2b previews from the admitted C1 frame and ticket."""
+"""Produce host-only recovery previews from the admitted C1 frame and ticket."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from multidetect.autonomy.x1_mission_first import Clearance, Quality, _terrain
 from multidetect.autonomy.x1_motion_proof import LandingPad, SweptLeg
 from multidetect.autonomy.x1_visible_battery import _scalar
 from multidetect.autonomy.x1_visible_calibration import BASIS, _digest
+from multidetect.autonomy.x1_visible_flight import FlightPreview, preview_flight
 from multidetect.autonomy.x1_visible_recovery import (
     AlternateLandingPreview,
     JMask,
@@ -518,4 +519,20 @@ def ticket_preview(
                 gaps.append((action, "immediate_contact_or_clearance_unproven"))
         else:
             gaps.append((action, "phase_entry_installation_or_native_envelope_unproven"))
-    return RecoveryPreview(key, installed_sha, clock, tuple(paths), tuple(gaps), alternates)
+    result = RecoveryPreview(key, installed_sha, clock, tuple(paths), tuple(gaps), alternates)
+    if live._visible_dynamics_sha256 is None:
+        return result
+    if terminal or not captured.clock_continuous:
+        return replace(result, flight=FlightPreview("noncurrent_control_or_clock"))
+    fields = result.recovery()
+    flight = preview_flight(
+        scope.frame,
+        capture.flight,
+        registered_dynamics=live._visible_dynamics_sha256,
+        installed_suffix=installed_sha,
+        mode=frame.vtol_state,
+        battery=captured.battery_proof.battery,
+        n=fields.get("n"),
+        l_rows=fields.get("l", []),
+    )
+    return replace(result, flight=flight)

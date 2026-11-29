@@ -14,6 +14,7 @@ from .x1_visible_calibration import FrameStamp, _digest
 
 if TYPE_CHECKING:
     from .x1_motion_proof import SweptLeg
+    from .x1_visible_flight import FlightPreview
 
 PRODUCER_ID = "x1-visible-c1-pr2b/v1"
 CLOCK_SOURCES = frozenset(
@@ -218,6 +219,7 @@ class RecoveryPreview:
     paths: tuple[PathPreview, ...]
     gaps: tuple[tuple[str, str], ...]
     alternates: tuple[AlternateLandingPreview, ...] = ()
+    flight: FlightPreview | None = None
 
     def recovery(self):
         paths = {path.action: path for path in self.paths}
@@ -231,4 +233,6 @@ class RecoveryPreview:
             fields["l"] = [[0, *path.distance_m, *path.j]]
         if "land-now" in paths and paths["land-now"].j[-1] & JMask.IMMEDIATE:
             fields["n"] = [0, *paths["land-now"].j]
+        if self.flight is not None and self.flight.u is not None:
+            fields["u"] = list(self.flight.u)
         return fields

@@ -24,6 +24,7 @@ from .x1_visible_battery import BASIS, _round_float, _scalar, battery_from_visib
 if TYPE_CHECKING:
     from .mission_package import MissionPackage
     from .x1_visible_evidence import VisiblePackageConstants
+    from .x1_visible_flight import FlightReadback
     from .x1_visible_recovery import ClockReadback, PathReadback
 
 DISCLAIMER = "ASSUMED_SIM，换真机必须实测"
@@ -486,6 +487,7 @@ class VisibleFrameCapture:
     raw_battery: RawBatterySample | None
     clock: ClockReadback | None = None
     path: PathReadback | None = None
+    flight: FlightReadback | None = None
 
 
 @dataclass(frozen=True, slots=True)

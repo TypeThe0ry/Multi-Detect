@@ -358,12 +358,22 @@ class DecisionTick:
                 from multidetect.autonomy.x1_visible_recovery import PRODUCER_ID
 
                 capture = visible_proof.capture
+                path_ledger = asdict(preview)
+                flight_ledger = path_ledger.pop("flight")
+                recovery = preview.recovery()
                 self.record({"message_type": "scenario_visible_pr2b", "basis": "ASSUMED_SIM",
                              "scope": "SITL-only", "producer_id": PRODUCER_ID, "confidence": "T+D",
                              "frame_id": capture.scope.frame.frame_id,
                              "clock_readback_sha256": getattr(capture.clock, "audit_sha256", None),
                              "path_readback_sha256": getattr(capture.path, "source_sha256", None),
-                             "recovery_preview": preview.recovery(), **asdict(preview)})
+                             "recovery_preview": {k: v for k, v in recovery.items() if k != "u"},
+                             **path_ledger})
+                if flight_ledger is not None:
+                    self.record({"message_type": "scenario_visible_pr2c", "request_key": key,
+                                 "frame_id": capture.scope.frame.frame_id,
+                                 "installed_suffix_sha256": preview.installed_suffix_sha256,
+                                 "confidence": "T+D", "assumptions": "真机必须重新实测",
+                                 **flight_ledger})
         if self.audit is not None:
             _emit_audit(self.audit, kind="request_opened", request_id=request["request_id"], request=request)
         if event_due:

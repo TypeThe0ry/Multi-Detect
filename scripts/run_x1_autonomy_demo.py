@@ -763,7 +763,8 @@ def make_scenario(args, mission, steps, record):
                 if mission.get("visible_proof_provider") is not None:
                     corridor_options.update(visible_provider=mission["visible_proof_provider"],
                                             mission_first_capability=capability,
-                                            visible_site_bounds=mission.get("visible_site_bounds"))
+                                            visible_site_bounds=mission.get("visible_site_bounds"),
+                                            visible_dynamics_sha256=mission.get("visible_dynamics_sha256"))
             motion_evidence = LiveContinueEvidence(package, profile, mission["terrain"], steps,
                                                    scope=scope, assumed_sim=assumed, **corridor_options)
 
