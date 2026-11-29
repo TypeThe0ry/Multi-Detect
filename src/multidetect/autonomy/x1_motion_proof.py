@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+from fractions import Fraction
 
 from multidetect.terrain_dem import LocalDemGrid
 
@@ -12,6 +13,10 @@ from .airframe_profile import AirframeProfile
 from .mission_package import MissionPackage, effective_no_fly_radius
 from .x1_contingency_executor import Decision, MotionProof, RuntimeFrame, X1AirbornePlanAdapter
 from .x1_corridor import CORRIDOR_TUBE_HALF_WIDTH_M, X1CorridorLowering, slice_leg
+from .x1_mission_first import (
+    Action, Battery, Bounds, Clearance, Emergency, Environment, Evidence, HardClock,
+    Quality, Resources, TerrainSlice, _rounded,
+)
 from .x1_mission import (
     AGL_MAX_M, AGL_MIN_M, FW_PASS_CROSS_M, FW_PASS_MAX_STEP_M, FW_PASS_OUTWARD_M,
     POSITION_MARGIN_M, X1MissionStep, X1PlanError, _terrain_bounds,
@@ -21,6 +26,52 @@ Point = tuple[float, float, float]  # DEM-local north/east and metres AMSL, neve
 Box = tuple[float, float, float, float, float, float]  # N min/max, E min/max, AMSL min/max.
 _PHASES = frozenset({"mc", "fw", "transition", "landing"})
 _ANCHOR_TOL_M = 0.01  # Numeric agreement of lowered endpoints, not a tracking allowance.
+
+
+@dataclass(frozen=True, slots=True)
+class MotionInputs:
+    """Same-frame host resource observations; never inferred from the old veto fields."""
+
+    battery: Battery | None = None
+    hard_clock: HardClock | None = None
+    plan_remaining_s: Bounds | None = None
+    quality: Quality = Quality.VERIFIED
+
+
+@dataclass(frozen=True, slots=True)
+class MissionFirstFrame(RuntimeFrame):
+    mission_first_inputs: MotionInputs | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SweepEvidence:
+    """Optional certificates from the trusted producer of this exact sweep.
+
+    Bounds concern the complete candidate, not one segment or the reservation.
+    Obstacle collision requires unavoidable occupied space, not box overlap.
+    Emergency evidence must cover the alternatives, including glide and recovery.
+    """
+
+    demand_wh: Bounds | None = None
+    duration_s: Bounds | None = None
+    obstacle_collision_proven: bool = False
+    emergency: Emergency | None = None
+
+
+class LiveMotionProof(MotionProof):
+    """Opt-in proof with an in-memory sidecar excluded from dataclass serialization."""
+
+    __slots__ = ("mission_first",)
+    mission_first: Evidence | None
+
+    @classmethod
+    def with_evidence(cls, proof: MotionProof, evidence: Evidence | None):
+        result = cls(**{field.name: getattr(proof, field.name) for field in fields(MotionProof)})
+        object.__setattr__(result, "mission_first", evidence)
+        return result
+
+    def with_legacy_fields(self, **changes):
+        return self.with_evidence(replace(self, **changes), self.mission_first)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +137,7 @@ class ExecutionSweep:
     hold_revalidation_enforced: bool = False
     # On an off-nominal FW work edge, no second path may execute under this proof.
     failure_revalidation_enforced: bool = False
+    mission_first: SweepEvidence | None = None
 
 
 def _number(value, minimum=-100_000.0, maximum=1e6):
@@ -626,6 +678,15 @@ class X1MotionProofBuilder:
         return (box[5] - self.home_z <= self.area["max_altitude_m"]
                 and (leg.phase == "landing" or box[4] - self.home_z >= self.area["min_altitude_m"]))
 
+    def _pad_contains_contact(self, leg, box, pad, final_end, dem_low, dem_high):
+        return (isinstance(pad, LandingPad) and _point(pad.point) and _number(pad.radius_m, 0.001)
+                and _number(pad.elevation_error_m, self.terrain_error_m) and _same(final_end, pad.point)
+                and all(math.dist(corner, pad.point[:2]) <= pad.radius_m for corner in _corners(box))
+                and pad.point[2] - pad.elevation_error_m <= dem_low
+                and dem_high <= pad.point[2] + pad.elevation_error_m
+                and leg.start[2] >= leg.end[2]
+                and box[4] >= pad.point[2] - pad.elevation_error_m)
+
     def _terrain_clearance(self, legs, boxes, pad, *, all_airborne=False):
         margins, transition_agl = [], []
         landed = False
@@ -636,13 +697,7 @@ class X1MotionProofBuilder:
             if leg.phase == "landing":
                 # Check the entire touchdown footprint. The surveyed disk is
                 # the only volume in which contact with the surface is allowed.
-                if not (isinstance(pad, LandingPad) and _point(pad.point) and _number(pad.radius_m, 0.001)
-                        and _number(pad.elevation_error_m, error) and _same(legs[-1].end, pad.point)
-                        and all(math.dist(corner, pad.point[:2]) <= pad.radius_m for corner in _corners(box))
-                        and pad.point[2] - pad.elevation_error_m <= low - error
-                        and high + error <= pad.point[2] + pad.elevation_error_m
-                        and leg.start[2] >= leg.end[2]
-                        and box[4] >= pad.point[2] - pad.elevation_error_m):
+                if not self._pad_contains_contact(leg, box, pad, legs[-1].end, low - error, high + error):
                     return None, None, False
                 if index < len(legs) - 1:
                     if agl <= 0:  # Only the last segment may enter the surveyed contact region.
@@ -660,6 +715,119 @@ class X1MotionProofBuilder:
                 transition_agl.append(agl)
         return min(margins, default=0.0), min(transition_agl, default=None), landed
 
+    def _mission_terrain(self, legs, boxes, pad, conflict, turn_count, *, all_airborne):
+        slices, soft_margins = [], []
+        complete, landing = True, False
+        error = self.terrain_error_m
+        invalid = conflict is True or (error is not None and not _number(error, 0.0))
+        dem_available = not invalid and error is not None
+        check_agl = any(leg.phase in {"fw", "transition"} or
+                        (all_airborne and leg.phase != "landing") for leg in legs)
+        for i, (leg, box) in enumerate(zip(legs, boxes, strict=True)):
+            altitude = Bounds(box[4], box[5])
+            section = TerrainSlice(altitude, Bounds(None, None), unavoidable=i >= turn_count)
+            if dem_available:
+                try:
+                    lo, hi = _terrain_bounds(self.terrain, box[:4])
+                    if not (_number(lo) and _number(hi) and lo <= hi):
+                        raise ValueError("invalid DEM interval")
+                except X1PlanError as exc:
+                    invalid |= exc.code != "DEM_COVERAGE"
+                except (ValueError, OSError, RuntimeError):
+                    invalid = True
+                else:
+                    dem = Bounds(_rounded(Fraction(lo) - Fraction(error), -math.inf),
+                                 _rounded(Fraction(hi) + Fraction(error), math.inf))
+                    if leg.phase != "landing" and (all_airborne or leg.phase in {"fw", "transition"}):
+                        soft_margins.append(min(box[4] - dem.upper - AGL_MIN_M,
+                                                AGL_MAX_M - (box[5] - dem.lower)))
+                    if leg.phase == "landing" and i == len(legs) - 1:
+                        # The entire terminal footprint must be surveyed and its
+                        # entry must be in the air. Earlier slices never get the exception.
+                        landing = (self._pad_contains_contact(leg, box, pad, leg.end, dem.lower, dem.upper)
+                                   and leg.start[2] > leg.end[2]
+                                   and leg.start[2] - leg.padding_alt_m > dem.upper)
+                    section = TerrainSlice(altitude, dem, i >= turn_count, landing)
+            complete &= section.dem_m.lower is not None
+            slices.append(section)
+        # A known negative margin is useful even when another section is missing.
+        soft_margin = min(soft_margins, default=None)
+        if not complete and (soft_margin is None or soft_margin >= 0):
+            soft_margin = None
+        return slices, complete, invalid, landing, check_agl, soft_margin
+
+    def _mission_evidence(self, decision, frame, sweep, legs, hazard_legs, hazard_boxes,
+                          *, all_airborne, installed_continue, margins, bad_obstacles):
+        inputs = frame.mission_first_inputs
+        certificate = sweep.mission_first if isinstance(sweep.mission_first, SweepEvidence) else SweepEvidence()
+        invalid = (bad_obstacles or inputs.quality is Quality.INVALID
+                   or sweep.mission_first is not None and not isinstance(sweep.mission_first, SweepEvidence)
+                   or type(certificate.obstacle_collision_proven) is not bool)
+        slices, complete, bad_dem, landed, check_agl, agl = self._mission_terrain(
+            hazard_legs, hazard_boxes, sweep.landing_pad, frame.terrain_conflict,
+            len(hazard_legs) - len(legs), all_airborne=all_airborne)
+        obstacle = Clearance.UNKNOWN
+        if certificate.obstacle_collision_proven is True:
+            obstacle = Clearance.COLLISION
+        elif margins is not None:
+            invalid |= any(margin is not None and not _number(margin) for margin in margins)
+            if all(_number(margin, 0.0) for margin in margins):
+                obstacle = Clearance.CLEAR
+        # Peak powers and pessimistic durations provide upper bounds only. A
+        # residence or revalidation horizon alone does not bound touchdown cost.
+        energy_upper = time_upper = None
+        if legs[-1].phase == "landing":
+            energy_upper = _rounded(self._required_energy(legs, exact=True), math.inf)
+            time_upper = _rounded(sum(Fraction(leg.duration_s) for leg in legs), math.inf)
+
+        def bounds(supplied, upper):
+            nonlocal invalid
+            if supplied is None:
+                return Bounds(0.0 if upper is not None else None, upper)
+            if not isinstance(supplied, Bounds):
+                invalid = True
+                return Bounds(0.0 if upper is not None else None, upper)
+            # The legacy estimate does not replace an explicit interval.
+            return supplied
+
+        budget = self.package.document["budget"]
+        action = Action(decision.action)
+        resources = Resources(bounds(certificate.demand_wh, energy_upper),
+                              bounds(certificate.duration_s, time_upper),
+                              battery=inputs.battery, hard_clock=inputs.hard_clock,
+                              energy_reserve_wh=(0.0 if action is Action.LAND_NOW else max(
+                                  budget["reserve_energy_wh"], self.profile.endurance.reserve_fraction
+                                  * self.profile.endurance.battery_wh)),
+                              time_reserve_s=0.0 if action in {Action.RETURN, Action.LAND_NOW} else budget["reserve_time_s"],
+                              plan_remaining_s=inputs.plan_remaining_s)
+        emergency = certificate.emergency
+        if emergency is not None and not isinstance(emergency, Emergency):
+            invalid, emergency = True, None
+        environment = Environment(tuple(slices), complete, obstacle, landed, check_agl, agl)
+        return Evidence(action, resources, environment, proof_bound=True,
+                        installed_continue=(action is Action.CONTINUE and
+                                            (installed_continue or frame.installed_plan_sha256 is None)),
+                        emergency=emergency, quality=Quality.INVALID if invalid or bad_dem else Quality.VERIFIED)
+
+    def _required_energy(self, legs, *, exact=False):
+        power = self.profile.endurance
+        required_wh = Fraction(0) if exact else 0.0
+
+        def cost(watts, seconds):
+            return Fraction(watts) * Fraction(seconds) / 3600 if exact else watts * seconds / 3600
+
+        for group in _phase_groups(legs):
+            phase = group[0].phase
+            if phase == "transition":
+                required_wh += max(Fraction(power.transition_energy_wh) if exact else power.transition_energy_wh, sum(
+                    cost(max(x.peak_power_w, power.climb_power_w), x.duration_s) for x in group
+                ))
+            else:
+                watt = (max(power.cruise_power_w, power.loiter_power_w) if phase == "fw"
+                        else max(power.climb_power_w, power.hover_power_w, power.descent_power_w))
+                required_wh += sum(cost(max(x.peak_power_w, watt), x.duration_s) for x in group)
+        return Fraction(required_wh) if exact else required_wh
+
     def build(self, decision: Decision, frame: RuntimeFrame, sweep: ExecutionSweep | None,
               *, retask_anchors=None, installed_continue=False, native_fw_rtl=False) -> MotionProof:
         closed = MotionProof(
@@ -669,6 +837,9 @@ class X1MotionProofBuilder:
             max_descent_mps=None, max_acceleration_mps2=None, max_angular_rate_dps=None,
             required_time_s=None, available_time_s=None,
         )
+        collect = isinstance(frame, MissionFirstFrame) and frame.mission_first_inputs is not None
+        if collect:
+            closed = LiveMotionProof.with_evidence(closed, None)
         if (not isinstance(sweep, ExecutionSweep) or type(frame.frame_id) is not int or type(sweep.frame_id) is not int
                 or sweep.frame_id != frame.frame_id or sweep.decision_digest != decision.digest
                 or frame.position_ok is not True or frame.px4_failsafe is not False or frame.armed_in_air is not True
@@ -726,36 +897,47 @@ class X1MotionProofBuilder:
             else:
                 hazard_legs, hazard_boxes = legs, boxes
             fence = all(self._fence_clear(leg, box) for leg, box in zip(hazard_legs, hazard_boxes, strict=True))
+        except (ValueError, OSError, RuntimeError):
+            return closed
+        all_airborne = (retask_anchors is not None or native_fw_rtl
+                        or (self._corridor is not None and decision.action == "loiter" and frame.vtol_state == "fw"))
+        margins = None
+        legacy_failed = bad_obstacles = False
+        checking_obstacles = False
+        try:
             terrain, transition, landed = None, None, False
             if _number(self.terrain_error_m, 0.0) and frame.terrain_conflict is not True:
                 terrain, transition, landed = self._terrain_clearance(
                     hazard_legs, hazard_boxes, sweep.landing_pad,
-                    all_airborne=(retask_anchors is not None or native_fw_rtl
-                                  or (self._corridor is not None and decision.action == "loiter"
-                                      and frame.vtol_state == "fw")))
+                    all_airborne=all_airborne)
             obstacle = None
             if self.obstacle_clearance is not None:
+                checking_obstacles = True
                 margins = tuple(self.obstacle_clearance(box) for box in hazard_boxes)
                 if all(_number(margin) for margin in margins):
                     obstacle = min(margins)
         except (ValueError, OSError, RuntimeError):
-            return closed
+            if not collect:
+                return closed
+            legacy_failed, bad_obstacles = True, checking_obstacles
+        if collect and legacy_failed and not bad_obstacles and self.obstacle_clearance is not None:
+            # Legacy terrain may short-circuit before the independent obstacle scan.
+            try:
+                margins = tuple(self.obstacle_clearance(box) for box in hazard_boxes)
+            except (ValueError, OSError, RuntimeError):
+                bad_obstacles = True
+        sidecar = None
+        if collect:
+            sidecar = self._mission_evidence(
+                decision, frame, sweep, legs, hazard_legs, hazard_boxes,
+                all_airborne=all_airborne, installed_continue=installed_continue,
+                margins=margins, bad_obstacles=bad_obstacles)
+            if legacy_failed:
+                return LiveMotionProof.with_evidence(closed, sidecar)
 
-        power = self.profile.endurance
-        required_wh = 0.0
-        for group in _phase_groups(legs):
-            phase = group[0].phase
-            if phase == "transition":
-                required_wh += max(power.transition_energy_wh, sum(
-                    max(x.peak_power_w, power.climb_power_w) * x.duration_s / 3600 for x in group
-                ))
-            else:
-                watt = (max(power.cruise_power_w, power.loiter_power_w) if phase == "fw"
-                        else max(power.climb_power_w, power.hover_power_w, power.descent_power_w))
-                required_wh += sum(max(x.peak_power_w, watt) * x.duration_s / 3600 for x in group)
-        return replace(
+        proof = replace(
             closed, geofence_clear=fence, obstacle_margin_m=obstacle, terrain_margin_m=terrain,
-            required_energy_wh=required_wh,
+            required_energy_wh=self._required_energy(legs),
             available_energy_wh=_nonnegative(frame.remaining_energy_wh),
             min_airspeed_mps=_nonnegative(sweep.min_airspeed_mps), max_airspeed_mps=_nonnegative(sweep.max_airspeed_mps),
             max_bank_deg=_nonnegative(sweep.max_bank_deg), max_climb_mps=_nonnegative(sweep.max_climb_mps),
@@ -765,3 +947,4 @@ class X1MotionProofBuilder:
             available_time_s=_nonnegative(frame.remaining_time_s),
             landing_site_clear=landed, min_transition_agl_m=transition,
         )
+        return LiveMotionProof.with_evidence(proof, sidecar) if collect else proof

@@ -16,6 +16,8 @@ from threading import Event, Lock, Thread
 from multidetect.autonomy.serialization import canonical_sha256
 from multidetect.autonomy.x1_contingency_replay import Fault, load_faults
 from multidetect.autonomy.x1_mission import X1PlanError
+from multidetect.autonomy.x1_mission_first import Quality
+from multidetect.autonomy.x1_motion_proof import MissionFirstFrame
 from multidetect.autonomy.x1_wind_estimate import WindEstimator, WindReading
 from multidetect.px4_mission import PX4_AUTOPILOT_COMPONENT_ID
 
@@ -576,16 +578,21 @@ class CollectorScenario:
                                     if (row := self._fresh_sample(name, state=state, now_ns=now_ns)) is not None}
                     estimated = self.wind_estimator.update(wind_samples, now_ns=now_ns)
                     wind = WindReading.from_wind_cov(wind_samples.get("WIND_COV", {}), now_ns) or estimated
-                    point, energy, remaining_time = self._motion_data(
-                        index, boot_ms, state, now_ns=now_ns, corridor_wind=wind)
+                    evidence_options = {"include_mission_first": True} if isinstance(admitted, MissionFirstFrame) else {}
+                    point, energy, remaining_time, *sidecar = self._motion_data(
+                        index, boot_ms, state, now_ns=now_ns, corridor_wind=wind, **evidence_options)
                 else:
                     point, energy, remaining_time = self._motion_data(index, boot_ms, state)
                     now_ns = time.monotonic_ns()
+                    sidecar = []
+                # A replaced frame must never inherit another fix's battery or clock evidence.
+                evidence_fields = ({"mission_first_inputs": next(iter(sidecar), None)}
+                                   if isinstance(admitted, MissionFirstFrame) else {})
                 frame = replace(admitted, frame_id=now_ns, t_ms=now_ns // 1_000_000,
                                 position_ne_amsl=point, remaining_energy_wh=energy,
                                 remaining_time_s=remaining_time, airspeed_mps=self._airspeed_mps(samples),
                                 agl_m=self._home_height_m(state=state), retask_gimbal_ready=gimbal_ready,
-                                position_ok=self._position_ok(samples, state=state))
+                                position_ok=self._position_ok(samples, state=state), **evidence_fields)
                 executor = self.decision.executor
                 try:
                     proof = self.motion_evidence.reprove_installed_retask(
@@ -781,8 +788,10 @@ class CollectorScenario:
             wind_kwargs = ({"corridor_wind": wind}
                            if getattr(self.motion_evidence, "corridor", None) is not None else {})
             hold_is_current = self._hold_events(now, events)
-            point, remaining_energy_wh, remaining_time_s = self._motion_data(
-                motion_index, boot_ms, state, now_ns=now_ns, **evidence_kwargs, **wind_kwargs)
+            mission_first = getattr(self.motion_evidence, "mission_first_enabled", False)
+            input_options = {"include_mission_first": True} if mission_first else {}
+            point, remaining_energy_wh, remaining_time_s, *sidecar = self._motion_data(
+                motion_index, boot_ms, state, now_ns=now_ns, **evidence_kwargs, **wind_kwargs, **input_options)
             vtol_state = VTOL_STATES.get(vtol.get("vtol_state"))
             hold_kwargs = {**evidence_kwargs, "point": point} if installed_key is not None else {}
             holds = (self.motion_evidence.hold_sites(motion_index, vtol_state, **hold_kwargs)
@@ -792,7 +801,8 @@ class CollectorScenario:
             finding = None
             if estimate is not None and self.terrain is not None:
                 finding = self.terrain.local_from_wgs84(estimate["lat_deg"], estimate["lon_deg"])
-            frame = RuntimeFrame(
+            frame_type = MissionFirstFrame if mission_first else RuntimeFrame
+            frame = frame_type(
                 frame_id=now_ns, t_ms=now, mission_id=self.decision.mission_id,
                 revision=self.decision.revision, event_id=0,
                 px4_failsafe=True if sys_status in {5, 6, 8} else False if sys_status == 4 else None,
@@ -810,6 +820,7 @@ class CollectorScenario:
                 retask_gimbal_ready=retask_gimbal_ready,
                 installed_plan_sha256=installed_sha,
                 native_hold_active=hold_is_current,
+                **({"mission_first_inputs": sidecar[0]} if mission_first else {}),
             )
             event_current = hold_is_current or (
                 timeline is not None and self.last_event_index is not None and boot_ms is not None
@@ -987,13 +998,14 @@ class CollectorScenario:
             return None, sha, None
         return index, sha, ("installed-continue", route.revision, sha, index)
 
-    def _motion_data(self, index, boot_ms, state, *, now_ns=None, installed_key=None, corridor_wind=None):
+    def _motion_data(self, index, boot_ms, state, *, now_ns=None, installed_key=None, corridor_wind=None,
+                     include_mission_first=False):
         """Read motion evidence from the same trusted snapshot used for this tick."""
         age = MOTION_SAMPLE_MAX_AGE_MS
         global_position = self._fresh_sample("GLOBAL_POSITION_INT", max_age_ms=age, state=state, now_ns=now_ns)
         point = self._motion_position(global_position)
         if self.motion_evidence is None:
-            return point, None, None
+            return (point, None, None, None) if include_mission_first else (point, None, None)
         local = self._fresh_sample("LOCAL_POSITION_NED", max_age_ms=age, state=state, now_ns=now_ns)
         local_boot = (local or {}).get("time_boot_ms")
         global_boot = (global_position or {}).get("time_boot_ms")
@@ -1029,6 +1041,13 @@ class CollectorScenario:
         else:
             point = None
         battery = self._fresh_sample("BATTERY_STATUS", max_age_ms=age, state=state, now_ns=now_ns)
+        if include_mission_first:
+            wire_boot = stamp = None
+            clock_quality = (Quality.VERIFIED if clock_valid else Quality.MISSING
+                             if (local_boot is None and state.get("LOCAL_POSITION_NED") is None)
+                             or boot_ms is None else Quality.INVALID)
+            battery_quality = (Quality.VERIFIED if battery is not None else Quality.MISSING
+                               if state.get("BATTERY_STATUS") is None else Quality.INVALID)
         if self.motion_evidence.assumed_sim is not None:
             # BATTERY_STATUS has no source time; the reader stamps it with its wire clock.
             wire_boot = state.vehicle_time_boot_ms
@@ -1040,7 +1059,16 @@ class CollectorScenario:
                 # An out-of-order wire stamp must not make the sample younger.
                 if abs(wire_boot - route_boot) > age or not 0 <= max(wire_boot, route_boot) - stamp <= age:
                     battery = None
-        return point, self.motion_evidence.remaining_energy_wh(battery), remaining_time
+        sidecar = ()
+        if include_mission_first:
+            if battery is None and battery_quality is Quality.VERIFIED:
+                battery_quality = (Quality.INVALID if clock_quality is Quality.INVALID
+                                   else Quality.MISSING if wire_boot is None or stamp is None
+                                   or clock_quality is Quality.MISSING else Quality.INVALID)
+            sidecar = (self.motion_evidence.mission_first_inputs(
+                battery, battery_quality=battery_quality, clock_quality=clock_quality,
+                boot_ms=max(local_boot, boot_ms) if clock_valid else None),)
+        return point, self.motion_evidence.remaining_energy_wh(battery), remaining_time, *sidecar
 
     def _motion_position(self, row):
         if self.terrain is None or row is None:

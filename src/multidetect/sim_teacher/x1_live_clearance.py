@@ -5,6 +5,7 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
+from fractions import Fraction
 
 from multidetect.autonomy.mission_package import number
 from multidetect.autonomy.serialization import canonical_sha256
@@ -15,7 +16,11 @@ from multidetect.autonomy.x1_corridor import (
     slice_leg,
 )
 from multidetect.autonomy.x1_mission import MC_RETURN_SPEED_MPS, X1PlanError, lower_airborne_suffix
-from multidetect.autonomy.x1_motion_proof import ExecutionSweep, LandingPad, SweptLeg, X1MotionProofBuilder
+from multidetect.autonomy.x1_mission_first import Battery, Bounds, Quality, _rounded
+from multidetect.autonomy.x1_motion_proof import (
+    ExecutionSweep, LandingPad, LiveMotionProof, MissionFirstFrame, MotionInputs, SweptLeg, X1MotionProofBuilder,
+)
+from multidetect.autonomy.x1_perception_tools import soc_energy_interval
 from multidetect.autonomy.x1_contingency_state import require_token
 from multidetect.autonomy.x1_wind_estimate import WindReading
 from multidetect.target_geolocation import wgs84_forward_from_ned
@@ -258,6 +263,12 @@ def parse_native(raw, terrain, *, corridor_fw_legs=None):
              for ref, v in holds.items()})
 
 
+def _replace_proof(proof, **changes):
+    if isinstance(proof, LiveMotionProof):
+        return proof.with_legacy_fields(**changes)
+    return replace(proof, **changes)
+
+
 class LiveContinueEvidence:
     """The package supplies surveyed geometry and certified bounds for this lowering.
 
@@ -267,8 +278,11 @@ class LiveContinueEvidence:
     """
 
     def __init__(self, package, profile, terrain, steps, *, scope, assumed_sim=None,
-                 corridor: X1CorridorLowering | None = None):
+                 corridor: X1CorridorLowering | None = None, mission_first_enabled=False):
         self.assumed_sim = assumed_sim
+        if mission_first_enabled and (corridor is None or package.mode != "sim" or assumed_sim is None):
+            raise ValueError("mission-first evidence requires a scoped SITL corridor")
+        self.mission_first_enabled = mission_first_enabled
         self.corridor = corridor
         self._corridor_rtl = None
         self._corridor_hold_exits = {}
@@ -412,6 +426,54 @@ class LiveContinueEvidence:
             return min(budget_cap, from_soc)
         used = max(self.consumption_high_water.values())
         return max(0.0, min(budget_cap - used - counter_error, from_soc))
+
+    def mission_first_inputs(self, row, *, battery_quality, clock_quality, boot_ms):
+        """Capture provenance before the legacy lower-bound call updates its high-water marks."""
+        battery = self._mission_battery(row, battery_quality)
+        plan = None
+        if clock_quality is Quality.VERIFIED:
+            # PX4 uptime charges the plan budget; it is NOT a hard deadline.
+            remaining = max(0, Fraction(self.budget["time_s"]) - Fraction(boot_ms, 1000))
+            plan = Bounds(_rounded(remaining, -math.inf), _rounded(remaining, math.inf))
+        return MotionInputs(battery=battery, plan_remaining_s=plan, quality=clock_quality)
+
+    def _mission_battery(self, row, quality):
+        capacity = self.budget.get("battery_capacity_wh")
+        if quality is not Quality.VERIFIED:
+            return Battery(None, None, capacity, quality=quality)
+        if self.battery_bounds is None or capacity is None or row is None:
+            return Battery(None, None, capacity, quality=Quality.MISSING)
+        pct, consumed, charge = (row.get(key) for key in ("battery_remaining", "energy_consumed", "current_consumed"))
+        if (type(row.get("id")) is not int or row["id"] != 0 or type(row.get("fault_bitmask")) is not int
+                or row["fault_bitmask"] != 0 or type(row.get("charge_state")) is not int
+                or row["charge_state"] not in (1, 2, 3)
+                or type(pct) is not int or not -1 <= pct <= 100
+                or type(consumed) is not int or not -1 <= consumed < 2**31
+                or type(charge) is not int or not -1 <= charge < 2**31):
+            return Battery(None, None, capacity, quality=Quality.INVALID)
+        voltage, soc_error, counter_error = self.battery_bounds
+        measurements = {unit: value for unit, value in (
+            ("hJ", consumed / 36.0 if consumed >= 0 else None),
+            ("mAh", charge * voltage / 1000.0 if charge > 0 else None),
+        ) if value is not None}
+        if any(value < self.consumption_high_water.get(unit, 0.0) for unit, value in measurements.items()):
+            return Battery(None, None, capacity, quality=Quality.INVALID)
+        if pct == -1:
+            return Battery(None, None, capacity, quality=Quality.MISSING)
+        # Only a calibrated energy counter can cap remaining physical energy:
+        # the mAh times upper voltage conversion has the wrong direction.
+        independent = None
+        if consumed >= 0:
+            discharged_min = max(0, Fraction(consumed, 36) - Fraction(counter_error))
+            cap = max(0, Fraction(capacity) - discharged_min)
+            independent = Bounds(0, _rounded(cap, math.inf))
+        nominal, _ = soc_energy_interval(pct, capacity, soc_error, counter_error)
+        # Preserve the legacy tool payload exactly; only the host proof rounds
+        # the calibration error outward and includes nominal conversion error.
+        exact_nominal = Fraction(pct, 100) * Fraction(capacity)
+        error = Fraction(soc_error) * Fraction(capacity) / 100 + Fraction(counter_error)
+        error += abs(Fraction(nominal) - exact_nominal)
+        return Battery(nominal, _rounded(error, math.inf), capacity, independent)
 
     def remaining_time_s(self, boot_ms):
         # A fresh disposable PX4 boots before mission start. Counting all of
@@ -630,16 +692,16 @@ class LiveContinueEvidence:
             if frame.installed_plan_sha256 is not None:
                 installed_key = ("installed-continue", frame.revision, frame.installed_plan_sha256, index)
             if installed_key is None or installed_key != self._installed_key(index):
-                return replace(self.builder.build(decision, frame, None), basis=self.basis)
+                return _replace_proof(self.builder.build(decision, frame, None), basis=self.basis)
         if action == "return" and frame.vtol_state == "fw":
             entry = self._fw_rtl_entry
             if (entry is not None and start is not None and frame.native_hold_active is True
                     and entry[:3] == (start, index, installed_key) and self.fw_rtl_ready is True
                     and self._airspeed_ok(frame, *entry[3].airspeed)):
                 sweep = self.fw_rtl.sweep(decision, frame, entry[3], entry[4], self.pad, self.builder.profile)
-            return replace(self.builder.build(decision, frame, sweep, native_fw_rtl=True), basis=self.basis)
+            return _replace_proof(self.builder.build(decision, frame, sweep, native_fw_rtl=True), basis=self.basis)
         if installed and not (action == "loiter" and frame.vtol_state == "fw"):
-            return replace(self.builder.build(decision, frame, None), basis=self.basis)
+            return _replace_proof(self.builder.build(decision, frame, None), basis=self.basis)
         if action in {"continue", "return"} and start is not None:
             bound = (self.suffixes if action == "continue" else self.native_returns).get(index)
             if (bound is not None and frame.vtol_state == steady and _contains(bound.entry, start)
@@ -674,13 +736,13 @@ class LiveContinueEvidence:
                 # The collector re-requests a decision before this residence bound ends.
                 sweep = self._sweep(decision, frame, (leg,), bound, low=low, high=high,
                                     hold_revalidation_enforced=True)
-        return replace(self.builder.build(decision, frame, sweep), basis=self.basis)
+        return _replace_proof(self.builder.build(decision, frame, sweep), basis=self.basis)
 
     def _corridor_proof(self, decision, frame):
         """Build command-bound evidence; recovery stays closed without a v2 manifest."""
         if decision.action == "retask" and self.retask_bounds is not None:
             return self._retask_proof(decision, frame)
-        closed = replace(self.builder.build(decision, frame, None), basis=self.basis)
+        closed = _replace_proof(self.builder.build(decision, frame, None), basis=self.basis)
         if self.basis != "ASSUMED_SIM":
             return closed
         if decision.action in {"loiter", "return", "land-now"} and frame.vtol_state == "mc":
@@ -701,7 +763,12 @@ class LiveContinueEvidence:
         sweep = self._corridor_continue_sweep(decision, frame, index, start)
         if sweep is None:
             return closed
-        return replace(self.builder.build(decision, frame, sweep), basis=self.basis)
+        proof = self.builder.build(decision, frame, sweep)
+        if sweep.landing_pad is None:
+            # Missing survey does not erase the installed geometry. Preserve
+            # the exact old closed proof and attach only the host observation.
+            return LiveMotionProof.with_evidence(closed, proof.mission_first)
+        return _replace_proof(proof, basis=self.basis)
 
     def _corridor_mc_proof(self, decision, frame):
         index, start = frame.active_motion_index, frame.position_ne_amsl
@@ -734,7 +801,7 @@ class LiveContinueEvidence:
                     leg = SweptLeg("mc", start, start, bound.padding_ne_m, bound.padding_alt_m,
                                    bound.duration_s, bound.peak_power_w)
                     sweep = self._sweep(decision, frame, (leg,), bound, hold_revalidation_enforced=True)
-        return replace(self.builder.build(decision, frame, sweep), basis=self.basis)
+        return _replace_proof(self.builder.build(decision, frame, sweep), basis=self.basis)
 
     @staticmethod
     def _combined_hold_sweep(first, second, legs, *, hold_revalidation_enforced):
@@ -784,7 +851,7 @@ class LiveContinueEvidence:
             fw_power_floor_w=bounds.fw_leg_peak_power_w, hold_vertical_m=hold_vertical_m)
 
     def _corridor_hold_proof(self, decision, frame):
-        closed = replace(self.builder.build(decision, frame, None), basis=self.basis)
+        closed = _replace_proof(self.builder.build(decision, frame, None), basis=self.basis)
         index, start = frame.active_motion_index, frame.position_ne_amsl
         if (not self._corridor_rtl_available() or start is None or frame.vtol_state != "fw"
                 or frame.native_hold_active):
@@ -811,10 +878,10 @@ class LiveContinueEvidence:
         combined = self._combined_hold_sweep(
             hold_sweep, native, (*hold_sweep.legs, *native.legs),
             hold_revalidation_enforced=True)
-        return replace(self.builder.build(decision, frame, combined), basis=self.basis)
+        return _replace_proof(self.builder.build(decision, frame, combined), basis=self.basis)
 
     def _corridor_return_proof(self, decision, frame):
-        closed = replace(self.builder.build(decision, frame, None), basis=self.basis)
+        closed = _replace_proof(self.builder.build(decision, frame, None), basis=self.basis)
         index, start = frame.active_motion_index, frame.position_ne_amsl
         entry = self._fw_rtl_entry
         if (not self._corridor_rtl_available() or entry is None or start is None
@@ -833,7 +900,7 @@ class LiveContinueEvidence:
             decision, frame, start=start, orbit=hold.centre, observed_home=observed_home)
         if sweep is None:
             return closed
-        return replace(self.builder.build(decision, frame, sweep, native_fw_rtl=True), basis=self.basis)
+        return _replace_proof(self.builder.build(decision, frame, sweep, native_fw_rtl=True), basis=self.basis)
 
     def _corridor_continue_sweep(self, decision, frame, index, start):
         """Rebuild the remaining corridor from this live fix using slice_leg."""
@@ -897,11 +964,12 @@ class LiveContinueEvidence:
                           mc.padding_alt_m, mc_seconds, max(high_power, bounds.mc_peak_power_w, mc.peak_power_w))
         except X1PlanError:
             return None
-        if self.pad is None:
+        if self.pad is None and (not isinstance(frame, MissionFirstFrame) or frame.mission_first_inputs is None):
             return None
-        landing_s = max(landing.duration_s, max(0.0, corridor.cruise_msl - self.pad.point[2])
+        touchdown = self.pad.point if self.pad is not None else (*self.builder.home_ne, self.builder.home_z)
+        landing_s = max(landing.duration_s, max(0.0, corridor.cruise_msl - touchdown[2])
                         / profile.max_descent_rate_mps)
-        sweep_legs.append(SweptLeg("landing", point, self.pad.point, landing.padding_ne_m,
+        sweep_legs.append(SweptLeg("landing", point, touchdown, landing.padding_ne_m,
                                    landing.padding_alt_m, landing_s, max(high_power, landing.peak_power_w)))
         low, high = bound.airspeed
         return self._sweep(decision, frame, tuple(sweep_legs), bound, low=low, high=high,
@@ -925,7 +993,7 @@ class LiveContinueEvidence:
         return distance / speed
 
     def _installed_continue_proof(self, decision, frame):
-        closed = replace(self.builder.build(decision, frame, None), basis=self.basis)
+        closed = _replace_proof(self.builder.build(decision, frame, None), basis=self.basis)
         index, start = frame.active_motion_index, frame.position_ne_amsl
         sha = frame.installed_plan_sha256
         if self.basis != "ASSUMED_SIM" or self.retask_bounds is None or self.installed_at is None or sha is None:
@@ -954,10 +1022,10 @@ class LiveContinueEvidence:
         sweep = self._sweep(decision, frame, legs, bound, low=low, high=high, pad=self.pad,
                             failure_revalidation_enforced=True)
         proof = self.builder.build(decision, frame, sweep, retask_anchors=anchors, installed_continue=True)
-        return replace(proof, basis=self.basis, plan_revision=route.revision, plan_sha256=route.plan_sha256)
+        return _replace_proof(proof, basis=self.basis, plan_revision=route.revision, plan_sha256=route.plan_sha256)
 
     def _retask_proof(self, decision, frame, *, installed_steps=None):
-        closed = replace(self.builder.build(decision, frame, None), basis=self.basis)
+        closed = _replace_proof(self.builder.build(decision, frame, None), basis=self.basis)
         index, start = frame.active_motion_index, frame.position_ne_amsl
         if (self.basis != "ASSUMED_SIM" or frame.retask_boundary is not True or frame.revision != 1
                 or not self._entered(("retask", index), start) or self.stage_retask is None):
@@ -1010,7 +1078,7 @@ class LiveContinueEvidence:
             self.stage_retask(decision.plan, decision.revision, steps,
                               plan_sha256=canonical_sha256(decision.params["plan"]),
                               finding_error_m=error if finding is not None else None)
-        return replace(proof, basis=self.basis)
+        return _replace_proof(proof, basis=self.basis)
 
     def _airborne_legs(self, start, steps, finding_ids, error, *, active=False, frame=None):
         profile = self.builder.profile
