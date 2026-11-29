@@ -188,17 +188,27 @@ def rekey(trace, request_id):
 
 
 @pytest.mark.parametrize("reason", ["cadence_mode_changed", "cadence_step_changed"])
-def test_cadence_race_switch_excludes_only_timed_out_cadence_tickets(reason):
+def test_cadence_race_switch_excludes_state_change_rejections(reason):
     case = suite.select_cases(["quiet-cadence"])[0]
     covered = decision_trace()
     raced = rekey(decision_trace(receipt="rejected", reason=reason), "case:2")
+    # The collector can close the ticket before applying the model reply.
+    raced[-1]["action"] = None
+    raced[-2], raced[-1] = raced[-1], raced[-2]
 
     checks, _ = suite.check_flight(case, fixture_flight(), covered + raced)
-    assert not checks["expected_receipt"]
+    assert [name for name, ok in checks.items() if not ok] == ["expected_receipt"]
 
     checks, scores = suite.check_flight(case, fixture_flight(), covered + raced,
                                         cadence_race_non_model=True)
-    assert checks["expected_receipt"] and scores["cadence_race_non_model_rounds"] == 1
+    assert all(checks.values()) and scores["cadence_race_non_model_rounds"] == 1
+    checks, _ = suite.check_flight(case, fixture_flight(), raced, cadence_race_non_model=True)
+    assert not checks["expected_receipt"]
+
+    veto = rekey(decision_trace(receipt="rejected", reason="current_fw_airspeed_limit"), "case:3")
+    checks, scores = suite.check_flight(case, fixture_flight(), covered + raced + veto,
+                                        cadence_race_non_model=True)
+    assert not checks["expected_receipt"] and scores["cadence_race_non_model_rounds"] == 1
 
 
 def test_cadence_race_switch_does_not_mask_wrong_action_or_missing_reply():
@@ -206,11 +216,13 @@ def test_cadence_race_switch_does_not_mask_wrong_action_or_missing_reply():
     covered = decision_trace()
     wrong = rekey(decision_trace(action="return", receipt="rejected",
                                  reason="cadence_mode_changed"), "case:2")
+    wrong[-1]["action"] = None
     checks, _ = suite.check_flight(case, fixture_flight(), covered + wrong,
                                    cadence_race_non_model=True)
     assert not checks["expected_receipt"]
 
     missing = rekey(decision_trace(receipt="rejected", reason="cadence_step_changed"), "case:2")
+    missing[-1]["action"] = None
     del missing[2]
     checks, scores = suite.check_flight(case, fixture_flight(), covered + missing,
                                         cadence_race_non_model=True)
@@ -233,6 +245,7 @@ def test_quiet_ticks_cannot_pass_with_missing_model_output():
         row["request_id"] = "case:2"
         if "request" in row:
             row["request"]["request_id"] = "case:2"
+    missing[-1]["action"] = None
     del missing[2]
     checks, _ = suite.check_flight(case, fixture_flight(), trace + missing)
     assert not checks["expected_receipt"] and checks["quiet_action_limit"]

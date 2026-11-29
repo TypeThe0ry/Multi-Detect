@@ -348,12 +348,13 @@ def check_flight(case, result, trace, *, cadence_race_non_model=False):
     cadence_race = set()
     if cadence_race_non_model:
         from scripts.x1_closed_loop_harvest import CADENCE_RACE_REASONS
-        # Only tickets whose expected action reached the executor count. A wrong
-        # action or a missing model reply remains an uncovered expected receipt.
+        # The collector may reject a stale ticket before applying its action.
+        # Still require an expected model reply, and check any recorded receipt action.
         cadence_race = {key for key, receipt in receipts.items()
-                        if key in relevant and receipt.get("reason") in CADENCE_RACE_REASONS
-                        and receipt.get("action") in case.expected
-                        and model_actions.get(key) == receipt.get("action")}
+                        if key in relevant and receipt.get("status") == "rejected"
+                        and receipt.get("reason") in CADENCE_RACE_REASONS
+                        and model_actions.get(key) in case.expected
+                        and receipt.get("action") in (None, model_actions[key])}
     expected_population = set(relevant) - cadence_race
     # Faults can have several samples before one handoff takes effect. Quiet
     # scenarios require the expected decision on every cadence tick in scope.

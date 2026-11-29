@@ -40,9 +40,9 @@ scripts/x1_model_gate.sh "$GGUF" --label x1fl-s31-repeat \
 
 ### cadence 时序回执的非模型开关（可选，默认关闭）
 
-`--cadence-race-non-model` 是默认关闭的归因开关。开启后，若某轮相关 cadence 票据的回执 `reason` 是 `cadence_mode_changed` 或 `cadence_step_changed`，且模型动作与回执动作都属于该用例的预期动作，则该轮不再作为 `expected_receipt` 分母中的未覆盖项，也不再因票据时序进入 `model_failures`；它会在 `gate.json` 的 `cadence_race_non_model_rounds` 和 `gate.md` 的“cadence-race 非模型轮次”一行单列计数。执行器仍保留真实拒绝回执，`current_fw_airspeed_limit` 等运行包线或安全否决不受影响。模型动作错误、缺少模型回复或其它独立失败仍会照常失败，开关不会用 cadence 时序解释掩盖它们。
+`--cadence-race-non-model` 是默认关闭的归因开关。开启后，若某轮相关 cadence 票据的回执 `reason` 是 `cadence_mode_changed` 或 `cadence_step_changed`，且模型回复给出了该用例的预期动作，已有的回执动作也与模型回复一致，则该轮不再作为 `expected_receipt` 分母中的未覆盖项，也不再因票据时序进入 `model_failures`；它会在 `gate.json` 的 `cadence_race_non_model_rounds` 和 `gate.md` 的“cadence-race 非模型轮次”一行单列计数。状态切换可能发生在执行器应用动作之前，此时回执的 `action` 为空。验收仍要求至少一条有效回执。执行器仍保留真实拒绝回执，`current_fw_airspeed_limit` 等运行包线或安全否决不受影响。模型动作错误、缺少模型回复或其它独立失败仍会照常失败，开关不会用 cadence 时序解释掩盖它们。
 
-理由来自 `/data/scratch/x1-scn-run/lr/REPORT-stdclear.md` §4 的逐轮对账：s43 的 `expected_receipt` 未覆盖轮次中，`mc-hover-waypoint-return` 有 2/106、`vtol-transect` 有 3/18、`quiet-cadence` 有 1/42 属于这两类回执（另有 `current_fw_airspeed_limit`），它们是 cadence 票在步骤或模式切换瞬间到达、被按执行器时序拒收，并非模型决策错误。默认关闭保证现有判定和输出逐字节不变；是否把这些轮次从默认口径中永久移出，仍需 TT 决定，因此在决定前只提供显式开关。
+理由来自 `/data/scratch/x1-scn-run/lr/REPORT-stdclear.md` §4 的逐轮对账：s43 的 `expected_receipt` 未覆盖轮次中，`mc-hover-waypoint-return` 有 2/106、`vtol-transect` 有 2/18、`quiet-cadence` 有 1/42 属于这两类回执。`vtol-transect` 还有 1/18 是 `current_fw_airspeed_limit`。这两类时序回执是 cadence 票在步骤或模式切换瞬间到达、被按执行器时序拒收，并非模型决策错误。默认关闭保证现有判定和输出逐字节不变；是否把这些轮次从默认口径中永久移出，仍需 TT 决定，因此在决定前只提供显式开关。
 
 ## 独立运行闭环套件
 
