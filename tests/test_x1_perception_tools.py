@@ -268,7 +268,7 @@ def test_demo_battery_provider_publishes_the_training_bounded_payload(dem):
     for percent in (17, 50, 100):
         stamp = time.monotonic_ns()
         publish(SimpleNamespace(native_active=False), 0,
-                {"BATTERY_STATUS": {"battery_remaining": percent, "receive_monotonic_ns": stamp}},
+                {"BATTERY_STATUS": {"id": 0, "battery_remaining": percent, "receive_monotonic_ns": stamp}},
                 None, stamp // 1_000_000, True)
         row = observe()
         assert row["ok"] and row["source"] == "battery_bounded_energy"
@@ -308,7 +308,7 @@ def test_demo_battery_provider_fails_closed_without_fresh_bounded_evidence(dem):
 
     stale = time.monotonic_ns() - 1_200_000_000
     publish(SimpleNamespace(native_active=False), 0,
-            {"BATTERY_STATUS": {"battery_remaining": 50, "receive_monotonic_ns": stale}},
+            {"BATTERY_STATUS": {"id": 0, "battery_remaining": 50, "receive_monotonic_ns": stale}},
             None, stale // 1_000_000, True)
     expired = observe()
     assert expired["ok"] is False and expired["data"] is None
@@ -318,7 +318,7 @@ def test_demo_battery_provider_fails_closed_without_fresh_bounded_evidence(dem):
     runner, publish = demo_perception(no_bounds, load_airframe_profile(PROFILE), dem, ())
     stamp = time.monotonic_ns()
     publish(SimpleNamespace(native_active=False), 0,
-            {"BATTERY_STATUS": {"battery_remaining": 50, "receive_monotonic_ns": stamp}},
+            {"BATTERY_STATUS": {"id": 0, "battery_remaining": 50, "receive_monotonic_ns": stamp}},
             None, stamp // 1_000_000, True)
     unbounded = observe()
     assert unbounded["ok"] is False and unbounded["data"] is None

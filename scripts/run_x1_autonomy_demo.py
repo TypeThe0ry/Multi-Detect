@@ -507,7 +507,8 @@ def bounded_battery_reading(package, row):
     if not isinstance(row, dict):
         return None
     pct, received_ns = row.get("battery_remaining"), row.get("receive_monotonic_ns")
-    if type(pct) is not int or not 0 <= pct <= 100 or type(received_ns) is not int or received_ns < 0:
+    if (row.get("id") != 0 or type(pct) is not int or not 0 <= pct <= 100
+            or type(received_ns) is not int or received_ns < 0):
         return None
     document = package.document
     budget = document.get("budget")
