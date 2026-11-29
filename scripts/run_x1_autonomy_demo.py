@@ -13,7 +13,7 @@ import secrets
 import sys
 import time
 from contextlib import ExitStack
-from dataclasses import InitVar, asdict, dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
@@ -32,6 +32,9 @@ from multidetect.autonomy.mission_planner import compile_mission_plan, plan_json
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads  # noqa: E402
 from multidetect.autonomy.x1_mission import AGL_MIN_M, X1PlanError, build_x1_mission_steps  # noqa: E402
 from multidetect.autonomy.x1_mission_first import Code, Policy  # noqa: E402
+from multidetect.autonomy.x1_sitl_policy import (  # noqa: E402
+    SITLMissionFirstPolicy, _MISSION_FIRST_SEAL, matches_package,
+)
 from multidetect.autonomy.x1_perception_tools import (  # noqa: E402
     TOOL_SCHEMA, BatteryReading, GimbalReading, PerceptionSources, RouteReading, ToolRunner,
     soc_energy_interval,
@@ -409,31 +412,6 @@ def verified_assumed_radius(path):
 
 CORRIDOR_BINDING_ERROR = "ASSUMED_SIM requires the exact Iowa corridor bounds template"
 MISSION_FIRST_FLAG = "--mission-first-profile"
-_MISSION_FIRST_SEAL = object()
-
-
-@dataclass(frozen=True, slots=True)
-class SITLMissionFirstPolicy:
-    """One verified run's policy; never a MissionPackage/model/wire field."""
-
-    profile_id: str
-    policy: Policy
-    template_sha256: str
-    base_mission_sha256: str
-    scope_sha256: str
-    site_bounds_sha256: str
-    world_sha256: str
-    dem_sha256: str
-    airframe_profile_sha256: str
-    image_id: str
-    run_nonce: str
-    _seal: InitVar[object | None] = None
-
-    def __post_init__(self, _seal):
-        if _seal is not _MISSION_FIRST_SEAL:
-            raise ValueError("mission-first policy must be issued by the verified SITL loader")
-
-
 def _corridor_template(raw, data, *, mode, world, image, mission_first_profile):
     enabled = mission_first_profile is not None
     if enabled != ("mission_first" in raw) or (
@@ -747,10 +725,14 @@ def evidence_follow_backend(path, *, cadence=False):
 def make_scenario(args, mission, steps, record):
     faults = mission.get("scenario_faults")
     cadence_s = getattr(args, "decision_cadence_s", 0)
+    capability = (mission.get("assumed_sim") or {}).get("mission_first_policy")
+    fixture = getattr(args, "recorded_retask", None)
+    if capability is not None and (not cadence_s or mission.get("nominal_mc") or (
+            args.decision_port is None and fixture is None)):
+        raise ValueError("mission-first requires a live corridor cadence decision backend")
     if not faults and not cadence_s:
         return None
     make_decision = motion_evidence = perception_tick = None
-    fixture = getattr(args, "recorded_retask", None)
     if args.decision_port is not None or fixture is not None:
         audit_path = getattr(args, "decision_audit", None)
         audit_sink = None
@@ -771,9 +753,9 @@ def make_scenario(args, mission, steps, record):
             corridor_options = {"corridor": mission["corridor_lowering"]} if "corridor_lowering" in mission else {}
             scope = record["contingency_scenario"]["motion_scope_sha256"]
             assumed = mission.get("assumed_sim")
-            capability = (assumed or {}).get("mission_first_policy")
             if capability is not None:
-                if (type(capability) is not SITLMissionFirstPolicy or not corridor_options
+                if (not matches_package(capability, package) or not corridor_options
+                        or hashlib.sha256(PROFILE.read_bytes()).hexdigest() != capability.airframe_profile_sha256
                         or capability.scope_sha256 != scope or capability.template_sha256 != assumed["sha256"]
                         or capability.dem_sha256 != mission["terrain"].source_sha256):
                     raise ValueError("mission-first motion evidence is not bound to this SITL route")
@@ -783,6 +765,22 @@ def make_scenario(args, mission, steps, record):
 
         extra = {"decision_cadence_s": cadence_s, "audit": audit_sink,
                  "target_cadence_only": getattr(args, "target_cadence_only", False)}
+        if capability is not None:
+            event_path = args.output / "mission-first-events.jsonl"
+            with event_path.open("x", encoding="utf-8"):
+                pass
+            record["contingency_scenario"]["mission_first_events_path"] = str(event_path)
+
+            def mission_first_event(row):
+                line = json.dumps(row, allow_nan=False) + "\n"
+                with event_path.open("a", encoding="utf-8") as handle:
+                    if handle.write(line) != len(line):
+                        raise OSError("incomplete mission-first audit write")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                return True
+
+            extra.update(mission_first_policy=capability, mission_first_event=mission_first_event)
         if getattr(args, "perception_tools", False) or fixture is not None:
             tool_options = ({"max_calls": args.decision_tool_budget}
                             if getattr(args, "decision_tool_budget", None) is not None else {})
@@ -791,11 +789,16 @@ def make_scenario(args, mission, steps, record):
         if fixture is not None and cadence_s:
             extra["recorded_cadence_followup"] = True
 
+        build_proof = motion_evidence.build_proof if motion_evidence is not None else None
+        if capability is not None:
+            def build_proof(decision, frame):
+                return motion_evidence.build_mission_first_proof(decision, frame, capability)
+
         def make_decision(gimbal, emit, episode_id, peer, native=None, replace_remaining=None):
             return DecisionTick(package, profile, backend, gimbal, emit,
                                 run_id=episode_id, plan_digest=record["compiled_mission_sha256"],
                                 revision=mission["scenario_revision"], peer=peer,
-                                build_proof=motion_evidence.build_proof if motion_evidence is not None else None,
+                                build_proof=build_proof,
                                 native_port=native,
                                 replace_remaining=replace_remaining, **extra)
 
@@ -875,6 +878,19 @@ def finish_flight(episode, steps, record):
     metadata = read_object(episode / "episode.json")
     nominal_mc = record.get("nominal_mc", False)
     mavlink = _jsonl(episode / "mavlink.jsonl") or _jsonl(episode / "mavlink.jsonl.gz")
+    event_path = record.get("contingency_scenario", {}).get("mission_first_events_path")
+    if event_path is not None:
+        with Path(event_path).open(encoding="utf-8") as handle:
+            required_rows = list(map(json.loads, handle))
+        observed_rows = [row for row in mavlink if row.get("message_type") == "scenario_decision_receipt"]
+        required_receipts = {row["request_id"]: row for row in required_rows}
+        observed_receipts = {row["request_id"]: row for row in observed_rows}
+        if (len(required_receipts) != len(required_rows) or len(observed_receipts) != len(observed_rows)
+                or required_receipts.keys() != observed_receipts.keys() or any(
+            any(observed_receipts[key].get(field) != value for field, value in event.items() if field != "run_id")
+            for key, event in required_receipts.items()
+        )):
+            raise ValueError("mission-first event log and collector receipts disagree")
     rows = _jsonl(episode / "steps.jsonl")
     names = [step for step in steps if step.command is not None]
     replacements = [row for row in mavlink if row.get("message_type") == "scenario_plan_replaced"]

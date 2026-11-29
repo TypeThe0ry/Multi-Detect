@@ -162,6 +162,10 @@ class _LivePort:
         return self.native.loiter_at(centre, radius, altitude, speed=speed)
 
 
+class MissionFirstAuditError(RuntimeError):
+    """The required SITL host event could not be persisted."""
+
+
 class DecisionTick:
     """Submit on a worker. Validate and apply on the serialized collector tick.
 
@@ -172,11 +176,16 @@ class DecisionTick:
     def __init__(self, package, profile, backend, gimbal_port, record, *, run_id, plan_digest,
                  revision=1, peer=(1, 1), now_ms=lambda: time.monotonic_ns() // 1_000_000,
                  build_proof=None, cpu_replay=False, native_port=None, decision_cadence_s=0, tool_runner=None,
-                 replace_remaining=None, recorded_cadence_followup=False, audit=None, target_cadence_only=False):
+                 replace_remaining=None, recorded_cadence_followup=False, audit=None, target_cadence_only=False,
+                 mission_first_policy=None, mission_first_event=None):
         if not math.isfinite(decision_cadence_s) or decision_cadence_s < 0:
             raise ValueError("decision cadence must be finite and nonnegative")
         if cpu_replay and (gimbal_port is not None or native_port is not None):
             raise ValueError("CPU replay cannot take a live port")
+        if mission_first_policy is not None and not callable(mission_first_event):
+            raise ValueError("mission-first requires a durable event sink")
+        self._mission_first_event = mission_first_event
+        self._policy_configured = mission_first_policy is not None
         replay_port = _ReplayPort() if cpu_replay else None
         self.replay_commands = replay_port.commands if replay_port is not None else None
         self.native = native_port
@@ -189,7 +198,7 @@ class DecisionTick:
         self.builder = X1StateBuilder(vehicle_system=peer[0], vehicle_component=peer[1])
         self.executor = X1ContingencyExecutor(
             X1AirbornePlanAdapter(revision, replace_remaining=replace_remaining or (lambda *_: False)),
-            port, package, X1Envelope(profile), claim_native=claim,
+            port, package, X1Envelope(profile, mission_first_policy=mission_first_policy), claim_native=claim,
             capabilities=frozenset(package.document["capabilities"]),
         )
         self.mission_id = package.mission_id
@@ -390,6 +399,9 @@ class DecisionTick:
             trace["wire"] = wire
             if injected_results:
                 trace["injected_tool_results"] = injected_results
+        policy_audit = self.executor.last_policy_audit
+        if policy_audit is not None:
+            trace["mission_first_audit"] = {**policy_audit, "plan_sha256": self.plan_digest}
         self._finish(request, now, admission, **trace)
         if admission.status == "installed":
             self.installed_retask = proved
@@ -409,7 +421,7 @@ class DecisionTick:
         receipt = {"request_id": request["request_id"], "event_id": request["event_id"],
                    "trigger": request.get("trigger", "event"), **asdict(admission)}
         self.recent_receipts.append(receipt)
-        suppressed = (request.get("trigger") == "cadence" and admission.action == "continue"
+        suppressed = (not self._policy_configured and request.get("trigger") == "cadence" and admission.action == "continue"
                       and admission.status == "rejected" and admission.reason in QUIET_CADENCE_FLIGHT_STATE_REASONS)
         latency_ms = now - request["state"]["t_ms"]
         if suppressed:
@@ -418,7 +430,16 @@ class DecisionTick:
             progress = request.get("mission_progress")
             if progress is not None:
                 trace.update(phase=progress["phase"], step_index=progress["step_index"])
-            self._mark("receipt", **receipt, latency_ms=latency_ms, **self.provenance, **trace)
+            event = {**receipt, "latency_ms": latency_ms, **self.provenance, **trace}
+            if self._policy_configured:
+                try:
+                    if self._mission_first_event({"run_id": self.run_id, **event}) is not True:
+                        raise OSError("mission-first event write not acknowledged")
+                    self._mark("receipt", **event)
+                except Exception as exc:
+                    raise MissionFirstAuditError("required mission-first decision event lost") from exc
+            else:
+                self._mark("receipt", **event)
         if self.audit is not None:
             _emit_audit(self.audit, kind="receipt", request_id=receipt["request_id"],
                         status=admission.status, action=admission.action, reason=admission.reason,

@@ -327,9 +327,11 @@ def _x1_static_violations_base(plan: MissionPlan, package: MissionPackage, capab
             + fw_s * endurance["cruise_power_w"] + mc_s * endurance["hover_power_w"]
             + observation_s * endurance["loiter_power_w"]
         ) / 3600
-        if seconds > budget["time_s"] - budget["reserve_time_s"]:
+        time_budget, time_reserve = X1_STATIC_RESOURCE_FINDINGS["X1_TIME"]
+        if seconds > budget[time_budget] - budget[time_reserve]:
             add("X1_TIME", None, "estimated sortie exceeds package time after reserve")
-        if energy > min(budget["energy_wh"] - budget["reserve_energy_wh"],
+        energy_budget, energy_reserve = X1_STATIC_RESOURCE_FINDINGS["X1_ENERGY"]
+        if energy > min(budget[energy_budget] - budget[energy_reserve],
                         endurance["battery_wh"] * (1 - endurance["reserve_fraction"])):
             add("X1_ENERGY", None, "estimated sortie exceeds usable package/airframe energy")
     return findings
@@ -359,6 +361,16 @@ _FATAL_BASE_CODES = frozenset({
     "X1_CAPABILITY", "X1_AIRBORNE_ONLY", "X1_CONTEXT", "X1_PLAN_SCHEMA", "X1_SEQUENCE",
     "X1_TARGET", "X1_REGION",
 })
+
+
+# These estimates gate new plan compilation. They are upper-bound budget checks
+# and cannot establish a runtime HARD resource failure for an installed suffix.
+X1_STATIC_RESOURCE_FINDINGS = {
+    "X1_ENERGY": ("energy_wh", "reserve_energy_wh"),
+    "X1_ENERGY_PROOF": ("energy_wh", "reserve_energy_wh"),
+    "X1_TIME": ("time_s", "reserve_time_s"),
+    "X1_TIME_PROOF": ("time_s", "reserve_time_s"),
+}
 
 
 def _success_path(plan: MissionPlan) -> list[MissionStep]:
@@ -513,12 +525,13 @@ def _x1_corridor_violations(plan: MissionPlan, package: MissionPackage,
     requirement += observation_s * fw_peak / 3600.0
 
     budget = doc["budget"]
-    battery = min(constants.battery_wh, float(budget["energy_wh"]))
+    energy_budget, energy_reserve = X1_STATIC_RESOURCE_FINDINGS["X1_ENERGY_PROOF"]
+    battery = min(constants.battery_wh, float(budget[energy_budget]))
     available = proof_layer_available_wh(
         agl_m=height - ground_high, ground_high_m=ground_high,
         battery_wh=battery, constants=constants)
     reserve = proof_layer_reserve_wh(
-        package_reserve_wh=budget["reserve_energy_wh"],
+        package_reserve_wh=budget[energy_reserve],
         constants=constants)
     if requirement > available - reserve:
         add("X1_ENERGY_PROOF", None,
@@ -529,7 +542,8 @@ def _x1_corridor_violations(plan: MissionPlan, package: MissionPackage,
     seconds = (
         height / constants.max_climb_rate_mps + height / constants.max_descent_rate_mps
         + 2 * constants.transition_timeout_s + fw_s + mc_s + observation_s)
-    if seconds > budget["time_s"] - budget["reserve_time_s"]:
+    time_budget, time_reserve = X1_STATIC_RESOURCE_FINDINGS["X1_TIME_PROOF"]
+    if seconds > budget[time_budget] - budget[time_reserve]:
         add("X1_TIME_PROOF", None, "corridor proof-layer time after reserve exceeds package time")
     return findings
 

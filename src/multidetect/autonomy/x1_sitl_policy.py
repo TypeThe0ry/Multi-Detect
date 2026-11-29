@@ -1,0 +1,65 @@
+"""Runtime-only capability shared by the verified SITL issuer and executor."""
+
+from dataclasses import InitVar, astuple, dataclass
+from weakref import WeakValueDictionary
+
+from . import x1_mission_first as mf
+
+_MISSION_FIRST_SEAL = object()
+_ISSUED = WeakValueDictionary()
+
+
+@dataclass(frozen=True)
+class SITLMissionFirstPolicy:
+    """One verified run's policy, never a MissionPackage or wire field."""
+
+    profile_id: str
+    policy: mf.Policy
+    template_sha256: str
+    base_mission_sha256: str
+    scope_sha256: str
+    site_bounds_sha256: str
+    world_sha256: str
+    dem_sha256: str
+    airframe_profile_sha256: str
+    image_id: str
+    run_nonce: str
+    _seal: InitVar[object | None] = None
+
+    def __post_init__(self, _seal):
+        if type(self) is not SITLMissionFirstPolicy or _seal is not _MISSION_FIRST_SEAL:
+            raise ValueError("mission-first policy must be issued by the verified SITL loader")
+        _ISSUED[id(self)] = self
+        object.__setattr__(self, "_issued_fields", astuple(self))
+
+
+def is_issued(capability):
+    return (type(capability) is SITLMissionFirstPolicy
+            and _ISSUED.get(id(capability)) is capability
+            and astuple(capability) == capability._issued_fields)
+
+
+def matches_package(capability, package):
+    if (not is_issued(capability) or package.mode != "sim" or package.assumed_sim_corridor is None
+            or any(key in package.document for key in ("signature", "signature_alg", "key_id"))):
+        return False
+    evidence = package.document.get("x1_live_evidence", {})
+    return (evidence.get("basis"), evidence.get("assumed_bounds_sha256"),
+            evidence.get("scope_sha256"), evidence.get("dem_sha256")) == (
+                "ASSUMED_SIM", capability.template_sha256, capability.scope_sha256, capability.dem_sha256)
+
+
+# The approved SITL-only fallback widens each nominal edge by at most 20%.
+# AirframeProfile currently exposes stall speed but no independent structural maximum.
+_AIRSPEED_FALLBACK_FRACTION = 0.20
+
+
+def airspeed_window(profile):
+    stall = getattr(profile, "stall_airspeed_mps", None)
+    structural = getattr(profile, "max_structural_airspeed_mps", None)
+    lower = stall if stall is not None else profile.min_airspeed_mps * (1 - _AIRSPEED_FALLBACK_FRACTION)
+    upper = structural if structural is not None else profile.max_airspeed_mps * (1 + _AIRSPEED_FALLBACK_FRACTION)
+    return lower, upper, (
+        "airframe_profile.stall_airspeed_mps" if stall is not None else "nominal_min_minus_20pct",
+        "airframe_profile.max_structural_airspeed_mps" if structural is not None else "nominal_max_plus_20pct",
+    )

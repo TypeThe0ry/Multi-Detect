@@ -61,17 +61,20 @@ class SweepEvidence:
 class LiveMotionProof(MotionProof):
     """Opt-in proof with an in-memory sidecar excluded from dataclass serialization."""
 
-    __slots__ = ("mission_first",)
+    __slots__ = ("mission_first", "policy_capability", "mission_first_motion")
     mission_first: Evidence | None
 
     @classmethod
-    def with_evidence(cls, proof: MotionProof, evidence: Evidence | None):
+    def with_evidence(cls, proof: MotionProof, evidence: Evidence | None, *, capability=None, motion=None):
         result = cls(**{field.name: getattr(proof, field.name) for field in fields(MotionProof)})
         object.__setattr__(result, "mission_first", evidence)
+        object.__setattr__(result, "policy_capability", capability)
+        object.__setattr__(result, "mission_first_motion", motion)
         return result
 
     def with_legacy_fields(self, **changes):
-        return self.with_evidence(replace(self, **changes), self.mission_first)
+        return self.with_evidence(replace(self, **changes), self.mission_first,
+                                  capability=self.policy_capability, motion=self.mission_first_motion)
 
 
 @dataclass(frozen=True, slots=True)
@@ -905,12 +908,11 @@ class X1MotionProofBuilder:
         legacy_failed = bad_obstacles = False
         checking_obstacles = False
         try:
-            terrain, transition, landed = None, None, False
+            terrain, transition, obstacle, landed = None, None, None, False
             if _number(self.terrain_error_m, 0.0) and frame.terrain_conflict is not True:
                 terrain, transition, landed = self._terrain_clearance(
                     hazard_legs, hazard_boxes, sweep.landing_pad,
                     all_airborne=all_airborne)
-            obstacle = None
             if self.obstacle_clearance is not None:
                 checking_obstacles = True
                 margins = tuple(self.obstacle_clearance(box) for box in hazard_boxes)
@@ -932,8 +934,6 @@ class X1MotionProofBuilder:
                 decision, frame, sweep, legs, hazard_legs, hazard_boxes,
                 all_airborne=all_airborne, installed_continue=installed_continue,
                 margins=margins, bad_obstacles=bad_obstacles)
-            if legacy_failed:
-                return LiveMotionProof.with_evidence(closed, sidecar)
 
         proof = replace(
             closed, geofence_clear=fence, obstacle_margin_m=obstacle, terrain_margin_m=terrain,
@@ -947,4 +947,6 @@ class X1MotionProofBuilder:
             available_time_s=_nonnegative(frame.remaining_time_s),
             landing_site_clear=landed, min_transition_agl_m=transition,
         )
+        if legacy_failed:
+            return LiveMotionProof.with_evidence(closed, sidecar, motion=proof)
         return LiveMotionProof.with_evidence(proof, sidecar) if collect else proof

@@ -726,7 +726,7 @@ class CollectorScenario:
         from multidetect.autonomy.x1_contingency_executor import RuntimeFrame
         from multidetect.autonomy.x1_contingency_state import VTOL_STATES
 
-        from .x1_scenario_decision import MAVLINK_TYPES
+        from .x1_scenario_decision import MAVLINK_TYPES, MissionFirstAuditError
 
         self.check()
         self.step = index
@@ -839,8 +839,12 @@ class CollectorScenario:
                 }
             if self.perception_tick is not None:
                 self.perception_tick(self, index, samples, gimbal, boot_ms, frame.position_ok, perception=perception)
-            self.decision.tick(frame, mav_rows=mav_rows, observations=observations, events=events,
-                               event_current=event_current, wind=wind, **extra, **cadence)
+            try:
+                self.decision.tick(frame, mav_rows=mav_rows, observations=observations, events=events,
+                                   event_current=event_current, wind=wind, **extra, **cadence)
+            except MissionFirstAuditError:
+                self.route_gate.claim("mission_first_audit_loss")
+                raise
             if self.retask.starts_at(index) and self._retask_entry_mode is None:
                 self._retask_entry_mode = base_mode, heartbeat.get("custom_mode"), vtol.get("landed_state")
             self._after_decision()
@@ -937,6 +941,10 @@ class CollectorScenario:
             return
         self._seen_admission = admitted
         admission, proof, admitted_ms, wire = admitted
+        audit = getattr(getattr(self.decision, "executor", None), "last_policy_audit", None)
+        if audit is not None and audit["hard"] and admission.action == "continue":
+            self.route_gate.claim("mission_first_hard_veto")
+            raise RuntimeError(f"X1 route stopped after mission-first HARD veto: {admission.reason}")
         if admission.status not in _DISPATCHED:
             return
         if admission.action == "loiter" and proof is not None and type(proof.required_time_s) in (int, float):
