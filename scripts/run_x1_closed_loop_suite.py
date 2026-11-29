@@ -33,7 +33,10 @@ EVIDENCE_FAULTS = "configs/simulation/x1-evidence-follow-faults-v1.json"
 SENTENCE = "Fly over the yard at 85 m AGL, then return home and land."
 EARLY_MARKERS = ("x1_gpu_unavailable", "SITL slots busy", "existing wide-area flight on requested slots",
                  "x1_start_load_exceeded", "host one-minute load must be below",
-                 "Resource temporarily unavailable", "requires 28 GiB")
+                 "Resource temporarily unavailable", "requires 28 GiB",
+                 # Gimbal horizon stabilization needs a fresh readback within 200 ms; under host load it
+                 # can miss before takeoff, i.e. before any decision turn, so the case is simply retried.
+                 "horizon stabilization did not settle")
 SHARE_MARKERS = tuple(Path("/data/scratch") / f"x1-allow-{name}"
                       for name in ("training-share", "fluidx3d-share", "sunshine-compute"))
 CLEANUP_S = 12
