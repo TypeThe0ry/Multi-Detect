@@ -6,6 +6,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, fields, replace
 from fractions import Fraction
+from typing import TYPE_CHECKING
 
 from multidetect.terrain_dem import LocalDemGrid
 
@@ -22,6 +23,9 @@ from .x1_mission import (
     POSITION_MARGIN_M, X1MissionStep, X1PlanError, _terrain_bounds,
 )
 
+if TYPE_CHECKING:
+    from .x1_visible_calibration import VisibleFrameProof
+
 Point = tuple[float, float, float]  # DEM-local north/east and metres AMSL, never PX4 NED.
 Box = tuple[float, float, float, float, float, float]  # N min/max, E min/max, AMSL min/max.
 _PHASES = frozenset({"mc", "fw", "transition", "landing"})
@@ -36,6 +40,7 @@ class MotionInputs:
     hard_clock: HardClock | None = None
     plan_remaining_s: Bounds | None = None
     quality: Quality = Quality.VERIFIED
+    visible_proof: VisibleFrameProof | None = None
 
 
 @dataclass(frozen=True, slots=True)

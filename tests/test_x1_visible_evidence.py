@@ -365,7 +365,17 @@ def test_projection_uses_no_runtime_modules():
         for node in ast.walk(ast.parse(module.read_text(encoding="utf-8")))
         if isinstance(node, ast.ImportFrom) and node.level
     }
-    assert modules == {"airframe_profile", "x1_contingency_state", "x1_mission_first"}
+    assert modules == {
+        "airframe_profile", "x1_contingency_state", "x1_mission_first",
+        "x1_request_wire", "x1_visible_battery",
+    }
+    # The oracle can decode the frozen interval without importing a collector,
+    # calibration producer, sealed policy, or any readback dependencies.
+    codec = module.with_name("x1_visible_battery.py")
+    assert {
+        node.module for node in ast.walk(ast.parse(codec.read_text(encoding="utf-8")))
+        if isinstance(node, ast.ImportFrom) and node.level
+    } == {"x1_mission_first"}
     assert not any(
         isinstance(node, ast.Import)
         for node in ast.walk(ast.parse(module.read_text(encoding="utf-8")))

@@ -1072,9 +1072,14 @@ class CollectorScenario:
             if battery is None and battery_quality is Quality.VERIFIED:
                 # Too old or out of order is unknown; only an invalid clock invalidates it.
                 battery_quality = (Quality.INVALID if clock_quality is Quality.INVALID else Quality.MISSING)
+            visible = {}
+            if getattr(self.motion_evidence, "visible_provider", None) is not None and clock_valid:
+                visible["visible_proof"] = self.motion_evidence.capture_visible_proof(
+                    state=state, now_ns=now_ns, boot_ms=max(local_boot, boot_ms), point=point,
+                    global_boot_ms=global_boot, index=index)
             sidecar = (self.motion_evidence.mission_first_inputs(
                 battery, battery_quality=battery_quality, clock_quality=clock_quality,
-                boot_ms=max(local_boot, boot_ms) if clock_valid else None),)
+                boot_ms=max(local_boot, boot_ms) if clock_valid else None, **visible),)
         return point, self.motion_evidence.remaining_energy_wh(battery), remaining_time, *sidecar
 
     def _motion_position(self, row):

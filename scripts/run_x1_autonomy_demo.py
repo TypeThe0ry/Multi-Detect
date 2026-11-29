@@ -760,6 +760,9 @@ def make_scenario(args, mission, steps, record):
                         or capability.dem_sha256 != mission["terrain"].source_sha256):
                     raise ValueError("mission-first motion evidence is not bound to this SITL route")
                 corridor_options["mission_first_enabled"] = True
+                if mission.get("visible_proof_provider") is not None:
+                    corridor_options.update(visible_provider=mission["visible_proof_provider"],
+                                            mission_first_capability=capability)
             motion_evidence = LiveContinueEvidence(package, profile, mission["terrain"], steps,
                                                    scope=scope, assumed_sim=assumed, **corridor_options)
 
