@@ -202,6 +202,12 @@ class RouteReading:
     minimum_clearance_m: float
 
 
+def soc_energy_interval(pct, capacity_wh, soc_error_pct, consumption_error_wh):
+    """Nominal Wh and additive calibration error, not the legacy net budget."""
+    return (pct / 100.0 * capacity_wh,
+            soc_error_pct / 100.0 * capacity_wh + consumption_error_wh)
+
+
 @dataclass(frozen=True, slots=True)
 class BatteryReading:
     percent: float

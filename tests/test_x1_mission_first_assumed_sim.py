@@ -565,5 +565,9 @@ def test_mission_first_ast_allowlist():
         "scripts/run_x1_autonomy_demo.py",
         "scripts/generate_x1_assumed_sim_bounds.py",
         "src/multidetect/autonomy/mission_package.py",
+        # Step 3 may produce in-memory evidence; executor/onboard remain excluded.
+        "src/multidetect/autonomy/x1_motion_proof.py",
+        "src/multidetect/sim_teacher/x1_live_clearance.py",
+        "src/multidetect/sim_teacher/x1_scenario.py",
     }
     assert constructors == {("scripts/run_x1_autonomy_demo.py", "load_assumed_sim")}

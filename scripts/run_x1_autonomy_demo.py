@@ -34,6 +34,7 @@ from multidetect.autonomy.x1_mission import AGL_MIN_M, X1PlanError, build_x1_mis
 from multidetect.autonomy.x1_mission_first import Code, Policy  # noqa: E402
 from multidetect.autonomy.x1_perception_tools import (  # noqa: E402
     TOOL_SCHEMA, BatteryReading, GimbalReading, PerceptionSources, RouteReading, ToolRunner,
+    soc_energy_interval,
 )
 from multidetect.autonomy.x1_plan import (  # noqa: E402
     X1_CAPABILITY, corridor_primitives_input, one_waypoint_primitives_input, x1_planner_context,
@@ -647,8 +648,7 @@ def bounded_battery_reading(package, snapshot):
         for value in (capacity, voltage, soc_error, consumption_error)
     ) or capacity <= 0 or voltage <= 0:
         return None
-    remaining_wh = pct / 100.0 * capacity
-    absolute_error_wh = soc_error / 100.0 * capacity + consumption_error
+    remaining_wh, absolute_error_wh = soc_energy_interval(pct, capacity, soc_error, consumption_error)
     stamp = snapshot_ms - age
     return BatteryReading(float(pct), stamp, remaining_wh, absolute_error_wh, stamp)
 
@@ -769,9 +769,17 @@ def make_scenario(args, mission, steps, record):
         package = mission["scenario_package"]
         if not mission.get("nominal_mc"):
             corridor_options = {"corridor": mission["corridor_lowering"]} if "corridor_lowering" in mission else {}
+            scope = record["contingency_scenario"]["motion_scope_sha256"]
+            assumed = mission.get("assumed_sim")
+            capability = (assumed or {}).get("mission_first_policy")
+            if capability is not None:
+                if (type(capability) is not SITLMissionFirstPolicy or not corridor_options
+                        or capability.scope_sha256 != scope or capability.template_sha256 != assumed["sha256"]
+                        or capability.dem_sha256 != mission["terrain"].source_sha256):
+                    raise ValueError("mission-first motion evidence is not bound to this SITL route")
+                corridor_options["mission_first_enabled"] = True
             motion_evidence = LiveContinueEvidence(package, profile, mission["terrain"], steps,
-                                                   scope=record["contingency_scenario"]["motion_scope_sha256"],
-                                                   assumed_sim=mission.get("assumed_sim"), **corridor_options)
+                                                   scope=scope, assumed_sim=assumed, **corridor_options)
 
         extra = {"decision_cadence_s": cadence_s, "audit": audit_sink,
                  "target_cadence_only": getattr(args, "target_cadence_only", False)}

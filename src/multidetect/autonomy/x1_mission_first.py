@@ -123,6 +123,14 @@ class Resources:
     time_reserve_s: float = 0.0
     plan_remaining_s: Bounds | None = None
 
+    @property
+    def available_wh(self) -> Bounds | None:
+        return _battery_bounds(self.battery)[0]
+
+    @property
+    def available_time_s(self) -> Bounds | None:
+        return _time_bounds(self.hard_clock)[0]
+
 
 @dataclass(frozen=True, slots=True)
 class TerrainSlice:
@@ -191,6 +199,7 @@ class Evidence:
     action_valid: bool = False
     installed_continue: bool = False
     emergency: Emergency | None = None
+    quality: Quality = Quality.VERIFIED  # Integrity of host observations outside the individual intervals.
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,6 +407,9 @@ def evaluate(policy: Policy, evidence: Evidence) -> Decision:
         if evidence.action is Action.CONTINUE and code in policy.continue_gaps:
             level = Level.RELAX
         record(level, code)
+
+    if not isinstance(evidence.quality, Quality) or evidence.quality is Quality.INVALID:
+        record(Level.KEEP, Code.INVALID_EVIDENCE)
 
     resources, environment = evidence.resources, evidence.environment
     available_wh, battery_quality = _battery_bounds(resources.battery)
