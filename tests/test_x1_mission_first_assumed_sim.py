@@ -627,6 +627,8 @@ def test_mission_first_ast_allowlist():
         "src/multidetect/autonomy/x1_contingency_executor.py",
         "src/multidetect/autonomy/x1_sitl_policy.py",
         "src/multidetect/sim_teacher/x1_scenario_decision.py",
+        # Offline, pure oracle evidence; no executor or SITL capabilities.
+        "src/multidetect/autonomy/x1_visible_evidence.py",
         # Evidence producers and explicitly allowed SITL admission consumers.
         "src/multidetect/autonomy/x1_motion_proof.py",
         "src/multidetect/sim_teacher/x1_live_clearance.py",
