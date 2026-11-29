@@ -1,0 +1,259 @@
+"""CPU-only regressions for the independent event-only MC battery scope."""
+
+from dataclasses import replace
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from multidetect.autonomy.mission_security import sign_document
+from scripts import collect_sim_teacher_episodes as collector
+from scripts import run_x1_autonomy_demo as demo
+from scripts import run_x1_closed_loop_suite as suite
+from scripts.realworld import x1_resume
+
+A = demo.assumptions
+PROFILE = A.MC_BATTERY_PROFILE_ID
+TEMPLATE = demo.ROOT / A.MC_BATTERY_TEMPLATE
+SCHEDULE = demo.ROOT / A.MC_BATTERY_SCHEDULE
+WIRE = dict(goal='Visit the yard and return home', plan_version=1, report=[], steps=[
+    dict(id='t', on_fail='r', on_success='w', params={'altitude_agl_m': 85}, skill='vtol_takeoff'),
+    dict(id='w', on_fail='r', on_success='r', params={'altitude_agl_m': 85, 'target_ref': 'poi:yard'},
+         skill='x1_mc_reposition'),
+    dict(id='r', on_fail=None, on_success=None, params={}, skill='return_home'),
+])
+
+
+def test_bytes_regenerated_and_legacy_unchanged():
+    variants = (
+        (A.generate_mission_first_mc_battery, A.MC_BATTERY_TEMPLATE,
+         '81c0f7ce10674bec74570ac2ada7caea2e63641d25e34ce2b9229892670bf985'),
+        (A.generate_mission_first, 'configs/simulation/x1-assumed-sim-bounds-iowa-corridor-mission-first.json',
+         '57de0cfa31c179a9189210c1919d3369cbec8a6e7bcfe0bbc4336522c774e77a'),
+        (A.generate_corridor, suite.CORRIDOR_BOUNDS,
+         '31778b380c48868f51c67f6da987f8bae3f82674403a760937d50a238240e9d1'),
+        (A.generate, suite.ASSUMED,
+         '676009a41fcfd43ffe10db2971b2afb64a0bb7a08a9138903a739c08e4167cfe'),
+        (A.generate_long_range, suite.LONG_RANGE_BOUNDS,
+         '6b7d4e7394e20133082863a53830e188bb672c2ab155ba7b5e68795951277633'),
+    )
+    for generator, path, expected_sha in variants:
+        raw = generator(mode='sim', world=A.WORLD, image=A.IMAGE, profile_path=demo.PROFILE)
+        data = (json.dumps(raw, ensure_ascii=False, indent=2) + '\n').encode()
+        assert data == (demo.ROOT / path).read_bytes()
+        assert sha256(data).hexdigest() == expected_sha
+    demo.verified_assumed_mc_battery(TEMPLATE, mission_first_profile=PROFILE)
+
+
+@pytest.mark.parametrize('mutation', ['extra', 'missing', 'nested', 'whitespace', 'duplicate', 'wrong_profile'])
+def test_mc_template_fails_closed(tmp_path, mutation):
+    raw = demo.read_object(TEMPLATE)
+    if mutation == 'extra':
+        raw['new'] = True
+    elif mutation == 'missing':
+        del raw['mc_battery']
+    elif mutation == 'nested':
+        raw['mc_battery']['seed'] += 1
+    text = json.dumps(raw, ensure_ascii=False, indent=2) + '\n'
+    if mutation == 'whitespace':
+        text += '\n'
+    elif mutation == 'duplicate':
+        text = '{"basis":"ASSUMED_SIM",' + text[1:]
+    path = tmp_path / 'template.json'
+    path.write_text(text, encoding='utf-8')
+    with pytest.raises(ValueError):
+        demo.verified_assumed_mc_battery(
+            TEMPLATE if mutation == 'wrong_profile' else path,
+            mission_first_profile=A.MISSION_FIRST_PROFILE_ID if mutation == 'wrong_profile' else PROFILE,
+        )
+
+
+@pytest.fixture
+def inputs(tmp_path, monkeypatch):
+    root = os.environ.get('MULTIDETECT_RTF_WORLD_ROOT')
+    if not root or not (Path(root) / 'rw_farm_iowa_w6km__clear_noon.sdf').is_file():
+        pytest.skip('needs MULTIDETECT_RTF_WORLD_ROOT (inside the repo) holding the generated Iowa SDF')
+    scenario = demo.ROOT / suite.SCENARIO
+    runtime, _ = collector._scenario_channels(scenario)
+    if collector.scenario_world_path(runtime) is None:
+        # The generated Iowa SDF is external; on portable CPU runners stub only
+        # its bytes. The scenario pair, sidecar, DEM and route are real.
+        world = tmp_path / 'iowa.sdf'
+        world.write_bytes(b'CPU world fixture; not a simulator input')
+        monkeypatch.setattr(collector, 'scenario_world_path', lambda _: world)
+        file_digest = demo.hashlib.file_digest
+        monkeypatch.setattr(demo.hashlib, 'file_digest', lambda f, kind:
+                            SimpleNamespace(hexdigest=lambda: A.WORLD_SHA)
+                            if Path(f.name) == world else file_digest(f, kind))
+        schedule_sha = demo.schedule_sha256
+        monkeypatch.setattr(demo, 'schedule_sha256', lambda path:
+                            A.WORLD_SHA if path == world else schedule_sha(path))
+    monkeypatch.setenv('MULTIDETECT_PX4_PROFILE', 'pinned')
+    monkeypatch.setattr(x1_resume, 'image_check', lambda _: A.IMAGE_ID)
+    bounds = tmp_path / 'iowa.site-bounds.json'
+    bounds.write_text(json.dumps(dict(
+        scope_sha256=A.MC_BATTERY_MOTION_SHA, base_mission_sha256=A.MC_BATTERY_BASE_SHA,
+        dem_sha256=A.DEM_SHA, obstacles=[], obstacle_coverage=[-1800, 1800, -1500, 1500, 200, 600],
+    )))
+    # Verified-inventory deployment files are not required by this CPU test.
+    monkeypatch.setattr(demo.x1_site_evidence, 'verify_site_bounds', lambda path, **_: demo.read_object(path))
+    package = demo.ROOT / A.MC_BATTERY_PACKAGE
+    args = SimpleNamespace(output=tmp_path / 'demo', world=suite.SITE, scenario=scenario,
+                           sentence=A.MC_BATTERY_SENTENCE, plan_only=False, slot=7,
+                           mission_package=package, mission_first_profile=PROFILE,
+                           assumed_sim_bounds=TEMPLATE, live_evidence_bounds=bounds,
+                           contingency_scenario=SCHEDULE, inject_fault=['battery_drop'],
+                           decision_wire_v2=True, decision_session_wire_version=2, decision_port=1234,
+                           decision_cadence_s=0, generate_live_evidence=True, perception_tools=True)
+    return args
+
+
+def test_actual_demo_reaches_mock_collector_with_sealed_event_scope(inputs, monkeypatch):
+    args = inputs
+    executed = []
+    monkeypatch.setattr(demo, 'llama_decisions', lambda *_, **__: SimpleNamespace(x1_wire_version=2))
+    finish = 'CPU boundary reached, SITL not started'
+
+    def stop(args, collection, steps, mission, record):
+        assert collection.seed == A.MC_BATTERY_SEED and collection.px4_profile == "pinned"
+        assert collection.attach_container is None and collection.onboard_config is None
+        assumed = mission['assumed_sim']
+        cap = assumed['mission_first_policy']
+        assert cap.template_sha256 == A.MC_BATTERY_TEMPLATE_SHA256
+        assert cap.scope_sha256 == A.MC_BATTERY_MOTION_SHA
+        assert cap.base_mission_sha256 == A.MC_BATTERY_BASE_SHA
+        assert demo.matches_package(cap, mission['scenario_package'])
+        assert len(steps) == 4  # takeoff, MC waypoint and return, vertical landing
+        scenario = demo.make_scenario(args, mission, steps, record)
+        assert scenario.faults == demo.load_schedule(SCHEDULE, ['battery_drop'])
+        tick = scenario.make_decision(None, lambda _: None, 'cpu-boundary', (1, 1))
+        assert tick.executor.visible_wire_enabled
+        assert scenario.motion_evidence.suffixes == {}
+        assert set(scenario.motion_evidence.native_returns) == {0, 1}
+        assert set(scenario.motion_evidence.native_landings) == {0, 1}
+        executed.append(True)
+        raise RuntimeError(finish)
+
+    assert demo.run(args, post=lambda *_: json.dumps(WIRE), launch=stop) == 1
+    assert executed
+    result = demo.read_object(args.output / 'result.json')
+    assert result['validator']['verdict'] == 'accepted'
+    assert result['flight']['reason'] == finish
+    meta = result['contingency_scenario']
+    assert meta['basis'] == 'ASSUMED_SIM'
+    assert meta['visible_evidence_gaps']['distance_error_m'] is None
+    assert meta['visible_evidence_gaps']['pad_contact'] is None
+
+
+@pytest.mark.parametrize('invalid', ['schedule-bytes', 'other-faults', 'other-package', 'wrong-route',
+                                     'v1', 'cadence', 'other-seed', 'attach', 'onboard', 'params',
+                                     'runtime', 'wrong-image', 'wrong-dem', 'wrong-home', 'px4-main'])
+def test_demo_scope_never_reaches_collector(inputs, tmp_path, monkeypatch, invalid):
+    args = inputs
+    wire = json.loads(json.dumps(WIRE))
+    if invalid == 'schedule-bytes':
+        args.contingency_scenario = tmp_path / 'schedule.json'
+        args.contingency_scenario.write_bytes(SCHEDULE.read_bytes() + b'\n')
+    elif invalid == 'other-faults':
+        args.contingency_scenario = demo.ROOT / 'configs/simulation/x1-native-handoff-faults-v1.json'
+        args.inject_fault = ['link_loss']
+    elif invalid == 'other-package':
+        args.mission_package = demo.ROOT / suite.CORRIDOR_DOGLEG_PACKAGE
+    elif invalid == 'wrong-route':
+        wire['steps'][1]['params']['target_ref'] = 'poi:other'
+    elif invalid == 'v1':
+        args.decision_wire_v2 = False
+    elif invalid == 'cadence':
+        args.decision_cadence_s = 1
+    elif invalid == 'px4-main':
+        monkeypatch.setenv('MULTIDETECT_PX4_PROFILE', 'main')
+    elif invalid == 'wrong-image':
+        monkeypatch.setattr(x1_resume, 'image_check', lambda _: 'sha256:' + '0' * 64)
+    elif invalid == 'wrong-dem':
+        load = demo.load_site
+        monkeypatch.setattr(demo, 'load_site', lambda *a: replace(load(*a), dem_path=SCHEDULE))
+    elif invalid == 'wrong-home':
+        read = demo.load_assumed_sim
+
+        def load(path, **kw):
+            # Change the observed datum only after the canonical plan has been lowered.
+            site = kw['site']
+            altered = SimpleNamespace(source_sha256=A.DEM_SHA,
+                                      sample_local=lambda *_: SimpleNamespace(elevation_m=0))
+            return read(path, **{**kw, 'site': replace(site, terrain=altered)})
+
+        monkeypatch.setattr(demo, 'load_assumed_sim', load)
+    elif invalid in {'other-seed', 'attach', 'onboard', 'params', 'runtime'}:
+        original = demo.prepare
+        overrides = dict(other_seed={'seed': 91001}, attach={'attach_container': 'external'},
+                         onboard={'onboard_config': 'external.json'}, params={'extra_sim_params': ('RTL_TYPE=2',)},
+                         runtime={'runtime': str(SCHEDULE)})[invalid.replace('-', '_')]
+
+        def prepare(*a, **k):
+            c, *remaining = original(*a, **k)
+            return (replace(c, **overrides), *remaining)
+
+        monkeypatch.setattr(demo, 'prepare', prepare)
+    assert demo.run(args, post=lambda *_: json.dumps(wire),
+                    launch=lambda *_: pytest.fail(f'{invalid}: collector reached')) == 1
+    verdict = demo.read_object(args.output / 'result.json')['validator']
+    assert verdict['verdict'] == 'rejected'
+    if invalid in {'wrong-image', 'wrong-dem', 'wrong-home', 'other-seed', 'attach', 'onboard', 'params', 'runtime', 'px4-main'}:
+        expected = {'wrong-image': 'immutable SITL image', 'wrong-home': 'home survey datum',
+                    'runtime': 'runtime or transport mismatch'}.get(invalid, 'seed or parameter overrides')
+        assert expected in verdict['reason']
+
+
+@pytest.mark.parametrize('mode', ['flight', 'real', 'hil', 'live', 'SIM'])
+def test_generator_rejects_non_sitl(mode):
+    with pytest.raises(ValueError, match='explicit sim mode'):
+        A.generate_mission_first_mc_battery(mode=mode, world=A.WORLD, image=A.IMAGE, profile_path=demo.PROFILE)
+
+
+@pytest.fixture
+def issuance(inputs, monkeypatch):
+    calls = []
+    read = demo.load_assumed_sim
+
+    def bind(path, **kw):
+        calls.append(kw)
+        return read(path, **kw)
+
+    monkeypatch.setattr(demo, 'load_assumed_sim', bind)
+    assert demo.run(inputs, post=lambda *_: json.dumps(WIRE),
+                    launch=lambda *_: (_ for _ in ()).throw(RuntimeError('CPU boundary'))) == 1
+    kw, = calls
+    return read, kw
+
+
+@pytest.mark.parametrize('invalid', ['flight', 'real', 'hil', 'signed', 'no-opt-in', 'scope',
+                                     'different-fault-spec', 'wrong-world', 'site-bounds-hash'])
+def test_sealed_issuance_isolation(issuance, invalid):
+    read, kw = issuance
+    package = kw['package']
+    if invalid in {'flight', 'real', 'hil'}:
+        kw['package'] = replace(package, mode=invalid)
+    elif invalid == 'signed':
+        kw['package'] = replace(package, document=sign_document(package.document, b'x' * 32))
+    elif invalid == 'no-opt-in':
+        kw['allow_assumed_sim'] = False
+    elif invalid == 'scope':
+        kw['scope'] = '0' * 64
+    elif invalid == 'different-fault-spec':
+        kw['faults'] = (replace(kw['faults'][0], values={'pct': 18}),)
+        # Even a matching recomputed motion digest cannot authorize another FaultSpec.
+        with pytest.raises(ValueError, match='fault schedule mismatch'):
+            demo._verify_mc_battery_inputs(kw['site'], kw['collector_plan'], kw['faults'],
+                                           schedule_path=kw['schedule_path'])
+    elif invalid == 'wrong-world':
+        kw['site'] = replace(kw['site'], world_sha256='0' * 64)
+    elif invalid == 'site-bounds-hash':
+        path = kw['site_bounds_path']
+        bounds = demo.read_object(path)
+        bounds['base_mission_sha256'] = '0' * 64
+        path.write_text(json.dumps(bounds))
+    with pytest.raises(ValueError):
+        read(TEMPLATE, **kw)

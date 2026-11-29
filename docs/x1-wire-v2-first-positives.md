@@ -6,7 +6,9 @@ PR4 只验收隔离 SITL 的接线和 CPU 向量。主动动作正例需要后�
 
 `configs/simulation/x1-mc-battery-faults-v1.json` 中的 `FaultSpec` 约定在仿真时间 50 s 触发 `battery_drop`，持续 12 s，目标电量 17%。`load_schedule` 解析为 `Fault`，`ScenarioTimeline` 触发 `SitlScenarioTransport.apply`。SITL 传输检查触发前的新鲜 `BATTERY_STATUS`，保存并读回模拟器电池参数，再由 `CollectorScenario` 根据 PX4 发回的电池遥测记录 `scenario_observed`。结束时恢复原仿真参数。配置的百分比、参数读回、低电遥测是三个独立事实。PR2a 还须从同帧电池样本、放电参数读回、有效容量和定位追踪界推导 `b`。`pct=17` 不能直接作为 `b` 或剩余可控时间。
 
-现有 C1 mission-first 模板只认证名义 dogleg，demo 会拒绝故障时间表。`--wire-v2` 在电池用例上生成模板并记录 `blocked_evidence_scope`，在 planner／飞行之前结束该用例。要采集 R1/L1，需另行认证所选 seed、场景和故障时间表，绑定 PX4 镜像与参数、路线、同源 DEM、覆盖和落点调查。运行中须确认故障发生在预定的稳态 MC 窗口。现有 50 s／17% 用于旧测试，具体正例的时间和目标电量由实测窗口确定。
+原有 C1 mission-first 模板仍只接受无故障的 `corridor-dogleg`。`--wire-v2 --case mc-battery-drop` 选用独立 `mission-first-mc-battery` 模板，允许规划与 SITL 采集：Iowa Clear Noon、seed 91000、单架次、纯 MC 起飞 → `poi:yard`（正北 320 m、85 m AGL）→ 返家 → 垂直降落。模板绑定任务包、规范化路线和故障时间表的 SHA-256，校验完整模板字节及键集，锁定 PX4 镜像和 `pinned` 参数档、同源 DEM 与 home 圆盘（半径 16 m，中心 DEM 坐标 `[0, 0, 318.23]`，高程单位为 m AMSL）。仍要求经验证的 site bounds、runner 自有的无签名 SITL 传输，以及故障触发时新鲜的稳态 MC 读数。旧模板和不带 `--wire-v2` 的用例不变。
+
+该作用域让用例进入采集路径，不代表已观察到 R1/L1。没有同帧校准生产器时，`visible_evidence_gaps` 保留 `distance_error_m: null`、电量区间、可执行恢复路径和落点证据的缺口；空 `suffixes` 表示没有已认证的 `continue` 扫掠。模式读回与触地标记不能替代同一 DEM 坐标系下带误差界的落点观测。不得使用首末 NED 样本差或 17% 目标电量补足这些证据。`wire-v2-report.json` 逐票列出对拍和 native 命令链，缺实证时 `positive_evidence` 为 `HOLD`。
 
 ## `return(home)` 与 `land-now`
 

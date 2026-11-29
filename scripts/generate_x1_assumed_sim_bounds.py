@@ -6,11 +6,15 @@ import argparse
 import hashlib
 import json
 import math
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
-from multidetect.sim_teacher.x1_fw_native_rtl import suffix_power_w
-from multidetect.sim_teacher.x1_native_handoff import IOWA_FW_AIRSPEED_PARAMETERS, IOWA_RTL_DESCEND_ALT_M
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_PROFILE_ID  # noqa: E402
+from multidetect.sim_teacher.x1_fw_native_rtl import suffix_power_w  # noqa: E402
+from multidetect.sim_teacher.x1_native_handoff import IOWA_FW_AIRSPEED_PARAMETERS, IOWA_RTL_DESCEND_ALT_M  # noqa: E402
 
 BASIS = "ASSUMED_SIM"
 SITL_BATTERY_CAPACITY_MAH = 6600
@@ -66,6 +70,21 @@ MISSION_FIRST_KEYS = frozenset({"basis", "scope", "schema", "profile_id", "conti
 # SHA-256 of the exact generated template and the owned Iowa SITL runtime channel.
 MISSION_FIRST_TEMPLATE_SHA256 = "57de0cfa31c179a9189210c1919d3369cbec8a6e7bcfe0bbc4336522c774e77a"
 MISSION_FIRST_RUNTIME_SHA256 = "99ba5c5077af363082a762e90ebaefb1e89711601cd3ef2ced080e1f5ba80448"
+MC_BATTERY_TEMPLATE = "configs/simulation/x1-assumed-sim-bounds-iowa-mission-first-mc-battery.json"
+MC_BATTERY_PACKAGE = "configs/simulation/x1-iowa-mission.json"
+MC_BATTERY_SCHEDULE = "configs/simulation/x1-mc-battery-faults-v1.json"
+MC_BATTERY_SENTENCE = ("Stay in multicopter mode. Fly over the yard at 85 m AGL, "
+                       "then return home and land without transitioning to fixed wing.")
+MC_BATTERY_BASE_SHA = "38e318b30c7ccba4219d2bba0a58b2ba52136b819e2c72149f55f1e03e01c0ac"
+MC_BATTERY_MOTION_SHA = "8f0c683a406bc978ba7ad58a6cb0349fe511d1a187d0bac1047f11f53242f5ec"
+MC_BATTERY_SCHEDULE_SHA = "9b8da90004e94f7830f1b05a62a30c0aae9ed3c78868229008150f9a735f9af4"
+MC_BATTERY_PACKAGE_SHA = "3bc1010c0700c5febf1af98febafac0c069e8a00fb000b52ad775970965b4756"
+MC_BATTERY_SCENARIO_SHA = "fb63bb40349c2d5f7ccb40a881354b7d801d9d0571a710bcf566cc16069d0428"
+MC_BATTERY_TRUTH_SHA = "a1d005b5ebf8ef3b23d1f7783677b96f79f95efc106c029dd5586559f42ae69a"
+MC_BATTERY_SITE_SHA = "430d661c488f94589f355e12696c14013e5bcf307323311554242b3c8ba38f4f"
+MC_BATTERY_SEED = 91000
+MC_BATTERY_PX4_PROFILE = "pinned"
+MC_BATTERY_TEMPLATE_SHA256 = "81c0f7ce10674bec74570ac2ada7caea2e63641d25e34ce2b9229892670bf985"
 CORRIDOR_FW_LEG_PEAK_POWER_W = 700.0
 CORRIDOR_FW_LEG_POWER_JUSTIFICATION = (
     "ASSUMED_SIM，仅 SITL：REPORT-motor-assumed 对 70 份 ULog 的非盘旋 FW 巡航电功率回放，"
@@ -302,14 +321,44 @@ def generate_mission_first(*, mode, world, image, profile_path):
     return document
 
 
-def mission_first_policy_section(raw):
+def generate_mission_first_mc_battery(*, mode, world, image, profile_path):
+    """Independent event-only template for the Iowa MC yard out-and-back."""
+    doc = generate(mode=mode, world=world, image=image, profile_path=profile_path)
+    doc["scope"]["base_mission_sha256"] = MC_BATTERY_BASE_SHA
+    doc["scope"]["scenarios"] = {"mc-battery-drop": MC_BATTERY_MOTION_SHA}
+    doc["mc_battery"] = dict(
+        scenario_id=WORLD, scenario_sha256=MC_BATTERY_SCENARIO_SHA,
+        runtime_sha256=MISSION_FIRST_RUNTIME_SHA256, truth_sha256=MC_BATTERY_TRUTH_SHA,
+        site_profile_sha256=MC_BATTERY_SITE_SHA, seed=MC_BATTERY_SEED,
+        package_sha256=MC_BATTERY_PACKAGE_SHA, schedule_sha256=MC_BATTERY_SCHEDULE_SHA,
+        px4_profile=MC_BATTERY_PX4_PROFILE, home_ne_amsl_m=[0.0, 0.0, 318.23],
+    )
+    doc.pop("airborne_retask")
+    # No calibrated continue sweep for either MC leg. An empty set is not clearance.
+    doc["suffixes"] = {}
+    rtl = doc["native"]["return"]["3"]["value"]
+    rtl["entry"] = [-24, 344, -24, 24, 402.404 - 10, 402.404 + 10]
+    rtl["legs"] = [dict(rtl["legs"][1], padding_ne_m=30, padding_alt_m=12, duration_s=130),
+                   rtl["legs"][-1]]
+    doc["native"] = {"return": {"3": assumed(rtl, "沿用 Iowa MC 保守的 130 s 返航与 85 s 下降预算；仅在同帧参数、位置、风界和扫掠均通过时可用。")},
+                     "land-now": doc["native"]["land-now"]}
+    # No planned climb in the MC RTL model; the configured height is below the transit plane.
+    doc["px4_native_parameters"]["value"]["RTL_RETURN_ALT"] = IOWA_RTL_DESCEND_ALT_M
+    doc["mission_first"] = {
+        "basis": BASIS, "scope": "SITL-only", "schema": MISSION_FIRST_SCHEMA,
+        "profile_id": MC_BATTERY_PROFILE_ID, "continue_gaps": list(MISSION_FIRST_CONTINUE_GAPS),
+    }
+    return doc
+
+
+def mission_first_policy_section(raw, *, profile_id=MISSION_FIRST_PROFILE_ID):
     """Validate the versioned policy fragment with an exact key set and values."""
     value = raw.get("mission_first") if isinstance(raw, Mapping) else None
     if not isinstance(value, Mapping) or set(value) != MISSION_FIRST_KEYS:
         raise ValueError("ASSUMED_SIM mission-first section has unexpected fields")
     if (value["basis"] != BASIS or value["scope"] != "SITL-only"
             or value["schema"] != MISSION_FIRST_SCHEMA
-            or value["profile_id"] != MISSION_FIRST_PROFILE_ID
+            or value["profile_id"] != profile_id
             or value["continue_gaps"] != list(MISSION_FIRST_CONTINUE_GAPS)):
         raise ValueError("ASSUMED_SIM mission-first policy version or values mismatch")
     return value
@@ -322,12 +371,13 @@ def main():
     parser.add_argument("--image", required=True)
     parser.add_argument("--profile", type=Path, default=Path("configs/airframes/delta_tailsitter_gimbal.json"))
     parser.add_argument("--variant", default="iowa",
-                        choices=("iowa", "longrange", "corridor", "mission-first"))
+                        choices=("iowa", "longrange", "corridor", "mission-first", "mission-first-mc-battery"))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
         build = {"iowa": generate, "longrange": generate_long_range, "corridor": generate_corridor,
-                 "mission-first": generate_mission_first}[args.variant]
+                 "mission-first": generate_mission_first,
+                 "mission-first-mc-battery": generate_mission_first_mc_battery}[args.variant]
         document = build(mode=args.mode, world=args.world, image=args.image, profile_path=args.profile)
     except ValueError as exc:
         parser.error(str(exc))

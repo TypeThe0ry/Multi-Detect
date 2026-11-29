@@ -207,12 +207,26 @@ class X1MotionProofBuilder:
                  terrain_error_m: float | None = None,
                  obstacle_clearance: Callable[[Box], float | None] | None = None,
                  execution_sweep: Callable[[Decision, RuntimeFrame], ExecutionSweep | None] | None = None,
-                 corridor: X1CorridorLowering | None = None):
+                 corridor: X1CorridorLowering | None = None, mc_battery: bool = False):
         self.package, self.profile, self.terrain = package, profile, terrain
         self.terrain_error_m, self.obstacle_clearance = terrain_error_m, obstacle_clearance
         self.execution_sweep = execution_sweep
         self._corridor = corridor
-        if corridor is None:
+        self._mc_battery = mc_battery
+        if mc_battery:
+            if (corridor is not None or package.mode != "sim" or not _number(mission_radius_m, 0.001, 100_000)
+                    or tuple(s.primitive for s in steps) != (
+                        "vtol_takeoff", "mc_goto_waypoint", "mc_return_to_home", "vtol_land")
+                    or any(s.command is None or s.command.kind != "mc_reposition" or s.command.mode != "MC"
+                           for s in steps[1:3])):
+                raise ValueError("expected the admitted X1 MC out-and-back lowering")
+            self.home_ne = tuple(package.document["home"])
+            self.home_z = terrain.sample_local(*self.home_ne).elevation_m
+            n, e, down = steps[1].command.target_ned
+            if steps[2].command.target_ned != (0.0, 0.0, down) or not math.hypot(n, e) > 0:
+                raise ValueError("expected a common MC transit height and a home terminal")
+            self.home_arrival = (*self.home_ne, self.home_z - down)
+        elif corridor is None:
             if tuple(s.primitive for s in steps) != (
                 "vtol_takeoff", "fw_transition", "fw_goto_waypoint", "back_transition", "mc_return_to_home", "vtol_land"
             ) or not _number(mission_radius_m, 0.001, 100_000):
@@ -548,6 +562,16 @@ class X1MotionProofBuilder:
         groups = _phase_groups(sweep.legs)
         phases = tuple(group[0].phase for group in groups)
         first, last = sweep.legs[0].start, sweep.legs[-1].end
+        if self._mc_battery:
+            if frame.vtol_state != "mc" or frame.active_motion_index not in (0, 1) or native_fw_rtl:
+                return False
+            if d.action == "land-now":
+                return phases == ("landing",) and all(_same(first[:2], x.end[:2]) for x in sweep.legs)
+            return (d.action == "return" and phases == ("mc", "landing")
+                    and _same(last, (*self.home_ne, self.home_z))
+                    and _same(groups[-1][0].start, self.home_arrival)
+                    and all(_same(x.start[:2], self.home_ne) and _same(x.end[:2], self.home_ne)
+                            for x in groups[-1]))
         if native_fw_rtl:
             # Direct native RTL uses the mission package corridor (checked by
             # _fence_clear), not the narrow compiled straight-line connector.

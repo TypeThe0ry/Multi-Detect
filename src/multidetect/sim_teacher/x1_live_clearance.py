@@ -23,7 +23,7 @@ from multidetect.autonomy.x1_motion_proof import (
 from multidetect.autonomy.x1_perception_tools import soc_energy_interval
 from multidetect.autonomy.x1_contingency_state import require_token
 from multidetect.autonomy.x1_wind_estimate import WindReading
-from multidetect.autonomy.x1_sitl_policy import matches_package
+from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_PROFILE_ID, matches_package
 from multidetect.autonomy.x1_visible_calibration import (
     BASIS, BatteryProof, SitlBatteryProducer, VisibleFrameCapture, VisibleFrameProof,
     _digest, derive_visible_package_constants,
@@ -240,7 +240,7 @@ def _hold(raw, terrain, *, corridor_fw_legs=None):
                       airspeed=airspeed, **common)
 
 
-def parse_native(raw, terrain, *, corridor_fw_legs=None):
+def parse_native(raw, terrain, *, corridor_fw_legs=None, mc_battery=False):
     """Validate host bounds for native return, land-now and hold sites."""
     if not isinstance(raw, Mapping) or not set(raw) <= {"return", "land-now", "holds"} or not raw:
         raise ValueError("invalid native bound sections")
@@ -251,6 +251,13 @@ def parse_native(raw, terrain, *, corridor_fw_legs=None):
         raise ValueError("native land-now is bounded only for the MC return step")
     if not isinstance(holds, Mapping) or len(holds) > 8:
         raise ValueError("expected at most 8 hold sites")
+    if mc_battery:
+        if corridor_fw_legs is not None or set(returns) != {"3"} or set(landings) != {"3"} or holds:
+            raise ValueError("expected only the sealed MC battery native bounds")
+        # The collector numbers command-bearing legs from zero. Both MC slots
+        # can use the same entry/pad-gated native bounds; neither is a FW slot.
+        return ({i: _suffix(returns["3"], 3) for i in (0, 1)},
+                {i: _land_now(landings["3"]) for i in (0, 1)}, {})
     if corridor_fw_legs is None:
         # Single-waypoint path is left exactly as it was before the corridor
         # step: manifest keys are used verbatim and holds are still 1..3.
@@ -288,7 +295,13 @@ class LiveContinueEvidence:
                  visible_provider=None, mission_first_capability=None, visible_site_bounds=None,
                  visible_dynamics_sha256=None):
         self.assumed_sim = assumed_sim
-        if mission_first_enabled and (corridor is None or package.mode != "sim" or assumed_sim is None):
+        self.mc_battery = (
+            mission_first_enabled and corridor is None and mission_first_capability is not None
+            and matches_package(mission_first_capability, package)
+            and mission_first_capability.profile_id == MC_BATTERY_PROFILE_ID
+        )
+        if mission_first_enabled and ((corridor is None and not self.mc_battery)
+                                      or package.mode != "sim" or assumed_sim is None):
             raise ValueError("mission-first evidence requires a scoped SITL corridor")
         self.mission_first_enabled = mission_first_enabled
         if visible_provider is not None and (
@@ -310,8 +323,7 @@ class LiveContinueEvidence:
         self.corridor = corridor
         self._corridor_rtl = None
         self._corridor_hold_exits = {}
-        if corridor is not None:
-            self._corridor_wind = None
+        self._corridor_wind = None
         self.retask_bounds = (assumed_sim or {}).get("airborne_retask")
         self.stage_retask = None
         self.installed_at = None
@@ -359,12 +371,15 @@ class LiveContinueEvidence:
                     battery, "max_voltage_v", "soc_error_pct", "consumption_error_wh")
                 battery_bounds = (number(voltage, "voltage upper bound", minimum=0.001),
                                   number(soc_error, "SOC error"), number(consumed_error, "consumption error"))
-                if not isinstance(suffixes, Mapping) or not set(suffixes) <= {"1", "2", "3"}:
+                if (not isinstance(suffixes, Mapping) or not set(suffixes) <= {"1", "2", "3"}
+                        or (self.mc_battery and suffixes)):
                     raise ValueError("invalid suffix indices")
                 self.suffixes = {int(index): _suffix(raw, int(index)) for index, raw in suffixes.items()}
                 if native is not None:
                     options = {"corridor_fw_legs": len(corridor.legs)} if corridor is not None else {}
-                    self.native_returns, self.native_landings, self.holds = parse_native(native, terrain, **options)
+                    self.native_returns, self.native_landings, self.holds = parse_native(
+                        native, terrain, mc_battery=self.mc_battery, **options,
+                    )
                 self.pad, self.battery_bounds = landing_pad, battery_bounds
             except ValueError:
                 if self.assumed_sim is not None:
@@ -375,7 +390,7 @@ class LiveContinueEvidence:
             package, profile, terrain, steps,
             mission_radius_m=package.document["x1_planning"]["max_distance_from_home_m"],
             terrain_error_m=terrain_error, obstacle_clearance=obstacle_clearance,
-            corridor=corridor,
+            corridor=corridor, mc_battery=self.mc_battery,
         )
         fw_rtl = (assumed_sim or {}).get("fw_rtl")
         if (self.pad is not None and package.mode == "sim" and self.basis == "ASSUMED_SIM"
@@ -755,7 +770,7 @@ class LiveContinueEvidence:
         sweep = None
         index, start = frame.active_motion_index, frame.position_ne_amsl
         action = decision.action
-        steady = _SUFFIXES[index][0] if index in _SUFFIXES else None
+        steady = "mc" if self.mc_battery and index in (0, 1) else _SUFFIXES[index][0] if index in _SUFFIXES else None
         if self.corridor is not None:
             return self._corridor_proof(decision, frame)
         if action == "retask" and self.retask_bounds is not None:
@@ -823,7 +838,7 @@ class LiveContinueEvidence:
                                                      motion=legacy.mission_first_motion)
             return legacy
         candidate = legacy
-        if (isinstance(frame, MissionFirstFrame) and frame.mission_first_inputs is not None
+        if (self.corridor is not None and isinstance(frame, MissionFirstFrame) and frame.mission_first_inputs is not None
                 and frame.installed_plan_sha256 is None and frame.position_ne_amsl is not None
                 and self._entered(("continue", frame.active_motion_index), frame.position_ne_amsl)
                 and (self.pad is None or not getattr(legacy, "mission_first", None))):
