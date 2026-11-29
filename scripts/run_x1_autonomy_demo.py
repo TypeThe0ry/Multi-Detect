@@ -30,7 +30,7 @@ from multidetect.autonomy.mission_planner import compile_mission_plan, plan_json
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads  # noqa: E402
 from multidetect.autonomy.x1_mission import AGL_MIN_M, X1PlanError, build_x1_mission_steps  # noqa: E402
 from multidetect.autonomy.x1_perception_tools import (  # noqa: E402
-    TOOL_SCHEMA, GimbalReading, PerceptionSources, RouteReading, ToolRunner,
+    TOOL_SCHEMA, BatteryReading, GimbalReading, PerceptionSources, RouteReading, ToolRunner,
 )
 from multidetect.autonomy.x1_plan import (  # noqa: E402
     X1_CAPABILITY, corridor_primitives_input, one_waypoint_primitives_input, x1_planner_context,
@@ -494,11 +494,44 @@ def load_assumed_sim(path, *, package, site, collector_plan, faults, site_bounds
                                 assumed_sim_corridor=bounds), assumed_bounds, state
 
 
+def bounded_battery_reading(package, row):
+    """Return the training-side bounded energy payload for one MAVLink sample.
+
+    ``remaining_wh`` is the nominal SOC conversion. ``absolute_error_wh`` is a
+    conservative additive bound: the SOC error in percentage points times the
+    capacity, plus the consumption error already expressed in Wh. The lower
+    bound is therefore ``remaining_wh - absolute_error_wh``. Missing rows,
+    out-of-range SOC, or incomplete bounds return ``None`` so the tool stays
+    fail-closed as ``bounded_energy_unavailable``.
+    """
+    if not isinstance(row, dict):
+        return None
+    pct, received_ns = row.get("battery_remaining"), row.get("receive_monotonic_ns")
+    if type(pct) is not int or not 0 <= pct <= 100 or type(received_ns) is not int or received_ns < 0:
+        return None
+    document = package.document
+    budget = document.get("budget")
+    evidence = document.get("x1_live_evidence")
+    battery = evidence.get("battery") if isinstance(evidence, dict) else None
+    capacity = budget.get("battery_capacity_wh") if isinstance(budget, dict) else None
+    soc_error = battery.get("soc_error_pct") if isinstance(battery, dict) else None
+    consumption_error = battery.get("consumption_error_wh") if isinstance(battery, dict) else None
+    if any(
+        type(value) not in (int, float) or not math.isfinite(value) or value < 0
+        for value in (capacity, soc_error, consumption_error)
+    ) or capacity <= 0:
+        return None
+    remaining_wh = pct / 100.0 * capacity
+    absolute_error_wh = soc_error / 100.0 * capacity + consumption_error
+    stamp = received_ns // 1_000_000
+    return BatteryReading(float(pct), stamp, remaining_wh, absolute_error_wh, stamp)
+
+
 def demo_perception(package, profile, dem, steps, *, max_calls=3):
     """Publish readbacks and labelled SIM fixtures, never collector vehicle ports."""
     from scripts.collect_sim_teacher_episodes import _gimbal_readback
 
-    current = SimpleNamespace(route=None, gimbal=None, injected_target=None)
+    current = SimpleNamespace(route=None, gimbal=None, injected_target=None, battery=None)
     home_ne = tuple(package.document["home"])
     home = dem.sample_local(*home_ne).elevation_m
     geometry = profile.camera.gimbal
@@ -521,6 +554,7 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3):
                                       (point[0] - home_ne[0], point[1] - home_ne[1], home - point[2]),
                                       (*home_ne, home), AGL_MIN_M)
                          if point is not None and 0 <= active_index < len(active_route) else None)
+        current.battery = bounded_battery_reading(package, samples.get("BATTERY_STATUS"))
         current.gimbal = None
         sample = hold.session.latest_attitude if hold is not None else None
         if sample is None:
@@ -537,6 +571,7 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3):
         current.gimbal = GimbalReading(received_ns // 1_000_000, readback, geometry.get("angle_range_deg"))
 
     return (ToolRunner(PerceptionSources(route=lambda: current.route, gimbal=lambda: current.gimbal,
+                                         battery=lambda: current.battery,
                                          dem=dem, profile=profile,
                                          injected_target=lambda: current.injected_target), max_calls=max_calls), publish)
 

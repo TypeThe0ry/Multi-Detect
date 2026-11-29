@@ -243,6 +243,88 @@ def test_demo_publishes_existing_route_dem_and_gimbal_without_passing_write_port
     assert observe("gimbal_state")["error"] == "gimbal_readback_unavailable"
 
 
+def test_demo_battery_provider_publishes_the_training_bounded_payload(dem):
+    package = SimpleNamespace(document={
+        "home": (5.0, 0.0),
+        "budget": {"battery_capacity_wh": 97.68},
+        "x1_live_evidence": {"battery": {"max_voltage_v": 17.0, "soc_error_pct": 1.0,
+                                         "consumption_error_wh": 0.25}},
+    })
+    runner, publish = demo_perception(package, load_airframe_profile(PROFILE), dem, ())
+
+    def observe():
+        results = []
+
+        def backend(turn):
+            if turn["perception"]["call_index"] == 0:
+                return call(turn, "battery_status")
+            results.append(turn["perception"]["results"][0])
+            return action(turn)
+
+        req = request(time.monotonic_ns() // 1_000_000 + 2_000)
+        runner.run(req, backend, req["deadline_ms"])
+        return results[0]
+
+    for percent in (17, 50, 100):
+        stamp = time.monotonic_ns()
+        publish(SimpleNamespace(native_active=False), 0,
+                {"BATTERY_STATUS": {"battery_remaining": percent, "receive_monotonic_ns": stamp}},
+                None, stamp // 1_000_000, True)
+        row = observe()
+        assert row["ok"] and row["source"] == "battery_bounded_energy"
+        assert set(row["data"]) == {"percent", "remaining_wh", "absolute_error_wh"}
+        assert row["data"]["percent"] == percent
+        assert row["data"]["remaining_wh"] == pytest.approx(percent / 100.0 * 97.68)
+        assert row["data"]["absolute_error_wh"] == pytest.approx(0.01 * 97.68 + 0.25)
+        assert row["data"]["remaining_wh"] - row["data"]["absolute_error_wh"] >= 0
+
+
+def test_demo_battery_provider_fails_closed_without_fresh_bounded_evidence(dem):
+    package = SimpleNamespace(document={
+        "home": (5.0, 0.0),
+        "budget": {"battery_capacity_wh": 97.68},
+        "x1_live_evidence": {"battery": {"max_voltage_v": 17.0, "soc_error_pct": 1.0,
+                                         "consumption_error_wh": 0.25}},
+    })
+    runner, publish = demo_perception(package, load_airframe_profile(PROFILE), dem, ())
+
+    def observe():
+        results = []
+
+        def backend(turn):
+            if turn["perception"]["call_index"] == 0:
+                return call(turn, "battery_status")
+            results.append(turn["perception"]["results"][0])
+            return action(turn)
+
+        req = request(time.monotonic_ns() // 1_000_000 + 2_000)
+        runner.run(req, backend, req["deadline_ms"])
+        return results[0]
+
+    publish(SimpleNamespace(native_active=False), 0, {}, None, time.monotonic_ns() // 1_000_000, True)
+    missing = observe()
+    assert missing["ok"] is False and missing["data"] is None
+    assert missing["error"] == "bounded_energy_unavailable"
+
+    stale = time.monotonic_ns() - 1_200_000_000
+    publish(SimpleNamespace(native_active=False), 0,
+            {"BATTERY_STATUS": {"battery_remaining": 50, "receive_monotonic_ns": stale}},
+            None, stale // 1_000_000, True)
+    expired = observe()
+    assert expired["ok"] is False and expired["data"] is None
+    assert expired["error"] == "stale_observation"
+
+    no_bounds = SimpleNamespace(document={"home": (5.0, 0.0), "budget": {"battery_capacity_wh": 97.68}})
+    runner, publish = demo_perception(no_bounds, load_airframe_profile(PROFILE), dem, ())
+    stamp = time.monotonic_ns()
+    publish(SimpleNamespace(native_active=False), 0,
+            {"BATTERY_STATUS": {"battery_remaining": 50, "receive_monotonic_ns": stamp}},
+            None, stamp // 1_000_000, True)
+    unbounded = observe()
+    assert unbounded["ok"] is False and unbounded["data"] is None
+    assert unbounded["error"] == "bounded_energy_unavailable"
+
+
 def test_target_visibility_requires_visual_confirmation_and_energy_requires_bound():
     update = SimpleNamespace(
         primary_track_id="target:4",
