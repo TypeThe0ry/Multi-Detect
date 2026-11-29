@@ -1,8 +1,8 @@
 # X1 电机电气模型（框架，参数待 TT 提供）
 
-状态：`ASSUMED_SIM` 纯计算框架。**尚未接入 Gazebo/PX4，未改任何安全判定、配置、任务包或机架 profile。**  
-代码：`src/multidetect/sim_teacher/x1_motor_electrical.py`  
-离线回放：`scripts/analyze_x1_fw_power_electrical.py`  
+状态：`ASSUMED_SIM` 纯计算框架。**尚未接入 Gazebo/PX4，未改任何安全判定、配置、任务包或机架 profile。**
+代码：`src/multidetect/sim_teacher/x1_motor_electrical.py`
+离线回放：`scripts/analyze_x1_fw_power_electrical.py`
 容量影响复现：`scripts/analyze_x1_battery_capacity_impact.py`
 
 ## 1. 为什么需要这一层
@@ -104,7 +104,7 @@ C 率按 `I_bus / 6.6 Ah` 计算；只有提供 `pack_max_discharge_c` 时才给
 
 - 本模型只新增纯计算和离线回放；**没有改** `x1_corridor_energy.py`、`x1_plan.py`、MotionProof、executor、PX4 参数或任务包。
 - `REPORT-power.md` 的 `P_elec = P_mech_ref / η` 是效率区间反推；本模型把 `η` 拆成电机铜损/空载损耗（`Rm`、`i0`）与 ESC 效率（`esc_eff`），参数到位后可给出更可解释的区间。
-- 离线回放读 `esc_status.esc_rpm`。在 matrix2 的 X1 ULog 中该字段最大值约 1100，和 Gazebo `maxRotVelocity=1100 rad/s` 一致，说明该镜像把 Gazebo 电机角速度直接写进 `esc_rpm`，不是机械 rpm。脚本 `--esc-rpm-unit auto` 在 `≤2000` 时按 `rad/s` 解释，可用 `--esc-rpm-unit rpm` 明确覆盖。
+- 离线回放读 `esc_status.esc_rpm`。在 matrix2 的 X1 ULog 中该字段最大值约 1100，和 Gazebo `maxRotVelocity=1100 rad/s` 一致。脚本 `--esc-rpm-unit auto` 据此使用上限启发式，在 `≤2000` 时按 `rad/s` 解释。仅凭幅值无法确定单位，对其他镜像或真实日志应显式传 `--esc-rpm-unit rad_s` 或 `rpm`。
 
 ## 6. 电池 74 Wh → 97.68 Wh 的影响
 
@@ -160,7 +160,8 @@ PYTHONPATH=src python scripts/analyze_x1_battery_capacity_impact.py
 
 ### 方案 A：离线回放（当前已实现）
 
-- 输入：ULog 的 `esc_status.esc_rpm`（或 `actuator_motors.control` 的 sqrt-thrust 映射）、`vtol_vehicle_status`、位置/空速。
+- 输入为 ULog 的 `esc_status.esc_rpm` 或 `actuator_motors.control` 的 sqrt-thrust 映射，以及 `vtol_vehicle_status`、位置和空速。默认优先使用电机转速全部有效的 ESC 行。没有这样的行时，回退到电机指令。显式选择 ESC 时，缺少完整转速会报错。
+- 过渡包括 PX4 的两个过渡状态，以及 VTOL 状态切换后的短窗口。没有有效 VTOL 状态的日志会报错，回放汇总会列出失败和无可用样本的输入。
 - 输出：按 FW 巡航/爬升/下降、过渡、MC 悬停等相位的 P50/P95/max、峰值母线电流、ESC 80 A 越限、6600 mAh 巡航续航。
 - 优点：零镜像/PX4 改动，可重复，适合参数到位后快速复核。
 - 局限：仍是模型回放，不是 V×A 实测；不能闭环影响 PX4 电量估计或 failsafe。

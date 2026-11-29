@@ -71,3 +71,44 @@ def test_phase_classifier_covers_fw_mc_and_transition() -> None:
     assert replay.classify_phase(
         state=4, since_transition_s=10.0, vz_mps=0.0,
         ground_speed_mps=15.0, true_airspeed_mps=5.0) is None
+
+
+def test_incomplete_esc_data_uses_actuator_fallback(tmp_path) -> None:
+    log = tmp_path / "fixture.ulg"
+    topics = {
+        "actuator_motors": {"timestamp": [2_000_000],
+                            **{f"control[{i}]": [0.25] for i in range(4)}},
+        "esc_status": {"timestamp": [2_000_000],
+                       **{f"esc[{i}].esc_rpm": [600.0] for i in range(3)}},
+    }
+    times, speeds, source = replay._omega_arrays(log, topics, "auto", "rad_s")
+    assert times == [2.0]
+    assert speeds == [(550.0,) * 4]
+    assert source.startswith("actuator_motors")
+    with pytest.raises(ValueError, match="no complete ESC speed samples"):
+        replay._omega_arrays(log, topics, "esc_rpm", "rad_s")
+
+
+def test_esc_rpm_uses_its_own_timestamps_and_omits_invalid_rows(tmp_path) -> None:
+    topics = {"esc_status": {"timestamp": [2_000_000, 3_000_000], **{
+        f"esc[{i}].esc_rpm": [600.0, float("nan")] for i in range(4)
+    }}}
+    times, speeds, source = replay._omega_arrays(tmp_path / "fixture.ulg", topics, "esc_rpm", "rpm")
+    assert times == [2.0]
+    assert speeds[0] == pytest.approx((62.8318530718,) * 4)
+    assert source.endswith("(rpm)")
+
+
+@pytest.mark.parametrize("timeline", [replay.VtolTimeline([], []), replay.VtolTimeline([3.0], [3])])
+def test_missing_vtol_state_does_not_count_as_transition(timeline) -> None:
+    state, elapsed = timeline.at(2.0)
+    assert replay.classify_phase(
+        state=state, since_transition_s=elapsed, vz_mps=0.0,
+        ground_speed_mps=0.0, true_airspeed_mps=0.0) is None
+
+
+@pytest.mark.parametrize("state", [1, 2])
+def test_explicit_transition_state_counts_after_two_seconds(state) -> None:
+    assert replay.classify_phase(
+        state=state, since_transition_s=5.0, vz_mps=0.0,
+        ground_speed_mps=15.0, true_airspeed_mps=15.0) == "transition"

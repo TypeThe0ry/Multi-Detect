@@ -70,6 +70,7 @@ class ReplaySample:
     c_rate: float
     esc_over: bool
     c_rate_over: bool | None
+    omega_source: str
 
 
 @dataclasses.dataclass
@@ -96,11 +97,9 @@ class VtolTimeline:
     state: list[int]
 
     def at(self, t: float) -> tuple[int, float]:
-        if not self.timestamp_s:
-            return -1, 0.0
         index = bisect.bisect_right(self.timestamp_s, t) - 1
         if index < 0:
-            index = 0
+            return -1, math.inf
         return self.state[index], t - self.timestamp_s[index]
 
 
@@ -192,7 +191,7 @@ def _flight_id(path: Path) -> str:
         case = parts[index - 1] if index else "?"
         if index + 2 < len(parts) and parts[index + 1] == "episodes":
             return f"{case}/{parts[index + 2]}"
-    return path.parent.name
+    return str(path)
 
 
 def discover_logs(sources: Iterable[Path]) -> list[Path]:
@@ -258,9 +257,9 @@ def classify_phase(
     ground_speed_mps: float,
     true_airspeed_mps: float,
 ) -> str | None:
-    if not math.isfinite(vz_mps):
+    if state not in {1, 2, 3, 4} or not math.isfinite(vz_mps):
         return None
-    if since_transition_s < 2.0:
+    if state in {1, 2} or since_transition_s < 2.0:
         return "transition"
     if state == 3:
         if abs(vz_mps) < 0.5 and ground_speed_mps < 2.0:
@@ -288,52 +287,42 @@ def _omega_arrays(
     topics: dict[str, Any],
     omega_source: str,
     esc_rpm_unit: str,
+    motor_count: int = 4,
 ) -> tuple[list[float], list[tuple[float, ...]], str]:
-    motors = topics.get("actuator_motors")
-    if not motors or "timestamp" not in motors:
-        raise ValueError(f"{path}: no actuator_motors topic")
-    timestamps = [float(value) / 1e6 for value in motors["timestamp"]]
-    controls = _columns(motors, [f"control[{i}]" for i in range(4)])
-
-    esc = topics.get("esc_status")
-    rpm_series: list[ModelSeries] = []
-    esc_max = 0.0
-    if esc and "timestamp" in esc:
-        for index in range(4):
-            key = f"esc[{index}].esc_rpm"
-            series = _series(esc, key)
-            rpm_series.append(series)
-            if series.values:
-                esc_max = max(esc_max, max(abs(value) for value in series.values))
-
-    use_esc = omega_source in {"auto", "esc_rpm"} and any(series.values for series in rpm_series)
-    if omega_source == "esc_rpm" and not use_esc:
-        raise ValueError(f"{path}: requested esc_rpm but esc_status.esc_rpm is absent/empty")
-    if use_esc:
-        unit = esc_rpm_unit
-        if unit == "auto":
-            unit = "rad_s" if esc_max <= 2000.0 else "rpm"
-        scale = 1.0 if unit == "rad_s" else 2.0 * math.pi / 60.0
-        source = f"esc_status.esc_rpm ({unit})"
-    else:
-        scale = 0.0
-        source = "actuator_motors.control (gz sqrt-thrust mapping)"
+    if omega_source != "actuator_motors":
+        esc = topics.get("esc_status", {})
+        keys = [f"esc[{i}].esc_rpm" for i in range(motor_count)]
+        if "timestamp" in esc and all(key in esc for key in keys):
+            rows = [
+                (float(t) / 1e6, tuple(abs(value) for value in values))
+                for t, *values in zip(esc["timestamp"], *_columns(esc, keys), strict=True)
+                if all(math.isfinite(value) for value in values)
+            ]
+            if rows:
+                unit = esc_rpm_unit
+                if unit == "auto":
+                    unit = "rad_s" if max(max(values) for _, values in rows) <= 2000 else "rpm"
+                scale = 1.0 if unit == "rad_s" else 2.0 * math.pi / 60.0
+                return (
+                    [t for t, _ in rows],
+                    [tuple(value * scale for value in values) for _, values in rows],
+                    f"esc_status.esc_rpm ({unit})",
+                )
         if omega_source == "esc_rpm":
-            raise ValueError(f"{path}: esc_rpm unavailable")
+            raise ValueError(f"{path}: no complete ESC speed samples for {motor_count} motors")
 
-    omegas: list[tuple[float, ...]] = []
-    for row, timestamp in enumerate(timestamps):
-        if use_esc:
-            values = tuple(
-                max(0.0, series.at(timestamp, 0.0)) * scale for series in rpm_series)
-        else:
-            values = tuple(
-                math.sqrt(min(max(controls[index][row], 0.0), 1.0)) * OMEGA_MAX_RAD_S
-                for index in range(4))
-        if any(not math.isfinite(value) for value in values):
-            values = tuple(0.0 for _ in values)
-        omegas.append(values)
-    return timestamps, omegas, source
+    motors = topics.get("actuator_motors", {})
+    keys = [f"control[{i}]" for i in range(motor_count)]
+    if "timestamp" not in motors or any(key not in motors for key in keys):
+        raise ValueError(f"{path}: no complete actuator_motors controls for {motor_count} motors")
+    rows = [
+        (float(t) / 1e6, tuple(math.sqrt(min(max(value, 0.0), 1.0)) * OMEGA_MAX_RAD_S
+                               for value in values))
+        for t, *values in zip(motors["timestamp"], *_columns(motors, keys), strict=True)
+        if all(math.isfinite(value) for value in values)
+    ]
+    return ([t for t, _ in rows], [values for _, values in rows],
+            "actuator_motors.control (gz sqrt-thrust mapping)")
 
 
 def replay_flight(
@@ -346,7 +335,8 @@ def replay_flight(
 ) -> list[ReplaySample]:
     params.require_complete()
     topics = _load_topics(path)
-    timestamps, omegas, _ = _omega_arrays(path, topics, omega_source, esc_rpm_unit)
+    timestamps, omegas, speed_source = _omega_arrays(
+        path, topics, omega_source, esc_rpm_unit, params.motor_count)
     position = (
         topics.get("vehicle_local_position_groundtruth")
         or topics.get("vehicle_local_position"))
@@ -358,6 +348,8 @@ def replay_flight(
     vy = _series(position, "vy")
     airspeed = _series(topics.get("airspeed_validated"), "true_airspeed_m_s")
     timeline = _vtol_timeline(topics.get("vtol_vehicle_status"))
+    if not any(state in {1, 2, 3, 4} for state in timeline.state):
+        raise ValueError(f"{path}: no usable vehicle_vtol_state in vtol_vehicle_status")
     flight = _flight_id(path)
 
     raw: list[tuple[float, str, tuple[float, ...]]] = []
@@ -397,6 +389,7 @@ def replay_flight(
             c_rate=state.c_rate,
             esc_over=state.esc_any_over_current,
             c_rate_over=state.c_rate_over_limit,
+            omega_source=speed_source,
         ))
         if previous is not None and 0.0 < timestamp - previous <= MAX_INTEGRATION_GAP_S:
             soc -= (
@@ -551,7 +544,8 @@ def _mapping_from_args(args: argparse.Namespace) -> dict[str, Any]:
                  "pack_internal_resistance_ohm", "pack_max_discharge_c"):
         value = getattr(args, name)
         if value is not None:
-            mapping[name] = value
+            target = mapping.get("motor_electrical")
+            (target if isinstance(target, dict) else mapping)[name] = value
     return mapping
 
 
@@ -575,27 +569,33 @@ def main(argv: list[str] | None = None) -> int:
 
     samples: list[ReplaySample] = []
     errors: dict[str, str] = {}
-    omega_sources: set[str] = set()
+    empty_flights: list[str] = []
     for path in logs:
         try:
             flight_samples = replay_flight(
                 path, params, omega_source=args.omega_source,
                 esc_rpm_unit=args.esc_rpm_unit, initial_soc=args.initial_soc)
             samples.extend(flight_samples)
-            if flight_samples:
-                topics = _load_topics(path)
-                _, _, source = _omega_arrays(path, topics, args.omega_source, args.esc_rpm_unit)
-                omega_sources.add(source)
+            if not flight_samples:
+                empty_flights.append(str(path))
         except Exception as exc:
-            errors[_flight_id(path)] = str(exc)
+            errors[str(path)] = str(exc)
 
     result = summarize(samples, params)
-    result["omega_sources"] = sorted(omega_sources)
+    result["omega_sources"] = sorted({sample.omega_source for sample in samples})
+    result["n_logs"] = len(logs)
+    result["empty_flights"] = empty_flights
     result["flight_errors"] = errors
     result["sources"] = [str(path) for path in sources]
     source_desc = ", ".join(str(path) for path in sources)
     markdown = render_markdown(result, source_desc)
     print(markdown)
+    print(f"ULogs: {len(logs)} input, {len(errors)} failed, {len(empty_flights)} without samples")
+    print(f"Speed sources: {', '.join(result['omega_sources']) or 'unavailable'}")
+    for path, error in errors.items():
+        print(f"- {path}: {error}")
+    for path in empty_flights:
+        print(f"- {path}: no classified powered samples")
     if args.json_out:
         args.json_out.write_text(
             json.dumps(result, indent=2, sort_keys=True, default=str), encoding="utf-8")

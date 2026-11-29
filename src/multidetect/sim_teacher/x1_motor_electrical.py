@@ -500,5 +500,3 @@ def sweep_bus_metrics(
             state=bus_state(omegas_rad_s, torques_nm, soc=soc, params=params),
         ))
     return tuple(rows)
-
-
