@@ -1,0 +1,76 @@
+[Unit]
+Description=X1 Altair contingency llama-server (LFM3-Omni-2B, localhost only)
+Documentation=file:/opt/x1-altair/README.md
+# This unit has no dependency on multi-detect.service and never opens a
+# MAVLink, serial, actuator or payload channel.  A consumer that already has a
+# flight-command path may add the optional drop-in
+# multi-detect-x1-altair.conf (After=/Wants= only).
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=x1altair
+Group=x1altair
+WorkingDirectory=/opt/x1-altair
+EnvironmentFile=/etc/x1-altair/runtime.env
+
+# Bind loopback only.  -ngl all, -c 8192, -np 1, --no-webui and
+# --cache-ram 0 match the live X1 decision runner.  The model and mmproj are
+# read-only; prompt/KV state is not cached in host RAM.
+ExecStartPre=/usr/bin/test -r ${X1_ALTAIR_MODEL_PATH}
+ExecStartPre=/usr/bin/test -r ${X1_ALTAIR_MMPROJ_PATH}
+ExecStart=/opt/x1-altair/bin/llama-server \
+    --model ${X1_ALTAIR_MODEL_PATH} \
+    --mmproj ${X1_ALTAIR_MMPROJ_PATH} \
+    --host ${X1_ALTAIR_HOST} \
+    --port ${X1_ALTAIR_PORT} \
+    -ngl all \
+    -c 8192 \
+    -np 1 \
+    --no-webui \
+    --cache-ram 0
+
+# llama-server does not implement sd_notify, so WatchdogSec cannot be used
+# without a supervisor wrapper.  Fail the start transaction unless /health
+# answers, and keep Restart=always for crash recovery.
+ExecStartPost=/opt/x1-altair/bin/x1-altair-healthcheck 300
+TimeoutStartSec=330
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+KillSignal=SIGINT
+OOMPolicy=stop
+
+# Orin Nano 8 GB unified-memory envelope.  Peak Altair budget is 3.5 GB
+# including the OS-visible working set of this service; MemorySwapMax=0
+# prevents silent swap thrash.  CPUQuota leaves the six Arm cores available
+# to the rest of the flight stack.
+MemoryHigh=3G
+MemoryMax=3500M
+MemorySwapMax=0
+CPUQuota=500%
+TasksMax=64
+LimitNOFILE=65536
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The service listens on 127.0.0.1 only; enforce that with the cgroup network
+# filter as well as the --host argument.
+IPAddressAllow=localhost
+IPAddressDeny=any
+ReadOnlyPaths=/opt/x1-altair/models
+ReadWritePaths=/var/cache/x1-altair /var/log/x1-altair
+
+[Install]
+WantedBy=multi-user.target
