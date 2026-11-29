@@ -18,6 +18,8 @@
 {"schema":"x1.contingency.tool.v1","tool":"battery_status","ok":false,"data":null,"source":"battery_bounded_energy","age_ms":null,"error":"bounded_energy_unavailable"}
 ```
 
+生产 live runner 的 `PerceptionSources.battery` 现在提供有界读数，载荷形态与训练侧一致：只取请求时新鲜的 `BATTERY_STATUS`（`id=0` 且 `0<=battery_remaining<=100`），`remaining_wh = pct/100 × budget.battery_capacity_wh`，`absolute_error_wh = x1_live_evidence.battery.soc_error_pct/100 × capacity + consumption_error_wh`，保守下界即 `remaining_wh − absolute_error_wh`。载荷只含 `percent/remaining_wh/absolute_error_wh`，不含 `reserve_wh`。缺测、越界或缺少任一边界时保持 `ok=false/data=null/error=bounded_energy_unavailable`；超过工具新鲜度阈值（1000 ms）时保持 `stale_observation`。该来源只补证据，不改变执行器、veto 或证明代码。
+
 ## 采样与验收
 
 - 覆盖无需工具、一次取得判断所需事实、多工具互补、调用次数耗尽、读数冲突、缺源、超时和过期。动作标签须有独立依据：不把故障名硬映射成某动作，不把过期／缺失值补成数值，也不把同一行为的模拟与实测证据混标。

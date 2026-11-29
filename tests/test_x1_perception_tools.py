@@ -314,6 +314,21 @@ def test_demo_battery_provider_fails_closed_without_fresh_bounded_evidence(dem):
     assert expired["ok"] is False and expired["data"] is None
     assert expired["error"] == "stale_observation"
 
+    # Only the primary battery id and an in-range state of charge are bounded
+    # evidence; anything else must stay fail-closed rather than guess a value.
+    for row in (
+        {"id": 1, "battery_remaining": 50},
+        {"id": 0, "battery_remaining": -1},
+        {"id": 0, "battery_remaining": 101},
+    ):
+        stamp = time.monotonic_ns()
+        publish(SimpleNamespace(native_active=False), 0,
+                {"BATTERY_STATUS": {**row, "receive_monotonic_ns": stamp}},
+                None, stamp // 1_000_000, True)
+        rejected = observe()
+        assert rejected["ok"] is False and rejected["data"] is None
+        assert rejected["error"] == "bounded_energy_unavailable"
+
     no_bounds = SimpleNamespace(document={"home": (5.0, 0.0), "budget": {"battery_capacity_wh": 97.68}})
     runner, publish = demo_perception(no_bounds, load_airframe_profile(PROFILE), dem, ())
     stamp = time.monotonic_ns()
