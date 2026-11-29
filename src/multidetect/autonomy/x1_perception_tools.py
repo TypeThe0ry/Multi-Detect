@@ -8,7 +8,8 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, wait
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from threading import Lock, Thread
 from typing import TYPE_CHECKING
 
@@ -26,6 +27,7 @@ from .x1_contingency_state import require_token
 
 if TYPE_CHECKING:
     from multidetect.onboard_runtime.camera import CameraCalibration
+    from multidetect.sim_teacher.x1_detector_config import DetectorConfig
     from multidetect.terrain_dem import LocalDemGrid
     from multidetect.unified_tracking import TargetPoolUpdate
 
@@ -34,6 +36,9 @@ if TYPE_CHECKING:
 
 TOOL_SCHEMA = "x1.contingency.tool.v1"
 TOOLS = ("look", "target_status", "gimbal_state", "terrain_ahead", "route_status", "battery_status")
+_DETECT_TOOLS = (*TOOLS, "detect")
+_DETECT_SOURCE = "rgb_detector"
+_DETECT_WINDOW_CALLS = 3
 _AXES = ("pitch", "roll", "yaw")
 _BODY_JOINT_FRAME = "body_FRD_C11_ZXY"
 _BODY_OR_HORIZON = {_BODY_JOINT_FRAME, "horizon_roll_pitch_vehicle_yaw_ZYX"}
@@ -82,14 +87,14 @@ class ToolCall:
     call_index: int
 
     @classmethod
-    def parse(cls, obj):
+    def parse(cls, obj, *, tools=TOOLS):
         if (
             not isinstance(obj, dict)
             or set(obj) != {"schema", "tool", "args", "request_id", "call_index"}
             or obj["schema"] != TOOL_SCHEMA
             or obj["args"] != {}
             or not isinstance(obj["tool"], str)
-            or obj["tool"] not in TOOLS
+            or obj["tool"] not in tools
             or type(obj["call_index"]) is not int
             or not 0 <= obj["call_index"] < _MAX_CALLS
         ):
@@ -116,6 +121,36 @@ class FrameSummary:
     detections: tuple[Detection, ...]
     gimbal: GimbalReading | None
     mode: str
+
+
+@dataclass(frozen=True, slots=True)
+class DetectorFrame:
+    """One RGB image snapshot; captured_ms uses the runner's monotonic clock."""
+
+    frame_id: str
+    captured_ms: int
+    image_bytes: bytes
+    frame_sha256: str = field(init=False)
+
+    def __post_init__(self):
+        require_token(self.frame_id)
+        _stamp(self.captured_ms)
+        if type(self.image_bytes) is not bytes or not self.image_bytes:
+            raise ValueError("detector frame requires nonempty immutable image bytes")
+        object.__setattr__(self, "frame_sha256", sha256(self.image_bytes).hexdigest())
+
+
+@dataclass(frozen=True, slots=True)
+class DetectorPrediction:
+    class_id: int
+    confidence: float
+    bbox_xyxy_norm: tuple[float, float, float, float]
+
+
+# The injection site must pair the callable with the selected DetectorConfig.
+DetectorProvider = Callable[
+    [DetectorFrame], list[DetectorPrediction] | tuple[DetectorPrediction, ...]
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +230,7 @@ class PerceptionSources:
     # Live energy can be derived from the host snapshot frozen on this request.
     battery_from_snapshot: Callable[[Mapping], BatteryReading | None] | None = None
     injected_target: Callable[[], InjectedTargetReading | None] | None = None
+    detector_frame: Callable[[], DetectorFrame | None] | None = None
 
 
 def _read(reader, reason):
@@ -416,6 +452,33 @@ _READERS = {
 }
 
 
+def _detector_records(predictions, config: DetectorConfig):
+    if not isinstance(predictions, (list, tuple)) or len(predictions) > 1_024:
+        raise ValueError("invalid detector output")
+    records = []
+    for prediction in predictions:
+        if not isinstance(prediction, DetectorPrediction):
+            raise ValueError("invalid detector prediction")
+        class_id = prediction.class_id
+        if type(class_id) is not int or not 0 <= class_id < len(config.classes):
+            raise ValueError("unknown detector class")
+        box = prediction.bbox_xyxy_norm
+        if not isinstance(box, (list, tuple)):
+            raise ValueError("invalid detector box")
+        x1, y1, x2, y2 = _vector(box, 4, 0, 1)
+        if x1 >= x2 or y1 >= y2:
+            raise ValueError("degenerate detector box")
+        label = config.classes[class_id]
+        records.append({
+            "class_id": class_id,
+            "class_name": label.source_name,
+            "canonical_label": label.canonical_label,
+            "confidence": _value(prediction.confidence, 0, 1),
+            "bbox_xyxy_norm": [x1, y1, x2, y2],
+        })
+    return records
+
+
 @dataclass(frozen=True, slots=True)
 class _Result:
     tool: str
@@ -433,16 +496,19 @@ class _Result:
             else:
                 age = now - min(self.stamps)
                 if age > max_age:
-                    error = "stale_observation"
+                    error = "stale_frame" if self.tool == "detect" else "stale_observation"
         return age, error
 
     def wire(self, now, max_age):
         age, error = self.status(now, max_age)
+        data = deepcopy(self.data) if error is None else None
+        if data is not None and self.tool == "detect":
+            data["age_ms"] = age
         return {
             "schema": TOOL_SCHEMA,
             "tool": self.tool,
             "ok": error is None,
-            "data": deepcopy(self.data) if error is None else None,
+            "data": data,
             "source": self.source,
             "age_ms": age,
             "error": error,
@@ -509,6 +575,8 @@ class ToolRunner:
         total_ms=2_500,
         max_age_ms=_MAX_OBSERVATION_AGE_MS,
         clock_ms=_now_ms,
+        detector_config: DetectorConfig | None = None,
+        detector_provider: DetectorProvider | None = None,
     ):
         for value, lower, upper in (
             (max_calls, 0, _MAX_CALLS),
@@ -519,6 +587,11 @@ class ToolRunner:
             if type(value) is not int or not lower <= value <= upper:
                 raise ValueError("invalid tool runner limit")
         self._sources = sources if sources is not None else PerceptionSources()
+        self._detector_config = detector_config
+        self._detector_provider = detector_provider
+        self._tools = TOOLS if detector_config is None else _DETECT_TOOLS
+        if detector_config is not None:
+            max_calls = min(max_calls, _DETECT_WINDOW_CALLS)
         self._max_calls, self._per_call_ms, self._total_ms, self._max_age_ms = (
             max_calls,
             per_call_ms,
@@ -578,7 +651,7 @@ class ToolRunner:
                 "state_sha256": digest,
                 "call_index": index,
                 "calls_remaining": self._max_calls - index,
-                "tools": list(TOOLS) if index < self._max_calls else [],
+                "tools": list(self._tools) if index < self._max_calls else [],
                 "results": [result.wire(now, self._max_age_ms) for result in results],
             }
             sent_ok = tuple(row["ok"] for row in message["perception"]["results"])
@@ -631,14 +704,52 @@ class ToolRunner:
                 raise ToolProtocolError("unknown_reply_schema")
             if index == self._max_calls:
                 raise ToolProtocolError("call_budget_exhausted")
-            call = ToolCall.parse(reply)
+            call = ToolCall.parse(reply, tools=self._tools)
             if call.request_id != identity["request_id"] or call.call_index != index:
                 raise ToolProtocolError("unmatched_tool_call")
             require_active()
             results.append(self._read_tool(call.tool, deadline, state))
 
+    def _detect(self, sources):
+        config, provider = self._detector_config, self._detector_provider
+        if config is None:
+            raise _Unavailable("manifest_invalid")
+        if provider is None:
+            raise _Unavailable("detector_fault")
+        frame = _read(sources.detector_frame, "frame_unavailable")
+        if not isinstance(frame, DetectorFrame):
+            raise _Unavailable("frame_unavailable")
+        started = self._clock()
+        if frame.captured_ms > started:
+            raise _Unavailable("future_observation")
+        if started - frame.captured_ms > self._max_age_ms:
+            raise _Unavailable("stale_frame")
+        try:
+            predictions = provider(frame)
+            completed = self._clock()
+            records = _detector_records(predictions, config)
+        except Exception as exc:
+            raise _Unavailable("detector_fault") from exc
+        if self._clock() - frame.captured_ms > self._max_age_ms:
+            raise _Unavailable("stale_frame")
+        return {
+            "frame_id": frame.frame_id,
+            "captured_ms": frame.captured_ms,
+            "frame_sha256": frame.frame_sha256,
+            "completed_ms": completed,
+            "manifest_sha256": config.manifest_sha256,
+            "model_id": config.model_id,
+            "weights_sha256": config.artifact.sha256,
+            "format": config.artifact.format,
+            "provider": config.provider,
+            "detections": records[:_MAX_DETECTIONS],
+            "truncated": len(records) > _MAX_DETECTIONS,
+            "inference_ms": completed - started,
+            "status": "ok",
+        }, (frame.captured_ms,)
+
     def _read_tool(self, tool, deadline, state):
-        read, source = _READERS[tool]
+        read, source = (self._detect, _DETECT_SOURCE) if tool == "detect" else _READERS[tool]
 
         def read_sample():
             reader = self._sources.injected_target
