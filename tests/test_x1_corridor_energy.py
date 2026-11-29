@@ -377,20 +377,20 @@ def test_constants_match_pinned_sources():
     assert math.isclose(c.fw_peak_power_w, 2 * endurance["loiter_power_w"])
 
 def test_max_one_way_with_corridor_template_fw_power():
-    """344 W (2 x loiter) vs the corridor template's 500 W (power_est eta=0.75 P95)."""
+    """Compare the legacy 344 W with REPORT-motor-assumed pessimistic P95 (699.6 W, rounded up)."""
     template = json.loads((ROOT / "configs/simulation/x1-assumed-sim-bounds-iowa-corridor.json")
                           .read_text(encoding="utf-8"))["assumed_sim_corridor"]
     template_power = template["fw_leg_peak_power_w"]
-    assert template_power == 500.0
+    assert template_power == 700.0
     c = default_constants()
     # (H, AGL, relief, standoff, max one-way at 344 W, at template power), +/-2 m.
     for height, agl_m, ground_high, standoff, at_344, at_template in [
-        (50.0, 40.0, 10.0, None, 2287.0, 1573.0),
-        (50.0, 40.0, 10.0, 252.5, 2948.0, 2028.0),
-        (85.0, 60.0, 25.0, None, 1905.0, 1311.0),
-        (85.0, 60.0, 25.0, 252.5, 2566.0, 1765.0),
-        (110.0, 85.0, 25.0, None, 1633.0, 1123.0),
-        (110.0, 85.0, 25.0, 252.5, 2293.0, 1578.0),
+        (50.0, 40.0, 10.0, None, 2287.0, 1124.0),
+        (50.0, 40.0, 10.0, 252.5, 2948.0, 1449.0),
+        (85.0, 60.0, 25.0, None, 1905.0, 936.0),
+        (85.0, 60.0, 25.0, 252.5, 2566.0, 1261.0),
+        (110.0, 85.0, 25.0, None, 1633.0, 802.0),
+        (110.0, 85.0, 25.0, 252.5, 2293.0, 1127.0),
     ]:
         for power, expected in ((344.0, at_344), (template_power, at_template)):
             got = max_one_way_m(

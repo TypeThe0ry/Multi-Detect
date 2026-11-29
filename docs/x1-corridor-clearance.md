@@ -14,9 +14,15 @@
 - 基线 `origin/main`：`08a9293e`（PR #110，2×4S 3300 mAh / 97.68 Wh）。历史飞行目录：`x1-corridor-s8/.tmp/s8-injected/run4`。
 - 使用 `decisions.jsonl` 的请求/回执、`flight/result.json` 的原始计划、`flight/mission-package.json` 的绑定证据、原模板和 Iowa 6 km DEM。原包含 3,238 个障碍包围盒，回放不删减。
 - DEM SHA-256：`4bb6d4a0d3bf3bd6adaf512af722135bbf99448907161a328326a0d620a97cae`，误差界 12 m。
-- 名义能量口径：97.68 Wh，20% 储备 19.536 Wh；模板绑定的 SIM 容量为 95.04 Wh。FW 腿证明功率保持 500 W。回放从该容量扣爬升、前过渡和已飞 FW 功耗，最后按执行器公式扣储备。
+- 名义能量口径：97.68 Wh，20% 储备 19.536 Wh；模板绑定的 SIM 容量为 95.04 Wh。历史回放及下文表格采用当时的 500 W FW 腿证明功率。回放从该容量扣爬升、前过渡和已飞 FW 功耗，最后按执行器公式扣储备。
 - 路径：`LiveContinueEvidence.check_entry → build_proof → X1MotionProofBuilder → X1Envelope.veto`。不把 `None` 当成零边距；离线试算不等于 runner 对 package/plan 的 scope SHA 授权。
 - 回执 `action=null` 的 `cadence_mode_changed` 不是正式 `continue`；其中仍为 FW 的后过渡入口单独作诊断。
+
+### 当前走廊模板功率
+
+依据 `REPORT-motor-assumed.md` 对 70 份 ULog 的回放，非盘旋 FW 巡航在悲观参数组的未限幅需求 P95 为 699.6 W。Iowa 走廊模板将 `fw_leg_peak_power_w` 从 500 W 提高至 **700 W**（向上取整，仅 SITL `ASSUMED_SIM`）。中值参数组 P95 为 619.6 W（约 **620 W**），用于敏感性对照。
+
+按实际任务包的 65 m AGL、5 m 地形上界、680 m FW 总长、505 m MC 返航项和 19.536 Wh 储备，候选 1 在 700 W 下的静态余量为 **+21.931 Wh**。下文的逐点能量、净空和接纳数字仍对应历史回放。
 
 ## 3. 47 m 基线的失败定位
 

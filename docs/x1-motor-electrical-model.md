@@ -189,7 +189,7 @@ PYTHONPATH=src python scripts/analyze_x1_battery_capacity_impact.py
 
 ## 9. 从飞控/仿真配置取得的参数与重算结果
 
-**结论：飞控能确定仿真转速、推力映射和电池配置，不能提供一套完整的电气模型参数。** 因此没有写入 `configs/simulation/x1-motor-electrical-params.json`，也没有发布单点电功率。独立的 [证据 JSON](evidence/x1-motor-electrical-params.evidence.json) 保留空值，且只在独立 `sweep` 区定义显式扫描假设；把它直接交给普通回放入口会以退出码 2 拒绝出数。没有改 FW 腿证明功率（仍为 **500 W**）或任何其他任务证明、门限和配置。前文的 3.3 V 是原框架默认，不是本次 PX4 回放的空电配置。
+**结论：飞控能确定仿真转速、推力映射和电池配置，不能提供一套完整的电气模型参数。** 因此没有写入 `configs/simulation/x1-motor-electrical-params.json`，也没有发布单点电功率。独立的 [证据 JSON](evidence/x1-motor-electrical-params.evidence.json) 保留空值，且只在独立 `sweep` 区定义显式扫描假设；把它直接交给普通回放入口会以退出码 2 拒绝出数。该次参数扫描沿用当时的 **500 W** FW 腿证明功率。前文的 3.3 V 是原框架默认，不是本次 PX4 回放的空电配置。
 
 ### 来源层级与运行值
 
@@ -245,3 +245,9 @@ PYTHONPATH=src python scripts/analyze_x1_motor_param_sweep.py \
   --source /data/scratch/cx-wc-sampling/.tmp/x1-fw-rtl.matrix2 \
   --omega-source esc_rpm --esc-rpm-unit rad_s --mode both --json-out /tmp/x1-motor-sweep.json
 ```
+
+## 10. Iowa 走廊证明功率更新
+
+`REPORT-motor-assumed.md` 以同级电机、电调和电池的假设参数回放 70 份 ULog。非盘旋 FW 巡航中，中值参数组的 P50/P95 为 **272.9/619.6 W**，悲观参数组的未限幅需求 P50/P95 为 **308.6/699.6 W**。悲观回放出现电压方程无实根和电流超限，因此该组数值用于压力预算。
+
+Iowa 走廊 SITL 模板用悲观 P95 向上取整后的 **700 W** 替换原 **500 W**；约 **620 W** 的中值组 P95 用于敏感性对照。`fw_leg_peak_power_w` 是 `ASSUMED_SIM` 的走廊证明输入。旧版通用 proof 默认仍为 344 W，规划器巡航字段仍为 160 W。真机功率需由电压和电流实测确定。

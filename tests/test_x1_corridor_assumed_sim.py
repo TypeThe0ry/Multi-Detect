@@ -59,7 +59,8 @@ def test_corridor_template_reproduces_and_has_exact_fields():
     assert set(corridor) == generator.CORRIDOR_ENVELOPE_KEYS
     assert corridor["standoff_m"] == 252.5
     assert corridor["standoff_gate_enabled"] is False
-    assert corridor["fw_leg_peak_power_w"] == 500.0
+    # REPORT-motor-assumed: round pessimistic FW cruise P95 (699.6 W) up.
+    assert corridor["fw_leg_peak_power_w"] == 700.0
     assert corridor["mc_peak_power_w"] == 750.0
     assert corridor["max_fw_legs"] == 4 and corridor["max_sweep_legs"] == 384
     assert generator.corridor_bounds(generated) == CorridorBounds.parse(corridor)
@@ -163,6 +164,7 @@ def test_d28_x1_planning_key_set_is_unchanged():
 @pytest.mark.parametrize(("path", "delta"), [
     (("standoff_m",), 0.1),
     (("fw_leg_peak_power_w",), -1.0),
+    (("fw_leg_peak_power_w",), -200.0),  # Reject the superseded 500 W template value.
     (("max_sweep_legs",), 1),
     (("slice_m",), 0.1),
 ])
@@ -208,6 +210,7 @@ def test_corridor_template_loads_as_an_assumed_sim_package():
     assert package.assumed_sim_corridor.standoff_gate_enabled is False
     assert assumed_bounds["dem_error_m"] == 12.0
     assert state["image_id"] == generator.IMAGE_ID
+    assert state["sha256"] == hashlib.sha256(CORRIDOR_PATH.read_bytes()).hexdigest()
 
 
 def test_d30_onboard_and_model_gate_configs_are_pinned():

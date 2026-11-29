@@ -81,8 +81,8 @@ def _hold_raw(terrain, centre, cruise, steps):
 
 
 def _live(terrain, profile, places, *, fw_rtl=None, zones=None, hold_centre=None,
-          review_kind="corridor", has_review=True, native_mc=False, approvals=None):
-    seed = _package(places, corridor=CORRIDOR)
+          review_kind="corridor", has_review=True, native_mc=False, approvals=None, corridor=CORRIDOR):
+    seed = _package(places, corridor=corridor)
     seed_lowering = _lowering(seed, [*places, "home"], terrain, profile)
     if hold_centre is None:
         hold_centre = _midpoint(seed_lowering.legs[0])
@@ -118,7 +118,7 @@ def _live(terrain, profile, places, *, fw_rtl=None, zones=None, hold_centre=None
     document["x1_live_evidence"] = bounds
     package = load_mission_package(
         document, mode="sim", allow_assumed_sim=True, assumed_sim_max_distance_m=4000,
-        assumed_sim_corridor=CORRIDOR)
+        assumed_sim_corridor=corridor)
     lowering = _lowering(package, [*places, "home"], terrain, profile)
     assumed = {"sha256": "a" * 64, "capacity_wh": 74, "airborne_retask": LIMITS,
                "image_id": "sha256:" + "a" * 64, "parameters": {}}
@@ -268,10 +268,14 @@ def test_corridor_return_closed_without_reviewed_manifest(terrain, profile):
 
 
 # C23 -- residence may fit while residence + post-Hold return does not.
-def test_corridor_hold_requires_post_hold_return_energy(terrain, profile, approvals):
+@pytest.mark.parametrize("use_current_template", [False, True], ids=["historical-500W", "current-template"])
+def test_corridor_hold_requires_post_hold_return_energy(terrain, profile, approvals, use_current_template):
+    # Preserve the 500 W control. REPORT-motor-assumed sets the current floor at
+    # 700 W, which exhausts this synthetic FAR route's unchanged 74 Wh budget.
+    corridor = CORRIDOR if use_current_template else replace(CORRIDOR, fw_leg_peak_power_w=500.0)
     evidence, lowering, package = _live(
         terrain, profile, FAR, fw_rtl=_v2(SCOPE, return_alt=45, times=(15, 50, 20, 12, 5, 20, 40)),
-        hold_centre=(800, 0), approvals=approvals)
+        hold_centre=(800, 0), approvals=approvals, corridor=corridor)
     assert evidence._corridor_rtl is not None
     point = (800.0, 0.0, lowering.cruise_msl)
     admitted = evidence.check_entry(1, point, _local(point))
@@ -282,10 +286,15 @@ def test_corridor_hold_requires_post_hold_return_energy(terrain, profile, approv
                     remaining_energy_wh=200.0)
     decision = replace(_decision(package), action="loiter", params={"hold_ref": HOLD})
     proof = evidence.build_proof(decision, frame)
-    residence_wh = 60.0 * 500.0 / 3600.0
+    residence_wh = 60.0 * corridor.fw_leg_peak_power_w / 3600.0
     reserve_wh = 14.8
     assert proof.required_energy_wh > residence_wh
-    assert X1Envelope(profile).veto(decision, frame, proof, package) is None
+    veto = X1Envelope(profile).veto(decision, frame, proof, package)
+    if use_current_template:
+        assert proof.required_energy_wh + reserve_wh > package.document["budget"]["energy_wh"]
+        assert veto == "energy_or_reserve_limit"
+    else:
+        assert veto is None
 
     available = residence_wh + reserve_wh + 0.1
     assert available < proof.required_energy_wh + reserve_wh
