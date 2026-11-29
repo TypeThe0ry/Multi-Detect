@@ -42,8 +42,9 @@ from __future__ import annotations
 
 import itertools
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import ClassVar, Sequence
+from typing import ClassVar
 
 GAZEBO_MOTOR_CONSTANT = 1.3388429752066115e-05  # N/(rad/s)^2
 GAZEBO_MOMENT_CONSTANT = 0.025  # m
@@ -84,7 +85,11 @@ class PackParams:
     def __post_init__(self) -> None:
         if isinstance(self.cells, bool) or not isinstance(self.cells, int) or self.cells <= 0:
             raise ValueError("cells must be a positive integer")
-        if isinstance(self.parallel, bool) or not isinstance(self.parallel, int) or self.parallel <= 0:
+        if (
+            isinstance(self.parallel, bool)
+            or not isinstance(self.parallel, int)
+            or self.parallel <= 0
+        ):
             raise ValueError("parallel must be a positive integer")
         _finite("capacity_mah_per_pack", self.capacity_mah_per_pack, minimum=0.0)
         nominal = _finite("nominal_cell_v", self.nominal_cell_v, minimum=0.0)
@@ -274,8 +279,10 @@ def _validated_vectors(
     if len(torques_nm) != params.motor_count:
         raise ValueError(
             f"expected {params.motor_count} shaft torques, got {len(torques_nm)}")
-    omegas = tuple(_finite(f"omega[{i}]", value, minimum=0.0) for i, value in enumerate(omegas_rad_s))
-    torques = tuple(_finite(f"tau[{i}]", value, minimum=0.0) for i, value in enumerate(torques_nm))
+    omegas = tuple(
+        _finite(f"omega[{i}]", value, minimum=0.0) for i, value in enumerate(omegas_rad_s))
+    torques = tuple(
+        _finite(f"tau[{i}]", value, minimum=0.0) for i, value in enumerate(torques_nm))
     return omegas, torques
 
 
@@ -298,9 +305,11 @@ def bus_state(
     i0 = float(params.i0_a)
 
     currents = tuple(tau / kt + i0 for tau in torques)
-    voltages = tuple(omega / kv + current * rm for omega, current in zip(omegas, currents))
-    electrical = tuple(voltage * current for voltage, current in zip(voltages, currents))
-    mechanical = tuple(omega * tau for omega, tau in zip(omegas, torques))
+    voltages = tuple(
+        omega / kv + current * rm for omega, current in zip(omegas, currents, strict=True))
+    electrical = tuple(
+        voltage * current for voltage, current in zip(voltages, currents, strict=True))
+    mechanical = tuple(omega * tau for omega, tau in zip(omegas, torques, strict=True))
 
     bus_power = sum(electrical) / float(params.esc_eff)
     voc = params.pack.open_circuit_voltage_v(soc)
@@ -401,7 +410,7 @@ def integrate_energy(
     soc = initial
     trace: list[float] = []
     capacity_mah = params.pack.total_capacity_mah
-    for power, current, duration in zip(powers_w, currents_a, durations):
+    for power, current, duration in zip(powers_w, currents_a, durations, strict=True):
         power = _finite("power", power)
         current = _finite("current", current)
         duration = _finite("dt_s", duration, minimum=0.0)
@@ -483,7 +492,7 @@ def sweep_bus_metrics(
 
     rows: list[SweepRow] = []
     for combination in itertools.product(*choices):
-        params = replace(base, **dict(zip(names, combination)))
+        params = replace(base, **dict(zip(names, combination, strict=True)))
         rows.append(SweepRow(
             basis=SWEEP_BASIS,
             params=params,

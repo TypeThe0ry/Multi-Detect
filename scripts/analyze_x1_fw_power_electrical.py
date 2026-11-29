@@ -52,7 +52,8 @@ PARAM_LABELS = {
     "pack_internal_resistance_ohm": "pack_internal_resistance_ohm (电池内阻，Ω)",
 }
 OPTIONAL_LABELS = {
-    "pack_max_discharge_c": "pack_max_discharge_c (电池持续放电倍率，C)；未设置时只报 C 率、不能判越限",
+    "pack_max_discharge_c": (
+        "pack_max_discharge_c (电池持续放电倍率，C)；未设置时只报 C 率、不能判越限"),
 }
 
 
@@ -229,7 +230,7 @@ def _columns(topic: dict[str, Any], names: Iterable[str]) -> list[list[float]]:
 def _series(topic: dict[str, Any] | None, key: str) -> ModelSeries:
     if not topic or key not in topic or "timestamp" not in topic:
         return ModelSeries([], [])
-    pairs = sorted(zip(topic["timestamp"], topic[key]))
+    pairs = sorted(zip(topic["timestamp"], topic[key], strict=True))
     return ModelSeries([float(t) / 1e6 for t, _ in pairs],
                        [float(v) for _, v in pairs])
 
@@ -237,7 +238,7 @@ def _series(topic: dict[str, Any] | None, key: str) -> ModelSeries:
 def _vtol_timeline(topic: dict[str, Any] | None) -> VtolTimeline:
     if not topic or "vehicle_vtol_state" not in topic or "timestamp" not in topic:
         return VtolTimeline([], [])
-    pairs = sorted(zip(topic["timestamp"], topic["vehicle_vtol_state"]))
+    pairs = sorted(zip(topic["timestamp"], topic["vehicle_vtol_state"], strict=True))
     timestamps: list[float] = []
     states: list[int] = []
     for timestamp, state in pairs:
@@ -360,7 +361,7 @@ def replay_flight(
     flight = _flight_id(path)
 
     raw: list[tuple[float, str, tuple[float, ...]]] = []
-    for timestamp, omega in zip(timestamps, omegas):
+    for timestamp, omega in zip(timestamps, omegas, strict=True):
         altitude = -z.at(timestamp)
         vertical_speed = vz.at(timestamp)
         if not math.isfinite(altitude) or altitude < 1.0:

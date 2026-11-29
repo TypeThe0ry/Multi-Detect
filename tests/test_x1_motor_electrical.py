@@ -135,7 +135,8 @@ def test_analytic_operating_point_and_bus_self_consistency() -> None:
 def test_mechanical_power_never_exceeds_electrical_power() -> None:
     state = bus_state([800.0] * 4, [0.2] * 4, soc=0.7, params=params())
     for electrical, mechanical in zip(
-        state.per_motor_electrical_power_w, state.per_motor_mechanical_power_w
+        state.per_motor_electrical_power_w, state.per_motor_mechanical_power_w,
+        strict=True,
     ):
         assert electrical >= mechanical
 
