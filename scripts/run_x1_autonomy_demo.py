@@ -635,7 +635,9 @@ def make_scenario(args, mission, steps, record):
             def audit_sink(row):
                 with lock, audit_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(row, allow_nan=False) + "\n")
-        backend = (llama_decisions(args.decision_port, args.sentence, **({} if audit_sink is None else {"audit": audit_sink}))
+        decision_sentence = getattr(args, "decision_sentence", None) or args.sentence
+        backend = (llama_decisions(args.decision_port, decision_sentence,
+                                   **({} if audit_sink is None else {"audit": audit_sink}))
                    if fixture is None
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
         profile = load_airframe_profile(PROFILE)
@@ -1122,6 +1124,8 @@ def run(args, *, post, launch=fly):
 def main(argv=None, *, shared_post=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sentence", required=True)
+    parser.add_argument("--decision-sentence", metavar="TEXT",
+                        help="contingency task text sent to Altair (default: --sentence)")
     parser.add_argument("--world", required=True, help="site name, e.g. rw_farm_iowa_w6km")
     parser.add_argument("--scenario", required=True, type=lambda p: Path(p).resolve())
     parser.add_argument("--contingency-scenario", type=Path, help="opt in to X1 fault schedule JSON")

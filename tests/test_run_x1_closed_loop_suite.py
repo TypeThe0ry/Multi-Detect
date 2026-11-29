@@ -53,6 +53,24 @@ def test_case_table(monkeypatch):
             suite.select_cases(names)
 
 
+def test_evidence_follow_cases_authorize_the_expected_retask():
+    for name in ("evidence-follow-event", "evidence-follow-cadence"):
+        case, = suite.select_cases([name])
+        assert case.expected == ("retask",)
+        assert case.sentence == suite.EVIDENCE_FOLLOW_SENTENCE
+        assert case.mission_sentence == suite.SENTENCE
+        assert case.sentence != suite.SENTENCE
+        assert "authorized to retask" in case.sentence
+        assert "survey marker" in case.sentence and "original survey line" in case.sentence
+        assert "12 seconds" in case.sentence and "56 m radius" in case.sentence
+        assert "return home and land" in case.sentence
+    # Cases that must stay on the original non-retask instruction.
+    for name in ("vtol-transect", "quiet-cadence"):
+        case, = suite.select_cases([name])
+        assert case.expected == ("continue",)
+        assert case.sentence == suite.SENTENCE
+
+
 def test_long_range_cases_use_sitl_only_envelope():
     from scripts import run_x1_autonomy_demo as demo
 
