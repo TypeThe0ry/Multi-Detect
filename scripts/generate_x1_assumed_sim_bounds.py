@@ -56,11 +56,11 @@ CORRIDOR_SCOPES = {
     "nominal": "47cd257acef732f99c02d9de18081ce7e87d5ba6e23021fbe6593bebbb1f316f",
 }
 CORRIDOR_SCHEMA = "x1.corridor.v1"
-CORRIDOR_FW_LEG_PEAK_POWER_W = 500.0
+CORRIDOR_FW_LEG_PEAK_POWER_W = 700.0
 CORRIDOR_FW_LEG_POWER_JUSTIFICATION = (
-    "ASSUMED_SIM，非实测：依据 power_est（70 次 FW RTL 探测飞行，由 ULog 推力/转速反推）"
-    "η=0.75 的 FW 巡航电功率 P95≈497 W 取整 500 W；原 344 W（2×172 W loiter）≈ P50（334 W），"
-    "低于 P95。仅 SITL，收紧方向；无 V×A 实测，最敏感假设为 η 与推力常数。")
+    "ASSUMED_SIM，仅 SITL：REPORT-motor-assumed 对 70 份 ULog 的非盘旋 FW 巡航电功率回放，"
+    "悲观组未限幅需求 P95=699.6 W，向上取整 700 W 用作走廊 FW 腿证明功率；"
+    "中值参数组 P95=619.6 W（约 620 W）仅作敏感性对照。该值是模拟预算假设，非实测或瞬时功率上限。")
 CORRIDOR_STANDOFF_M = 252.5
 # D2 (standoff gate) is pending measured statistics, so OP-A keeps it disabled.
 CORRIDOR_STANDOFF_GATE_ENABLED = False

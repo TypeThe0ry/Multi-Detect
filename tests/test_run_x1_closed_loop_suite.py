@@ -509,7 +509,8 @@ def test_corridor_dogleg_is_opt_in_and_statically_provable():
         json.dumps(generated, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     document = suite.read_json(suite.ROOT / case.mission_package)
     radius, bounds = demo.verified_assumed_corridor(suite.ROOT / case.assumed_bounds)
-    assert not bounds.standoff_gate_enabled and bounds.fw_leg_peak_power_w == 500.0
+    # REPORT-motor-assumed: round pessimistic FW cruise P95 (699.6 W) up.
+    assert not bounds.standoff_gate_enabled and bounds.fw_leg_peak_power_w == 700.0
     package = demo.load_mission_package({**document, "task_text": case.sentence}, mode="sim",
                                         allow_assumed_sim=True, assumed_sim_max_distance_m=radius,
                                         assumed_sim_corridor=bounds)

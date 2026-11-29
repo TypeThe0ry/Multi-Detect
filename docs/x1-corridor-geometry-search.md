@@ -14,6 +14,8 @@
 
 ## 复算
 
+下方命令读取当前模板，所得结果使用 700 W。复现本文历史结果需在文首基线使用当时的 500 W 模板。
+
 ```bash
 PY=/data/projects/Multi-Detect-env/Multi-Detect/.venv/bin/python
 HISTORICAL=/data/projects/Multi-Detect-env/mdwt/x1-corridor-s8/.tmp/s8-injected/run4/flight/mission-package.json
@@ -62,7 +64,7 @@ SITL 待跑。重搜沙箱当时无法连接 systemd 系统总线，也没有 `/
 ## 约束说明
 
 - 未放宽任何判定、余量、功率口径、走廊矩形或半径。候选 1 仍在原矩形 `N[-650,900]`、`E[-650,650]` 内，末腿 505 m runout 端点 `(495.774,-96.091)` 也在矩形内。
-- 保留 500 W FW 腿证明功率、97.68 Wh 名义预算、19.536 Wh 能量储备和 90 s 时间储备。
+- 历史搜索使用 500 W FW 腿证明功率。当前模板采用 700 W，沿用 97.68 Wh 名义预算、19.536 Wh 能量储备和 90 s 时间储备。
 - 候选 1 的最小 DEM 余量只有 +0.325 m；这是离散采样下的机制验证几何，不代表可泛化航程或真实净空。
 
 ## 验证与证据

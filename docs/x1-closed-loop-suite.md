@@ -100,7 +100,7 @@ scripts/run_x1_closed_loop_suite.sh --checkpoint "$GGUF" \
 
 **能量与净空警示**：候选 1 的储备后能量余量最小只有 **+5.726 Wh**，最小 DEM 余量只有 **+0.325 m**。这些数字用于证明走廊 `continue` 的机制与净空，**不是可泛化的航程或净空余量**，不能外推到更长航线、其他风、其他采样点或真实机体。
 
-本用例采用 OP-A。FW 腿证明功率使用模板的 500 W，97.68 Wh 名义电池扣除 20% 储备后为 78.144 Wh，standoff 门关闭。选线时用 `x1_corridor_energy.max_one_way_m` 做能量量级校核，再用 `x1_static_violations` 校验实际计划的逐腿几何和预算，包括 `X1_ENERGY_PROOF`。在同一首个 FW tick 的证明层口径下，静态距离余量目标为至少 10%，按 `1 − (FW 总路程 / 2) / 证明层最大单程距离` 计算。单程距离表、风界及原生动作准入见[走廊 MotionProof 接口](x1-contingency-interface.md#多段固定翼走廊)，重搜过程见[走廊几何搜索](x1-corridor-geometry-search.md)，净空诊断见[走廊净空](x1-corridor-clearance.md)。
+本用例采用 OP-A。FW 腿证明功率使用模板的 700 W（仅 SITL `ASSUMED_SIM`），97.68 Wh 名义电池扣除 20% 储备后为 78.144 Wh，standoff 门关闭。选线时用 `x1_corridor_energy.max_one_way_m` 做能量量级校核，再用 `x1_static_violations` 校验实际计划的逐腿几何和预算，包括 `X1_ENERGY_PROOF`。在同一首个 FW tick 的证明层口径下，静态距离余量目标为至少 10%，按 `1 − (FW 总路程 / 2) / 证明层最大单程距离` 计算。单程距离表、风界及原生动作准入见[走廊 MotionProof 接口](x1-contingency-interface.md#多段固定翼走廊)，重搜过程见[走廊几何搜索](x1-corridor-geometry-search.md)，净空诊断见[走廊净空](x1-corridor-clearance.md)。
 
 先在工作树 `.tmp/` 的新目录跑 `--plan-only`。预检通过后，SITL 使用同一模型和用例、另一个新的输出目录。
 

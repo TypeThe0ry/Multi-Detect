@@ -242,7 +242,8 @@ def proof_layer_requirement_wh(
 ) -> float:
     """Remaining energy for an FW corridor continue or immediate return.
 
-    FW legs use ``fw_peak_power_w`` (344 W by default), transitions use
+    FW legs use ``fw_peak_power_w`` (344 W legacy default). The Iowa
+    ASSUMED_SIM corridor passes its template power explicitly. Transitions use
     ``max(6 Wh, mc_peak * duration)``, MC/landing use ``mc_peak_power_w``. The
     default ground-speed bounds are the planning bounds. For FW return,
     ``one_way_m`` is the remaining return distance and also defaults the

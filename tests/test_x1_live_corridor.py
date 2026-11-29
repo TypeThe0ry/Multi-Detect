@@ -84,7 +84,9 @@ def test_live_continue_every_command(terrain, profile, gate):
         assert sweep.legs[0].start == point
         assert [x.end for x in sweep.legs if x.phase == "fw" and x.command_end] == [
             rest.end_amsl for rest in lowering.legs[leg.index - 1:]]
-        assert all(x.peak_power_w == 500 for x in sweep.legs if x.phase == "fw")
+        # REPORT-motor-assumed sets the template floor at the rounded pessimistic P95.
+        assert all(x.peak_power_w == CORRIDOR.fw_leg_peak_power_w
+                   for x in sweep.legs if x.phase == "fw")
     last = lowering.legs[-1]
     _assert_open(_tick(evidence, package, last.end_amsl, last.index + 1, "fw")[0])
     _assert_open(_tick(evidence, package, evidence._corridor_runout_end(), last.index + 2, "mc")[0])

@@ -102,7 +102,8 @@ def _template_constants():
 
 def test_corridor_template_defaults_to_gate_off():
     assert CORRIDOR["standoff_gate_enabled"] is False
-    assert CORRIDOR["fw_leg_peak_power_w"] == 500.0
+    # REPORT-motor-assumed: round pessimistic FW cruise P95 (699.6 W) up.
+    assert CORRIDOR["fw_leg_peak_power_w"] == 700.0
     assert CORRIDOR["standoff_m"] == 252.5
     assert CORRIDOR["max_sweep_legs"] == 384
 
