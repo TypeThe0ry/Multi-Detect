@@ -561,3 +561,19 @@ def test_vertex_pad_window_keeps_the_stage_order(terrain, profile):  # noqa: F81
     assert admitted(previous_258) == [False, True, True]
     # Just past V1, only the leg that starts at V1 (index 2) is admitted.
     assert admitted(past_238) == [False, True, False]
+
+
+def test_vertex_pad_window_does_not_admit_an_unreached_later_leg(terrain, profile):  # noqa: F811
+    package, lowering = _candidate_lowering(terrain, profile)
+    builder = _builder(package, terrain, profile, lowering)
+    # A point on the last leg's tube, far from the vertex pads of V1/V2, must
+    # not be admitted by an earlier stage: the window never skips a leg.
+    point = _midpoint(lowering.legs[-1])
+    position = (*point, lowering.cruise_msl)
+    assert builder._position_in_leg(position, len(lowering.legs)) is True
+    for index in range(1, len(lowering.legs)):
+        assert builder._position_in_leg(position, index) is False
+        frame = _frame(package, position, index)
+        proof = builder.build(_decision(package), frame, _sweep(
+            lowering, terrain, _decision(package), frame, point, index))
+        assert proof.geofence_clear is False

@@ -17,8 +17,8 @@ from test_x1_live_clearance import SCOPE, _document
 from test_x1_mission import _build as _build_single, _plan as _single_plan
 from multidetect.autonomy.mission_plan import validate_mission_plan
 from test_x1_motion_proof_corridor import (
-    CANDIDATE_PLACES, CORRIDOR, _decision, _frame, _lowering, _package,
-    _vertex_window_points, profile, terrain,
+    CANDIDATE_PLACES, CORRIDOR, _decision, _frame, _lowering, _midpoint,
+    _package, _vertex_window_points, profile, terrain,
 )
 
 SHA = "a" * 64
@@ -298,3 +298,14 @@ def test_live_continue_rejects_outside_the_vertex_pad(terrain, profile, window):
     assert evidence._corridor_admits(index, position, 8.0) is False
     proof, _, _ = _tick(evidence, package, position, index, "fw")
     assert proof.required_time_s is None
+
+
+def test_live_continue_does_not_skip_to_a_later_leg(terrain, profile):  # noqa: F811
+    evidence, lowering, package = _live(terrain, profile, places=CANDIDATE_PLACES)
+    point = _midpoint(lowering.legs[-1])
+    position = (*point, lowering.cruise_msl)
+    assert evidence._corridor_admits(len(lowering.legs), position, 8.0) is True
+    for index in range(1, len(lowering.legs)):
+        assert evidence._corridor_admits(index, position, 8.0) is False
+        proof, _, _ = _tick(evidence, package, position, index, "fw")
+        assert proof.required_time_s is None

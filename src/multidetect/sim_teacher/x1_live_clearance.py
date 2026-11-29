@@ -63,15 +63,6 @@ def _contains_box(outer, inner):
     return _contains(outer, inner[::2]) and _contains(outer, inner[1::2])
 
 
-def _segment_distance(start, end, point):
-    """Distance from a 2-D point to a closed segment (same as x1_plan's helper)."""
-    dn, de = end[0] - start[0], end[1] - start[1]
-    length2 = dn * dn + de * de
-    t = 0.0 if not length2 else min(1.0, max(
-        0.0, ((point[0] - start[0]) * dn + (point[1] - start[1]) * de) / length2))
-    return math.dist(point, (start[0] + t * dn, start[1] + t * de))
-
-
 def _clearance(box, coverage, obstacles):
     if not _contains_box(coverage, box):
         return None
