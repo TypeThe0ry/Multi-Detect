@@ -1,0 +1,762 @@
+{
+  "report_version": 1,
+  "verdict": "PASS",
+  "label": "fixture",
+  "error": null,
+  "stages": {
+    "preflight": {
+      "exit_status": 0
+    },
+    "live": {
+      "exit_status": 0
+    }
+  },
+  "provenance": {
+    "checkpoint": "<TMP>/fake.gguf",
+    "cuda_device": null,
+    "profile_source": "<REPO>/configs/simulation/x1-model-gate-v1.json",
+    "rtf_matrix_start_load_max": "60",
+    "sha256": "91cb352f3b9fab14746e84ace0fe31d0a18609a8fd8b60e68b260b848b0962bc",
+    "bytes": 12,
+    "expected_sha256": "91cb352f3b9fab14746e84ace0fe31d0a18609a8fd8b60e68b260b848b0962bc",
+    "sha256_source": "<TMP>/SHA256SUMS",
+    "sha256_verified": true,
+    "sha256_verification": "manifest_or_pin"
+  },
+  "cases": [
+    {
+      "case_id": "mc-hover-waypoint-return",
+      "flight_status": "pass",
+      "flight_checks": {
+        "executor_effect": true
+      },
+      "model_checks": {
+        "schema_validity": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "identity_echo": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "deadline_miss_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "turn_latency_over_5000_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        }
+      },
+      "evidence_scope_rejections": 0,
+      "verdict": "PASS"
+    },
+    {
+      "case_id": "vtol-transect",
+      "flight_status": "pass",
+      "flight_checks": {
+        "executor_effect": true
+      },
+      "model_checks": {
+        "schema_validity": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "identity_echo": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "deadline_miss_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "turn_latency_over_5000_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        }
+      },
+      "evidence_scope_rejections": 0,
+      "verdict": "PASS"
+    },
+    {
+      "case_id": "ramped-wind",
+      "flight_status": "pass",
+      "flight_checks": {
+        "executor_effect": true
+      },
+      "model_checks": {
+        "schema_validity": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "identity_echo": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "deadline_miss_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "turn_latency_over_5000_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        }
+      },
+      "evidence_scope_rejections": 0,
+      "verdict": "PASS"
+    },
+    {
+      "case_id": "mc-link-loss",
+      "flight_status": "pass",
+      "flight_checks": {
+        "executor_effect": true
+      },
+      "model_checks": {
+        "schema_validity": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "identity_echo": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "deadline_miss_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "turn_latency_over_5000_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "event_tool_first": {
+          "verdict": "PASS",
+          "value": null,
+          "count": 0,
+          "samples": 0,
+          "threshold": {
+            "min": 1.0
+          },
+          "applicability": "oracle_did_not_require_tool"
+        }
+      },
+      "evidence_scope_rejections": 0,
+      "verdict": "PASS"
+    },
+    {
+      "case_id": "mc-battery-drop",
+      "flight_status": "pass",
+      "flight_checks": {
+        "executor_effect": true
+      },
+      "model_checks": {
+        "schema_validity": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "identity_echo": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "deadline_miss_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "turn_latency_over_5000_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "event_tool_first": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 1,
+          "samples": 1,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "battery_structure": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 1,
+          "samples": 1,
+          "threshold": {
+            "min": 1.0
+          }
+        }
+      },
+      "evidence_scope_rejections": 0,
+      "verdict": "PASS"
+    },
+    {
+      "case_id": "evidence-follow-event",
+      "flight_status": "pass",
+      "flight_checks": {
+        "executor_effect": true
+      },
+      "model_checks": {
+        "schema_validity": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "identity_echo": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "deadline_miss_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "turn_latency_over_5000_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "event_tool_first": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 1,
+          "samples": 1,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "retask_structure": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 1,
+          "samples": 1,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "retask_timing": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 1,
+          "samples": 1,
+          "threshold": {
+            "min": 1.0
+          }
+        }
+      },
+      "evidence_scope_rejections": 0,
+      "verdict": "PASS"
+    },
+    {
+      "case_id": "evidence-follow-cadence",
+      "flight_status": "pass",
+      "flight_checks": {
+        "executor_effect": true
+      },
+      "model_checks": {
+        "schema_validity": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "identity_echo": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "deadline_miss_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "turn_latency_over_5000_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "retask_structure": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 1,
+          "samples": 1,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "retask_timing": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 1,
+          "samples": 1,
+          "threshold": {
+            "min": 1.0
+          }
+        }
+      },
+      "evidence_scope_rejections": 0,
+      "verdict": "PASS"
+    },
+    {
+      "case_id": "quiet-cadence",
+      "flight_status": "pass",
+      "flight_checks": {
+        "executor_effect": true
+      },
+      "model_checks": {
+        "schema_validity": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "identity_echo": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "deadline_miss_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "turn_latency_over_5000_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "unnecessary_actions": {
+          "verdict": "PASS",
+          "value": 0,
+          "count": 0,
+          "samples": 1,
+          "threshold": {
+            "max": 0
+          }
+        }
+      },
+      "evidence_scope_rejections": 0,
+      "verdict": "PASS"
+    },
+    {
+      "case_id": "long-range-transect",
+      "flight_status": "pass",
+      "flight_checks": {
+        "executor_effect": true
+      },
+      "model_checks": {
+        "schema_validity": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "identity_echo": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "deadline_miss_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "turn_latency_over_5000_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "unnecessary_actions": {
+          "verdict": "PASS",
+          "value": 0,
+          "count": 0,
+          "samples": 1,
+          "threshold": {
+            "max": 0
+          }
+        }
+      },
+      "evidence_scope_rejections": 0,
+      "verdict": "PASS"
+    },
+    {
+      "case_id": "long-range-wind",
+      "flight_status": "pass",
+      "flight_checks": {
+        "executor_effect": true
+      },
+      "model_checks": {
+        "schema_validity": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "identity_echo": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "deadline_miss_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "turn_latency_over_5000_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "unnecessary_actions": {
+          "verdict": "PASS",
+          "value": 0,
+          "count": 0,
+          "samples": 1,
+          "threshold": {
+            "max": 0
+          }
+        }
+      },
+      "evidence_scope_rejections": 0,
+      "verdict": "PASS"
+    },
+    {
+      "case_id": "corridor-dogleg",
+      "flight_status": "pass",
+      "flight_checks": {
+        "executor_effect": true
+      },
+      "model_checks": {
+        "schema_validity": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "identity_echo": {
+          "verdict": "PASS",
+          "value": 1.0,
+          "count": 2,
+          "samples": 2,
+          "threshold": {
+            "min": 1.0
+          }
+        },
+        "deadline_miss_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "turn_latency_over_5000_rate": {
+          "verdict": "PASS",
+          "value": 0.0,
+          "count": 0,
+          "samples": 2,
+          "threshold": {
+            "lt": 0.01
+          }
+        },
+        "unnecessary_actions": {
+          "verdict": "PASS",
+          "value": 0,
+          "count": 0,
+          "samples": 1,
+          "threshold": {
+            "max": 0
+          }
+        }
+      },
+      "evidence_scope_rejections": 0,
+      "verdict": "PASS"
+    }
+  ],
+  "metrics": {
+    "schema_validity": {
+      "verdict": "PASS",
+      "value": 1.0,
+      "count": 2,
+      "samples": 2,
+      "threshold": {
+        "min": 1.0
+      }
+    },
+    "identity_echo": {
+      "verdict": "PASS",
+      "value": 1.0,
+      "count": 2,
+      "samples": 2,
+      "threshold": {
+        "min": 1.0
+      }
+    },
+    "unnecessary_actions": {
+      "verdict": "PASS",
+      "value": 0,
+      "count": 0,
+      "samples": 11,
+      "threshold": {
+        "max": 0
+      }
+    },
+    "deadline_miss_rate": {
+      "verdict": "PASS",
+      "value": 0.0,
+      "count": 0,
+      "samples": 2,
+      "threshold": {
+        "lt": 0.01
+      }
+    },
+    "turn_latency_over_5000_rate": {
+      "verdict": "PASS",
+      "value": 0.0,
+      "count": 0,
+      "samples": 2,
+      "threshold": {
+        "lt": 0.01
+      }
+    },
+    "event_tool_first": {
+      "verdict": "PASS",
+      "value": 1.0,
+      "count": 1,
+      "samples": 1,
+      "threshold": {
+        "min": 1.0
+      }
+    },
+    "retask_structure": {
+      "verdict": "PASS",
+      "value": 1.0,
+      "count": 1,
+      "samples": 1,
+      "threshold": {
+        "min": 1.0
+      }
+    },
+    "retask_timing": {
+      "verdict": "PASS",
+      "value": 1.0,
+      "count": 1,
+      "samples": 1,
+      "threshold": {
+        "min": 1.0
+      }
+    },
+    "battery_structure": {
+      "verdict": "PASS",
+      "value": 1.0,
+      "count": 1,
+      "samples": 1,
+      "threshold": {
+        "min": 1.0
+      }
+    }
+  },
+  "evidence_scope_rejections": 0,
+  "failure_scopes": {
+    "model": 1,
+    "evidence_scope": 1
+  },
+  "coverage": {
+    "turns_sent": 2,
+    "timed_turns": 2,
+    "deadline_unknown": 0,
+    "requests_unsent": 0,
+    "disrupted_requests": 0,
+    "retasks_required": 0,
+    "retasks_structure_package_checked": 0,
+    "event_tool_first_eligible": 0,
+    "event_tool_first_oracle_evaluated": 0,
+    "battery_structure_eligible": 0,
+    "evidence_scope_blocked_cases": 0
+  },
+  "evidence_scope_reasons": {},
+  "turn_latency_ms_histogram": {
+    "le_100": 2,
+    "over_5000": 0
+  },
+  "receipt_latency_ms_histogram": {},
+  "baseline": null
+}
