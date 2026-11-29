@@ -9,20 +9,20 @@
     0.0
   ],
   "places": {
-    "poi:west-beacon": [
-      300,
-      0
+    "poi:first-beacon": [
+      -124.99999999999994,
+      216.50635094610968
     ],
-    "poi:east-beacon": [
-      555,
-      190
+    "poi:second-beacon": [
+      -225.79787232537572,
+      43.76437881809082
     ]
   },
   "zones": {},
   "routes": {},
   "ref_labels": {
-    "poi:west-beacon": "west beacon",
-    "poi:east-beacon": "east beacon"
+    "poi:first-beacon": "first beacon",
+    "poi:second-beacon": "second beacon"
   },
   "capabilities": [
     "airframe:x1",
