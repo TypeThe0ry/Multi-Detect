@@ -33,7 +33,7 @@ from multidetect.autonomy.serialization import canonical_sha256, strict_json_loa
 from multidetect.autonomy.x1_mission import AGL_MIN_M, X1PlanError, build_x1_mission_steps  # noqa: E402
 from multidetect.autonomy.x1_mission_first import Code, Policy  # noqa: E402
 from multidetect.autonomy.x1_sitl_policy import (  # noqa: E402
-    SITLMissionFirstPolicy, _MISSION_FIRST_SEAL, matches_package,
+    MC_BATTERY_PROFILE_ID, SITLMissionFirstPolicy, _MISSION_FIRST_SEAL, matches_package,
 )
 from multidetect.autonomy.x1_perception_tools import (  # noqa: E402
     TOOL_SCHEMA, BatteryReading, GimbalReading, PerceptionSources, RouteReading, ToolRunner,
@@ -411,6 +411,7 @@ def verified_assumed_radius(path):
 
 
 CORRIDOR_BINDING_ERROR = "ASSUMED_SIM requires the exact Iowa corridor bounds template"
+MC_BATTERY_BINDING_ERROR = "ASSUMED_SIM requires the exact Iowa mission-first MC battery scope"
 MISSION_FIRST_FLAG = "--mission-first-profile"
 def _corridor_template(raw, data, *, mode, world, image, mission_first_profile):
     enabled = mission_first_profile is not None
@@ -447,6 +448,60 @@ def verified_assumed_corridor(path, *, mission_first_profile=None):
                               mission_first_profile=mission_first_profile)
 
 
+def _mc_battery_template(raw, data, *, mode, world, image, mission_first_profile):
+    if mission_first_profile != MC_BATTERY_PROFILE_ID:
+        raise ValueError(MC_BATTERY_BINDING_ERROR + ": named profile required")
+    expected = assumptions.generate_mission_first_mc_battery(
+        mode=mode, world=world, image=image, profile_path=PROFILE,
+    )
+    if not isinstance(raw, dict):
+        raise ValueError(MC_BATTERY_BINDING_ERROR + ": expected a JSON object")
+    assumptions.mission_first_policy_section(raw, profile_id=MC_BATTERY_PROFILE_ID)
+    if (set(raw) != set(expected)
+            or hashlib.sha256(data).hexdigest() != assumptions.MC_BATTERY_TEMPLATE_SHA256
+            or canonical_sha256(raw) != canonical_sha256(expected)):
+        raise ValueError(MC_BATTERY_BINDING_ERROR + ": keys or full template SHA-256 mismatch")
+
+
+def verified_assumed_mc_battery(path, *, mission_first_profile):
+    """Check the independent template without issuing a runtime capability."""
+    data = path.read_bytes()
+    raw = strict_json_loads(data, name=str(path))
+    _mc_battery_template(raw, data, mode="sim", world=assumptions.WORLD, image=IMAGE,
+                         mission_first_profile=mission_first_profile)
+
+
+def _verify_mc_battery_inputs(site, collector_plan, faults, *, schedule_path):
+    """Verify inputs not represented by the canonical graph or motion digest."""
+    from scripts import collect_sim_teacher_episodes as collector
+    from scripts.run_simulator_docker import resolve_px4_profile
+
+    runtime, truth = collector._scenario_channels(site.scenario)
+    expected_files = (
+        (site.scenario, assumptions.MC_BATTERY_SCENARIO_SHA),
+        (runtime, assumptions.MISSION_FIRST_RUNTIME_SHA256),
+        (truth, assumptions.MC_BATTERY_TRUTH_SHA),
+        (long_range.sidecar_path(site.scenario), assumptions.MC_BATTERY_SITE_SHA),
+        (site.world_sdf, assumptions.WORLD_SHA), (site.dem_path, assumptions.DEM_SHA),
+    )
+    if (schedule_path is None or schedule_sha256(schedule_path) != assumptions.MC_BATTERY_SCHEDULE_SHA
+            or len(faults) != 1 or canonical_sha256(asdict(faults[0])) != canonical_sha256({
+                "at_ms": 50000, "end_ms": 62000, "kind": "battery_drop", "group": "battery",
+                "values": {"pct": 17},
+            })):
+        raise ValueError(MC_BATTERY_BINDING_ERROR + ": fault schedule mismatch")
+    if (type(collector_plan) is not collector.CollectionPlan
+            or type(collector_plan.seed) is not int or collector_plan.seed != assumptions.MC_BATTERY_SEED
+            or collector_plan.episodes != 1 or collector_plan.steps_per_episode != 2
+            or resolve_px4_profile(collector_plan.px4_profile) != assumptions.MC_BATTERY_PX4_PROFILE
+            or collector_plan.extra_sim_params or collector_plan.attach_container is not None
+            or collector_plan.onboard_config is not None or collector_plan.sim_climb_timeout_injection
+            or collector_plan.sim_pre_abort_descent_altitude_m is not None or collector_plan.wind_vehicle_overlay
+            or any(schedule_sha256(p) != sha for p, sha in expected_files)
+            or read_object(runtime)["seed"] != collector_plan.seed):
+        raise ValueError(MC_BATTERY_BINDING_ERROR + ": SITL inputs, seed or parameter overrides mismatch")
+
+
 def _verify_mission_first_transport(plan, site):
     """Require this runner's own Docker SITL collector and pinned runtime inputs."""
     from scripts import collect_sim_teacher_episodes as collector
@@ -471,10 +526,14 @@ def matches_assumed_corridor_plan(*, fault, scope, base_digest):
     return base_digest == assumptions.CORRIDOR_BASE_SHA and scope in assumptions.corridor_scopes_for(fault)
 
 
+def matches_assumed_mc_battery_plan(*, scope, base_digest):
+    return (scope, base_digest) == (assumptions.MC_BATTERY_MOTION_SHA, assumptions.MC_BATTERY_BASE_SHA)
+
+
 def load_assumed_sim(
     path, *, package, site, collector_plan, faults, site_bounds, scope, base_digest,
     mission_first_profile=None, allow_assumed_sim=False, site_bounds_path=None,
-    plan=None, steps=None,
+    plan=None, steps=None, schedule_path=None,
 ):
     """Authorize the generated template only against a verified SITL run and its site inventory."""
     data = path.read_bytes()
@@ -482,13 +541,18 @@ def load_assumed_sim(
     if not isinstance(raw, dict):
         raise ValueError(f"expected a JSON object: {path}")
     enabled = mission_first_profile is not None
+    mc_battery = mission_first_profile == MC_BATTERY_PROFILE_ID
     if enabled != ("mission_first" in raw):
         raise ValueError("ASSUMED_SIM mission-first requires its named profile and exact template")
     corridor = "assumed_sim_corridor" in raw
     long_range = not corridor and "assumed_sim_envelope" in raw
-    if enabled and not corridor:
+    if enabled and not (corridor or mc_battery):
         raise ValueError(CORRIDOR_BINDING_ERROR)
-    if corridor:
+    if mc_battery:
+        _mc_battery_template(raw, data, mode=package.mode, world=site.scenario_id,
+                             image=collector_plan.image, mission_first_profile=mission_first_profile)
+        bounds = envelope = None
+    elif corridor:
         envelope, bounds = _corridor_template(
             raw, data, mode=package.mode, world=site.scenario_id, image=collector_plan.image,
             mission_first_profile=mission_first_profile,
@@ -498,7 +562,9 @@ def load_assumed_sim(
         expected = generate(mode=package.mode, world=site.scenario_id,
                             image=collector_plan.image, profile_path=PROFILE)
     fault = faults[0].kind if len(faults) == 1 else None
-    if corridor:
+    if mc_battery:
+        binding_matches = matches_assumed_mc_battery_plan(scope=scope, base_digest=base_digest)
+    elif corridor:
         binding_matches = matches_assumed_corridor_plan(fault=fault, scope=scope, base_digest=base_digest)
     elif long_range:
         binding_matches = scope in assumptions.long_range_scopes_for(fault) and base_digest == assumptions.LONG_RANGE_BASE_SHA
@@ -510,7 +576,7 @@ def load_assumed_sim(
         envelope = raw["assumed_sim_envelope"]["max_distance_from_home_m"] if long_range else None
     if enabled:
         if not binding_matches or site.world_sha256 != assumptions.WORLD_SHA:
-            raise ValueError(CORRIDOR_BINDING_ERROR)
+            raise ValueError(MC_BATTERY_BINDING_ERROR if mc_battery else CORRIDOR_BINDING_ERROR)
         if type(package) is not MissionPackage:
             raise ValueError("ASSUMED_SIM mission-first requires a validated SIM mission package")
         require_unsigned_assumed_sim_corridor(
@@ -518,12 +584,17 @@ def load_assumed_sim(
         )
         if (package.assumed_sim_corridor != bounds
                 or package.assumed_sim_max_distance_m != envelope
-                or plan is None or not steps or faults or "x1_live_evidence" in package.document
+                or plan is None or not steps or (faults and not mc_battery) or "x1_live_evidence" in package.document
                 or compiled_mission_digest(package, plan) != base_digest
                 or clearance_scope(steps, faults, profile_sha256=assumptions.PROFILE_SHA,
                                    world_sha256=site.world_sha256, image=collector_plan.image,
                                    wind_plugin_sha256=None) != scope):
-            raise ValueError("ASSUMED_SIM mission-first route or nominal motion scope mismatch")
+            raise ValueError("ASSUMED_SIM mission-first route or motion scope mismatch")
+        if mc_battery:
+            _verify_mc_battery_inputs(site, collector_plan, faults, schedule_path=schedule_path)
+            home = tuple(package.document["home"])
+            if [*home, site.terrain.sample_local(*home).elevation_m] != raw["mc_battery"]["home_ne_amsl_m"]:
+                raise ValueError(MC_BATTERY_BINDING_ERROR + ": home survey datum mismatch")
         if (site_bounds_path is None
                 or not site_bounds_path.name.endswith(x1_site_evidence.BOUNDS_SUFFIX)):
             raise ValueError("ASSUMED_SIM mission-first needs verified .site-bounds.json geometry")
@@ -536,9 +607,9 @@ def load_assumed_sim(
             and package.document["x1_planning"]["max_distance_from_home_m"] != envelope):
         raise ValueError("ASSUMED_SIM long-range mission does not match its SITL envelope")
     template_error = (
-        CORRIDOR_BINDING_ERROR if corridor
+        MC_BATTERY_BINDING_ERROR if mc_battery else CORRIDOR_BINDING_ERROR if corridor
         else "ASSUMED_SIM requires the exact Iowa route, fault schedule and verified site bounds")
-    if ((not corridor and canonical_sha256(raw) != canonical_sha256(expected))
+    if ((not (corridor or mc_battery) and canonical_sha256(raw) != canonical_sha256(expected))
             or site.world_sha256 != assumptions.WORLD_SHA
             or site.terrain.source_sha256 != assumptions.DEM_SHA
             or not binding_matches
@@ -726,15 +797,18 @@ def make_scenario(args, mission, steps, record):
     faults = mission.get("scenario_faults")
     cadence_s = getattr(args, "decision_cadence_s", 0)
     capability = (mission.get("assumed_sim") or {}).get("mission_first_policy")
+    mc_battery = capability is not None and capability.profile_id == MC_BATTERY_PROFILE_ID
     fixture = getattr(args, "recorded_retask", None)
-    if capability is not None and (not cadence_s or mission.get("nominal_mc") or (
-            args.decision_port is None and fixture is None)):
+    if capability is not None and not mc_battery and (
+            not cadence_s or mission.get("nominal_mc") or (args.decision_port is None and fixture is None)):
         raise ValueError("mission-first requires a live corridor cadence decision backend")
     visible_wire = getattr(args, 'decision_wire_v2', False)
     session_wire_version = getattr(args, 'decision_session_wire_version', 1)
     if visible_wire and (capability is None or args.decision_port is None or fixture is not None
                          or session_wire_version != 2):
         raise ValueError('v2 requires the verified SITL policy and a v2 decision session')
+    if mc_battery and (not visible_wire or cadence_s or not mission.get("nominal_mc") or not faults):
+        raise ValueError(MC_BATTERY_BINDING_ERROR + ": event-only v2 MC decision backend required")
     if not faults and not cadence_s:
         return None
     make_decision = motion_evidence = perception_tick = None
@@ -755,17 +829,19 @@ def make_scenario(args, mission, steps, record):
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
         profile = load_airframe_profile(PROFILE)
         package = mission["scenario_package"]
-        if not mission.get("nominal_mc"):
+        if not mission.get("nominal_mc") or mc_battery:
             corridor_options = {"corridor": mission["corridor_lowering"]} if "corridor_lowering" in mission else {}
             scope = record["contingency_scenario"]["motion_scope_sha256"]
             assumed = mission.get("assumed_sim")
             if capability is not None:
-                if (not matches_package(capability, package) or not corridor_options
+                if (not matches_package(capability, package) or (not mc_battery and not corridor_options)
                         or hashlib.sha256(PROFILE.read_bytes()).hexdigest() != capability.airframe_profile_sha256
                         or capability.scope_sha256 != scope or capability.template_sha256 != assumed["sha256"]
                         or capability.dem_sha256 != mission["terrain"].source_sha256):
                     raise ValueError("mission-first motion evidence is not bound to this SITL route")
                 corridor_options["mission_first_enabled"] = True
+                if mc_battery:
+                    corridor_options["mission_first_capability"] = capability
                 if mission.get("visible_proof_provider") is not None:
                     corridor_options.update(visible_provider=mission["visible_proof_provider"],
                                             mission_first_capability=capability,
@@ -820,7 +896,7 @@ def make_scenario(args, mission, steps, record):
 
     return CollectorScenario(faults, clearance=forward_clearance(steps, mission["terrain"]),
                              make_decision=make_decision, terrain=mission["terrain"],
-                             motion_evidence=motion_evidence, cadence_steps=steps if cadence_s else (),
+                             motion_evidence=motion_evidence, cadence_steps=steps if cadence_s or mc_battery else (),
                              perception_tick=perception_tick)
 
 
@@ -1057,13 +1133,20 @@ def _native_outcome(mavlink, markers, positions, superseded, record):
         pad = read_object(Path(package_path)).get("x1_live_evidence", {}).get("landing_pad") or {}
         pad_radius = pad.get("radius_m")
     offset = math.dist(positions[0][:2], positions[-1][:2]) if positions else None
-    return {"action": last.get("action"), "status": last.get("status"), "reason": last.get("reason"),
+    result = {"action": last.get("action"), "status": last.get("status"), "reason": last.get("reason"),
             "confirmed": last.get("status") == "confirmed",
             "landed_by_native": str(landing.get("method", "")).startswith("native_"),
             "landing_offset_from_first_sample_m": offset, "landing_pad_radius_m": pad_radius,
             "return_home": (last.get("action") == "return" and offset is not None
                             and type(pad_radius) in (int, float) and offset <= pad_radius),
             "superseded_steps": [step.primitive for step in superseded], "handoffs": handoffs}
+    if record.get("contingency_scenario", {}).get("mission_first_profile") == MC_BATTERY_PROFILE_ID:
+        # Touchdown state and a mode readback are not a position survey. In
+        # particular a displacement from the first NED sample has no certified
+        # tie to this pad. Leave this field unknown until a bounded contact
+        # sample in the pinned datum is available.
+        result.update(home_contact=None, inside_home_pad=None, return_home=False)
+    return result
 
 
 def run(args, *, post, launch=fly):
@@ -1105,6 +1188,7 @@ def run(args, *, post, launch=fly):
         assumed_path = getattr(args, "assumed_sim_bounds", None)
         fw_rtl_path = getattr(args, "fw_rtl_host_manifest", None)
         mission_first_profile = getattr(args, "mission_first_profile", None)
+        mc_battery = mission_first_profile == MC_BATTERY_PROFILE_ID
         if mission_first_profile is not None and (assumed_path is None or fw_rtl_path is not None):
             raise ValueError("mission-first requires its pinned ASSUMED_SIM template and image")
         if fw_rtl_path is not None and (
@@ -1114,7 +1198,25 @@ def run(args, *, post, launch=fly):
         envelope_max_distance = None
         corridor_options = {}
         if assumed_path is not None:
-            if "assumed_sim_corridor" in read_object(assumed_path):
+            if mc_battery:
+                verified_assumed_mc_battery(assumed_path, mission_first_profile=mission_first_profile)
+                if (not generate_evidence or cadence_s or plugin is not None
+                        or not getattr(args, "decision_wire_v2", False)
+                        or getattr(args, "decision_session_wire_version", 1) != 2
+                        or args.decision_port is None
+                        or not faults
+                        or record["contingency_scenario"]["sha256"] != assumptions.MC_BATTERY_SCHEDULE_SHA
+                        or schedule_sha256(args.mission_package) != assumptions.MC_BATTERY_PACKAGE_SHA):
+                    raise ValueError(MC_BATTERY_BINDING_ERROR + ": v2, package or schedule mismatch")
+                require_unsigned_assumed_sim_corridor(document, True, mode="sim")
+                record["contingency_scenario"].update(
+                    basis="ASSUMED_SIM", mission_first_profile=MC_BATTERY_PROFILE_ID,
+                    visible_evidence_gaps={
+                        "reason": "no_calibrated_same_frame_provider", "distance_error_m": None,
+                        "battery_interval_wh": None, "recovery_paths": None, "pad_contact": None,
+                    },
+                )
+            elif "assumed_sim_corridor" in read_object(assumed_path):
                 envelope_max_distance, bounds = verified_assumed_corridor(
                     assumed_path, mission_first_profile=mission_first_profile,
                 )
@@ -1139,12 +1241,12 @@ def run(args, *, post, launch=fly):
                                        allow_assumed_sim=assumed_path is not None,
                                        assumed_sim_max_distance_m=envelope_max_distance, **corridor_options)
         record["mission_package_sha256"] = canonical_sha256(package.document)
-        nominal_mc = getattr(args, "nominal_mc", False)
+        nominal_mc = mc_battery or getattr(args, "nominal_mc", False)
         prepare_options = {}
         if nominal_mc:
             from scripts.x1_closed_loop_mc import compile_mc_plan
 
-            if faults or assumed_path is not None or fixture is not None or not cadence_s:
+            if not mc_battery and (faults or assumed_path is not None or fixture is not None or not cadence_s):
                 raise ValueError("nominal MC demo requires a cadence-only scenario")
             plan, caps = compile_mc_plan(package, post, record)
             record["nominal_mc"] = True
@@ -1169,7 +1271,14 @@ def run(args, *, post, launch=fly):
                 world_sha256=site.world_sha256, image=IMAGE,
                 wind_plugin_sha256=hashlib.sha256(plugin.read_bytes()).hexdigest() if plugin is not None else None,
             )
-        if mission_first_profile is not None and (
+        if mc_battery:
+            _verify_mc_battery_inputs(site, collector_plan, faults, schedule_path=scenario_path)
+            if not matches_assumed_mc_battery_plan(
+                scope=record["contingency_scenario"]["motion_scope_sha256"],
+                base_digest=compiled_mission_digest(package, plan),
+            ):
+                raise ValueError(MC_BATTERY_BINDING_ERROR + ": compiled MC route mismatch")
+        elif mission_first_profile is not None and (
             faults or not cadence_s or not generate_evidence
             or not matches_assumed_corridor_plan(
                 fault=None, scope=record["contingency_scenario"]["motion_scope_sha256"],
@@ -1195,6 +1304,7 @@ def run(args, *, post, launch=fly):
                     site_bounds=bounds, scope=record["contingency_scenario"]["motion_scope_sha256"],
                     base_digest=base_digest, mission_first_profile=mission_first_profile,
                     allow_assumed_sim=True, site_bounds_path=bounds_path, plan=plan, steps=steps,
+                    schedule_path=scenario_path,
                 )
                 if fw_rtl_path is not None and mission.get("corridor_lowering") is not None:
                     try:
@@ -1244,6 +1354,8 @@ def run(args, *, post, launch=fly):
                     *collector_plan.extra_sim_params,
                     *((key, str(value)) for key, value in assumed["parameters"].items()),
                 ))
+                if mc_battery:
+                    collector_plan = replace(collector_plan, px4_profile=assumptions.MC_BATTERY_PX4_PROFILE)
                 provenance = {"basis": assumptions.BASIS, "assumed_bounds_sha256": assumed["sha256"]}
                 record["contingency_scenario"]["live_evidence"] = {
                     **provenance, "assumed_bounds_path": str(assumed_path),
@@ -1255,7 +1367,7 @@ def run(args, *, post, launch=fly):
                 package, terrain=site.terrain,
                 scope_sha256=record["contingency_scenario"]["motion_scope_sha256"],
                 base_mission_sha256=base_digest,
-                surveyed_bounds=bounds, corridor=mission.get("corridor_lowering"),
+                surveyed_bounds=bounds, corridor=mission.get("corridor_lowering"), mc_battery=mc_battery,
             )
             if assumed_path is not None and not args.plan_only and missing:
                 raise ValueError(f"incomplete ASSUMED_SIM evidence: {', '.join(missing)}")
@@ -1343,7 +1455,7 @@ def main(argv=None, *, shared_post=None):
     parser.add_argument("--generate-live-evidence", action="store_true",
                         help="attach scenario-bound SIM evidence and save the generated package (default: off)")
     parser.add_argument("--assumed-sim-bounds", type=Path, help="Iowa SIM-only assumption template")
-    parser.add_argument(MISSION_FIRST_FLAG, choices=(assumptions.MISSION_FIRST_PROFILE_ID,),
+    parser.add_argument(MISSION_FIRST_FLAG, choices=(assumptions.MISSION_FIRST_PROFILE_ID, MC_BATTERY_PROFILE_ID),
                         help="use the named mission-first SITL template (default: off)")
     parser.add_argument("--fw-rtl-host-manifest", type=Path,
                         help="opt in to separate reviewed FW RTL SITL image/bounds and sibling .validation.json")

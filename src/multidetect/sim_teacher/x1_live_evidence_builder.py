@@ -12,7 +12,8 @@ _FIELDS = ("dem_error_m", "obstacle_coverage", "obstacles", "landing_pad", "batt
 _OPTIONAL = ("native",)
 
 
-def build_live_evidence(package, *, terrain, scope_sha256, base_mission_sha256, surveyed_bounds=None, corridor=None):
+def build_live_evidence(package, *, terrain, scope_sha256, base_mission_sha256, surveyed_bounds=None,
+                        corridor=None, mc_battery=False):
     """Bind independently verified bounds to the compiled scenario and package.
 
     ``surveyed_bounds`` is an optional local host input. Hashes check its
@@ -61,12 +62,12 @@ def build_live_evidence(package, *, terrain, scope_sha256, base_mission_sha256, 
             raise ValueError("invalid suffix indices")
         for index, suffix in suffixes.items():
             _suffix(suffix, int(index))
-        if suffixes:
+        if suffixes or mc_battery:
             evidence["suffixes"] = deepcopy(suffixes)
 
     if "native" in bounds and "landing_pad" in evidence:
         options = {"corridor_fw_legs": len(corridor.legs)} if corridor is not None else {}
-        parse_native(bounds["native"], terrain, **options)
+        parse_native(bounds["native"], terrain, mc_battery=mc_battery, **options)
         evidence["native"] = deepcopy(bounds["native"])
 
     missing = [key for key in _FIELDS if key not in evidence]

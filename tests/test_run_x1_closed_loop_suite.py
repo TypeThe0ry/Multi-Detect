@@ -695,20 +695,73 @@ def test_wire_v2_suite_option():
         parse_args(['--list-cases', '--wire-v2', '--case', 'vtol-transect'])
 
 
-def test_wire_v2_battery_worker_keeps_scope_fence(tmp_path, monkeypatch):
+@pytest.mark.parametrize("wire_v2", [False, True])
+def test_battery_worker_routes_only_v2_to_mc_scope(tmp_path, monkeypatch, wire_v2):
     from dataclasses import asdict
 
     from scripts import run_x1_autonomy_demo as demo
-    from scripts import run_x1_closed_loop_suite as suite
 
-    def unexpected(*args, **kwargs):
-        pytest.fail('uncertified battery-fault scope reached the planner or simulator')
+    calls = []
+    planner = object()
+    monkeypatch.setattr(suite, 'shared_planner', lambda *_: planner)
 
-    monkeypatch.setattr(demo, 'main', unexpected)
-    monkeypatch.setattr(suite, 'shared_planner', unexpected)
+    def run(argv, *, shared_post):
+        assert shared_post is planner
+        calls.append(argv)
+        assert '--plan-only' in argv
+        return 0
+
+    monkeypatch.setattr(demo, 'main', run)
     case, = suite.select_cases(['mc-battery-drop'])
-    args = dict(mission_first=True, decision_wire_v2=True, decision_session_wire_version=2,
-                mission_package='package.json', checkpoint='model.gguf', llama_server='server', port=1234)
-    assert suite.run_worker(dict(case=asdict(case), args=args, attempt_dir=str(tmp_path), slot=5)) == 1
-    assert suite.read_json(tmp_path / 'wire-v2-hold.json')['reason'] == suite.BATTERY_WIRE_HOLD
-    assert (tmp_path / 'mission-first-bounds.json').is_file()
+    args = dict(mission_first=wire_v2, decision_wire_v2=wire_v2,
+                decision_session_wire_version=2 if wire_v2 else 1, plan_only=True,
+                mission_package='package.json', checkpoint='model.gguf', llama_server='server',
+                port=1234, planner_timeout_s=10)
+    assert suite.run_worker(dict(case=asdict(case), args=args, attempt_dir=str(tmp_path), slot=5)) == 0
+    argv, = calls
+    options = lambda opt: argv[argv.index(opt) + 1]
+    assert options('--inject-fault') == 'battery_drop'
+    assert options('--contingency-scenario') == case.schedule
+    template = Path(options(demo.ASSUMED_SIM_FLAG))
+    if wire_v2:
+        assert '--decision-wire-v2' in argv
+        assert options('--mission-first-profile') == demo.MC_BATTERY_PROFILE_ID
+        assert options('--decision-sentence') == options('--sentence') == demo.assumptions.MC_BATTERY_SENTENCE
+        assert template.read_bytes() == (suite.ROOT / demo.assumptions.MC_BATTERY_TEMPLATE).read_bytes()
+    else:
+        assert '--decision-wire-v2' not in argv and '--mission-first-profile' not in argv
+        assert template == suite.ROOT / suite.ASSUMED
+        assert options('--mission-package') == 'package.json'
+    assert not (tmp_path / 'wire-v2-hold.json').exists()
+
+
+def test_mc_battery_no_same_ticket_readback_remains_hold(tmp_path):
+    from multidetect.sim_teacher.x1_native_handoff import AUTO_RTL, MAV_CMD_NAV_RETURN_TO_LAUNCH
+
+    case, = suite.select_cases(['mc-battery-drop'])
+    args = SimpleNamespace(case_budget_s=10, retries=0, slots=(7,), retry_interval_s=0,
+                           plan_only=False, mission_first=True, decision_wire_v2=True)
+    result = fixture_flight()
+    result['flight'].update(mc_only_confirmed=True, native_handoff={
+        'action': 'return', 'landed_by_native': True, 'inside_home_pad': None,
+    })
+    result['contingency_scenario'] = {'markers': [], 'visible_evidence_gaps': {'distance_error_m': None}}
+    trace = decision_trace(action='return', receipt='accepted_unconfirmed', fault='battery_drop',
+                           mode='mc', trigger='event')
+    trace[-1]['native_commands'] = [dict(action='return', sent_monotonic_ns=10, ack_monotonic_ns=20,
+                                        ack_result=0, command=MAV_CMD_NAV_RETURN_TO_LAUNCH,
+                                        expected_mode=list(AUTO_RTL), mode_before=[4, 4])]
+    rows = ''.join(json.dumps(row) + '\n' for row in trace)
+    record, _ = suite.run_case(case, args, tmp_path, os.environ, command_factory=lambda spec: [
+        sys.executable, '-c', FAKE_RUNNER, str(spec), 'once', json.dumps(result), rows,
+    ])
+    attempt, = record['attempts']
+    proof = attempt['wire_v2']
+    assert record['status'] == 'fail'
+    assert attempt['exit_status'] == 0  # No subprocess failure substituted for a missing readback.
+    assert proof['basis'] == 'ASSUMED_SIM' and proof['positive_evidence'] == 'HOLD'
+    assert proof['evidence_gaps']['distance_error_m'] is None
+    assert proof['confirmed_transitions'] == 0
+    chain, = proof['active_actions']
+    assert chain['request_id'] == 'case:1' and chain['sends'][0]['ack_result'] == 0
+    assert chain['readback'] == [] and not chain['confirmed_transition']

@@ -94,7 +94,6 @@ CORRIDOR_DOGLEG_SENTENCE = (
 
 
 WIRE_V2_CASES = ('mc-battery-drop', 'corridor-dogleg')
-BATTERY_WIRE_HOLD = 'mission-first has no certified mc-battery-drop fault scope'
 
 
 CASES = (
@@ -247,16 +246,20 @@ def run_worker(spec):
 
     case, args = spec["case"], spec["args"]
     output = Path(spec["attempt_dir"])
+    wire_v2 = args.get('decision_wire_v2', False)
+    mc_battery = wire_v2 and case['id'] == 'mc-battery-drop'
     mission_package = ROOT / case["mission_package"] if case.get("mission_package") else args["mission_package"]
     mission_sentence = case.get("mission_sentence") or case["sentence"]
+    if mc_battery:
+        mission_package = ROOT / demo.assumptions.MC_BATTERY_PACKAGE
+        mission_sentence = demo.assumptions.MC_BATTERY_SENTENCE
     common = ["--world", SITE, "--scenario", SCENARIO, "--sentence", mission_sentence,
-              "--decision-sentence", case["sentence"],
+              "--decision-sentence", mission_sentence if mc_battery else case["sentence"],
               "--mission-package", str(mission_package), "--checkpoint", args["checkpoint"],
               "--llama-server", args["llama_server"], "--planner-port", str(args["port"]),
               "--decision-port", str(args["port"]), "--slot", str(spec["slot"]),
               "--decision-cadence-s", str(case["cadence_s"]), "--perception-tools",
               "--decision-tool-budget", str(case["tool_budget"]), "--generate-live-evidence"]
-    wire_v2 = args.get('decision_wire_v2', False)
     if wire_v2 and (case['id'] not in WIRE_V2_CASES or not args.get('mission_first')
                     or args.get('decision_session_wire_version') != 2):
         raise ValueError('wire v2 requires an eligible SITL case, mission-first and session wire version 2')
@@ -272,15 +275,19 @@ def run_worker(spec):
 
         template = ROOT / (case.get("assumed_bounds") or ASSUMED)
         if args.get("mission_first"):
-            from scripts import generate_x1_assumed_sim_bounds as assumptions
+            assumptions = demo.assumptions
 
             template = output / "mission-first-bounds.json"
-            document = assumptions.generate_mission_first(mode="sim", world=assumptions.WORLD,
-                                                           image=assumptions.IMAGE, profile_path=demo.PROFILE)
+            build, profile = (
+                (assumptions.generate_mission_first_mc_battery, assumptions.MC_BATTERY_PROFILE_ID)
+                if mc_battery else (assumptions.generate_mission_first, assumptions.MISSION_FIRST_PROFILE_ID)
+            )
+            document = build(mode="sim", world=assumptions.WORLD, image=assumptions.IMAGE,
+                             profile_path=demo.PROFILE)
             # Match the generator CLI byte-for-byte: the verified loader pins exact bytes.
             with template.open("x", encoding="utf-8") as handle:
                 handle.write(json.dumps(document, ensure_ascii=False, indent=2) + "\n")
-            common += ["--mission-first-profile", assumptions.MISSION_FIRST_PROFILE_ID]
+            common += ["--mission-first-profile", profile]
         common += [ASSUMED_SIM_FLAG, str(template)]
     if case["nominal_mc"]:
         common += ["--nominal-mc"]
@@ -291,10 +298,6 @@ def run_worker(spec):
         common += ["--contingency-scenario", str(schedule), "--inject-fault", case["fault"]]
         if case["fault"] == "wind_step":
             common += ["--wind-airspeed-plugin", args["wind_plugin"]]
-    if wire_v2 and case['id'] == 'mc-battery-drop':
-        # No calibrated C1 template exists for this fault scope. Keep the existing admission fence.
-        write_json(output / 'wire-v2-hold.json', {'reason': BATTERY_WIRE_HOLD})
-        return 1
     post = shared_planner(args["port"], args["planner_timeout_s"])
     rc = demo.main([*common, "--plan-only", "--output", str(output / "preflight")], shared_post=post)
     if rc:
@@ -559,7 +562,7 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
         trace, trace_errors = read_trace(attempt / "decisions.jsonl")
         policy_enabled = getattr(args, "mission_first", False)
         wire_v2 = getattr(args, 'decision_wire_v2', False)
-        wire_hold = attempt / 'wire-v2-hold.json'
+        mc_battery = wire_v2 and case.id == 'mc-battery-drop'
         wire_report = None
         event_path = attempt / "flight/mission-first-events.jsonl"
         events, event_errors = None, []
@@ -594,10 +597,12 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
 
             parity = parity_report(trace)
             handoffs = ((result.get('flight', {}).get('native_handoff') or {}).get('handoffs', ()))
+            if mc_battery:
+                handoffs = [m for m in result.get('contingency_scenario', {}).get('markers', ())
+                            if m.get('message_type') == 'scenario_native_handoff']
             chains = native_chains(trace, handoffs)
             wire_report = {'parity': parity, 'active_actions': chains,
                            'confirmed_transitions': sum(row['confirmed_transition'] for row in chains)}
-            write_json(attempt / 'wire-v2-report.json', wire_report)
             checks['wire_v2_parity'] = not trace_errors and parity['passed']
             checks['wire_v2_active_readbacks'] = all(
                 row['confirmed_transition'] for row in chains if row['sends'] or row['admission'] != 'rejected')
@@ -609,13 +614,29 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
         policy_stats = metrics.get("policy_audit")
         if policy_stats is not None and not args.plan_only:
             checks["policy_audit"] = policy_passed(policy_stats)
-        if wire_v2 and wire_hold.is_file():
-            status = 'blocked_evidence_scope'
-        elif timed_out:
+        if mc_battery and wire_report is not None:
+            flight = result.get('flight', {})
+            native = flight.get('native_handoff') or {}
+            admitted = {(r['request_id'], r['action']) for r in scores['admitted']}
+            actual = {(r['request_id'], r['action']) for r in wire_report['active_actions']
+                      if r['confirmed_transition'] and r['action'] == native.get('action')}
+            gaps = result.get('contingency_scenario', {}).get('visible_evidence_gaps')
+            checks['mc_battery_positive_chain'] = bool(admitted & actual) and (
+                flight.get('mc_only_confirmed') is True and native.get('landed_by_native') is True
+                and native.get('inside_home_pad') is True and not gaps)
+            wire_report.update(basis='ASSUMED_SIM', positive_evidence=(
+                'confirmed' if rc == 0 and all(checks.values()) else 'HOLD'),
+                evidence_gaps=gaps,
+                failed_checks=sorted(key for key, value in checks.items() if not value))
+        if wire_report is not None:
+            write_json(attempt / 'wire-v2-report.json', wire_report)
+        if timed_out:
             status = "budget_exceeded"
-        elif (artifacts.get("worker-error.json", {}).get("detail", "").startswith(demo.CORRIDOR_BINDING_ERROR)
+        elif (artifacts.get("worker-error.json", {}).get("detail", "").startswith((
+                  demo.CORRIDOR_BINDING_ERROR, demo.MC_BATTERY_BINDING_ERROR))
               or result.get("validator", {}).get("reason", "").startswith((
-                  "ASSUMED_SIM requires the exact Iowa route", demo.CORRIDOR_BINDING_ERROR))):
+                  "ASSUMED_SIM requires the exact Iowa route", demo.CORRIDOR_BINDING_ERROR,
+                  demo.MC_BATTERY_BINDING_ERROR))):
             status = "blocked_evidence_scope"
         elif rc == 0 and args.plan_only:
             status = "plan_only"
@@ -627,8 +648,6 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
                          "worker_error": artifacts.get("worker-error.json")})
         if wire_report is not None:
             attempts[-1]['wire_v2'] = wire_report
-        if wire_v2 and wire_hold.is_file():
-            attempts[-1]['wire_v2_hold'] = read_json(wire_hold)['reason']
         if event_errors:
             attempts[-1]["policy_audit_errors"] = event_errors
         if policy_enabled and not args.plan_only:
@@ -663,10 +682,9 @@ def summarize(root, records, failures, error=None):
                       if "policy_audit" in attempt["metrics"] and row["status"] != "plan_only"]
     if policy_reports:
         summary["policy_audit"] = policy_reports
-    wire_reports = [{'case_id': row['case']['id'], 'attempt': attempt['attempt'],
-                     **attempt.get('wire_v2', {}), 'hold': attempt.get('wire_v2_hold')}
+    wire_reports = [{'case_id': row['case']['id'], 'attempt': attempt['attempt'], **attempt['wire_v2']}
                     for row in records for attempt in row['attempts']
-                    if 'wire_v2' in attempt or 'wire_v2_hold' in attempt]
+                    if 'wire_v2' in attempt]
     if wire_reports:
         summary['wire_v2'] = wire_reports
     write_json(root / "summary.json", summary)

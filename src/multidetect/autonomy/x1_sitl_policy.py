@@ -7,6 +7,7 @@ from . import x1_mission_first as mf
 
 _MISSION_FIRST_SEAL = object()
 _ISSUED = WeakValueDictionary()
+MC_BATTERY_PROFILE_ID = "x1-mission-first-mc-battery-v1"
 
 
 @dataclass(frozen=True)
@@ -40,8 +41,13 @@ def is_issued(capability):
 
 
 def matches_package(capability, package):
-    if (not is_issued(capability) or package.mode != "sim" or package.assumed_sim_corridor is None
+    if (not is_issued(capability) or package.mode != "sim"
             or any(key in package.document for key in ("signature", "signature_alg", "key_id"))):
+        return False
+    if capability.profile_id == MC_BATTERY_PROFILE_ID:
+        if package.assumed_sim_corridor is not None or package.assumed_sim_max_distance_m is not None:
+            return False
+    elif package.assumed_sim_corridor is None:
         return False
     evidence = package.document.get("x1_live_evidence", {})
     return (evidence.get("basis"), evidence.get("assumed_bounds_sha256"),
