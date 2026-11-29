@@ -256,3 +256,29 @@ def test_opt_in_cases_are_judged_only_when_they_ran():
     ran = fixture_summary()
     _, cases, _, _ = gate.evaluate_suite(ran, gate.load_profile(gate.PROFILE))
     assert opt_in <= {row["case_id"] for row in cases}
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_mission_first_gate_checks_report_based_on_attempts(tmp_path, monkeypatch, missing):
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    checkpoint = tmp_path / "fake.gguf"
+    checkpoint.write_bytes(b"GGUF example")
+    out = tmp_path / "gates"
+    args = gate.parse_args([str(checkpoint), "--output-root", str(out), "--label", "dogleg", "--mission-first"])
+    case = {"case": {"id": "corridor-dogleg"}, "checks": {"audit_complete": True},
+            "status": "pass", "attempts": [{"attempt": 1}]}
+    stats = dict(case_id="corridor-dogleg", attempt=1, line="mission-first", audit_errors=0,
+                 unexpected_policy=0, illegal_admissions=0, matched=1, relaxations=1, evaluated=1, groups=[])
+
+    def stage(args, run_dir, name, _lock_fd):
+        assert args.mission_first
+        if name == "live":
+            (run_dir / name).mkdir()
+            gate.write_json(run_dir / name / "summary.json", {"cases": [case],
+                            "policy_audit": [] if missing else [stats]})
+        return {"exit_status": 0}
+
+    assert gate.run_gate(args, run=stage, lock_path=tmp_path / "gate.lock") == int(missing)
+    report = gate.read_json(out / "dogleg/gate.json")
+    assert report["verdict"] == ("FAIL" if missing else "PASS")
+    assert report["metrics"] == {} and report["policy_line"] == "mission-first"

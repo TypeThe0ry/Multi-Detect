@@ -252,12 +252,25 @@ def run_worker(spec):
               "--decision-port", str(args["port"]), "--slot", str(spec["slot"]),
               "--decision-cadence-s", str(case["cadence_s"]), "--perception-tools",
               "--decision-tool-budget", str(case["tool_budget"]), "--generate-live-evidence"]
+    if args.get("mission_first") and case["id"] != "corridor-dogleg":
+        raise ValueError("--mission-first requires corridor-dogleg")
     if case.get("assumed_bounds") and not case["assumed"]:
         raise ValueError("custom ASSUMED_SIM bounds require an assumed SITL case")
     if case["assumed"]:
         from scripts.run_x1_autonomy_demo import ASSUMED_SIM_FLAG
 
-        common += [ASSUMED_SIM_FLAG, str(ROOT / (case.get("assumed_bounds") or ASSUMED))]
+        template = ROOT / (case.get("assumed_bounds") or ASSUMED)
+        if args.get("mission_first"):
+            from scripts import generate_x1_assumed_sim_bounds as assumptions
+
+            template = output / "mission-first-bounds.json"
+            document = assumptions.generate_mission_first(mode="sim", world=assumptions.WORLD,
+                                                           image=assumptions.IMAGE, profile_path=demo.PROFILE)
+            # Match the generator CLI byte-for-byte: the verified loader pins exact bytes.
+            with template.open("x", encoding="utf-8") as handle:
+                handle.write(json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+            common += ["--mission-first-profile", assumptions.MISSION_FIRST_PROFILE_ID]
+        common += [ASSUMED_SIM_FLAG, str(template)]
     if case["nominal_mc"]:
         common += ["--nominal-mc"]
     if case["fault"] == "target_found" and case["trigger"] == "cadence":
@@ -290,12 +303,12 @@ def run_worker(spec):
                       "--output", str(output / "flight")], shared_post=post)
 
 
-def read_trace(path):
+def read_trace(path, *, loads=json.loads):
     rows, errors = [], []
     if path.exists():
         for index, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             try:
-                row = json.loads(line)
+                row = loads(line)
                 if not isinstance(row, dict):
                     raise ValueError("expected object")
                 rows.append(row)
@@ -478,6 +491,7 @@ def retask_validator(attempt, result, *, assumed, max_distance_m=None):
 def run_case(case, args, root, env, *, command_factory=work_command, server_alive=lambda: True):
     from scripts import run_x1_autonomy_demo as demo
     from scripts.x1_closed_loop_harvest import harvest
+    from scripts.x1_mission_first_audit import passed as policy_passed
     from scripts.realworld.x1_lock import FLIGHT_LOCK_FD_ENV
 
     max_distance_m = None
@@ -528,6 +542,16 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
         artifacts = {str(p.relative_to(attempt)): read_json(p) for p in paths if p.exists()}
         result = next(iter(artifacts.values()), {})
         trace, trace_errors = read_trace(attempt / "decisions.jsonl")
+        policy_enabled = getattr(args, "mission_first", False)
+        event_path = attempt / "flight/mission-first-events.jsonl"
+        events, event_errors = None, []
+        if event_path.exists():
+            from multidetect.autonomy.serialization import strict_json_loads
+
+            try:
+                events, event_errors = read_trace(event_path, loads=strict_json_loads)
+            except (OSError, UnicodeError) as exc:
+                events, event_errors = [], [str(exc)]
         _, expected_by_request = case_requests(case, trace)
         cadence_race_non_model = getattr(args, "cadence_race_non_model", False)
         failures, metrics = harvest(
@@ -539,12 +563,17 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
             validate_retask=(retask_validator(attempt, result, assumed=case.assumed,
                                               max_distance_m=max_distance_m) if trace else None),
             cadence_race_non_model=cadence_race_non_model,
+            mission_first=policy_enabled, mission_first_events=events,
+            mission_first_event_errors=len(event_errors),
         )
         all_failures.extend(failures)
         checks, scores = check_flight(case, result, trace,
                                       cadence_race_non_model=cadence_race_non_model)
         checks["audit_complete"] = (not trace_errors and bool(trace) and not any(metrics.get(key) for key in
                                     ("missing_receipts", "orphan_results", "invalid_trace_rows", "duplicate_trace_rows")))
+        policy_stats = metrics.get("policy_audit")
+        if policy_stats is not None and not args.plan_only:
+            checks["policy_audit"] = policy_passed(policy_stats)
         if timed_out:
             status = "budget_exceeded"
         elif (artifacts.get("worker-error.json", {}).get("detail", "").startswith(demo.CORRIDOR_BINDING_ERROR)
@@ -559,8 +588,13 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
                          "timed_out": timed_out, "audit_errors": trace_errors, "metrics": metrics,
                          "runner_result": next((str(p) for p in paths if p.exists()), None),
                          "worker_error": artifacts.get("worker-error.json")})
+        if event_errors:
+            attempts[-1]["policy_audit_errors"] = event_errors
+        if policy_enabled and not args.plan_only:
+            attempts[-1]["policy_observed_effects"] = result.get("contingency_scenario", {}).get(
+                "mission_first_observed_effects")
         log_text = (attempt / "runner.log").read_text(encoding="utf-8", errors="replace")
-        if status != "fail" or trace or not retryable(result, log_text):
+        if status != "fail" or policy_enabled or trace or not retryable(result, log_text):
             break
         status = "admission_failed"
         if index <= args.retries:
@@ -581,6 +615,13 @@ def summarize(root, records, failures, error=None):
     metrics = merge_metrics([attempt["metrics"] for row in records for attempt in row["attempts"]])
     summary = {"cases": records, "counts": dict(Counter(r["status"] for r in records)),
                "metrics": metrics, "failure_rows": len(failures), "error": error}
+    policy_reports = [{"case_id": row["case"]["id"], "attempt": attempt["attempt"],
+                       **attempt["metrics"]["policy_audit"],
+                       "observed_effects": attempt.get("policy_observed_effects")}
+                      for row in records for attempt in row["attempts"]
+                      if "policy_audit" in attempt["metrics"] and row["status"] != "plan_only"]
+    if policy_reports:
+        summary["policy_audit"] = policy_reports
     write_json(root / "summary.json", summary)
     with (root / "failures.jsonl").open("x", encoding="utf-8") as handle:
         for row in failures:
@@ -625,6 +666,8 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list-cases", action="store_true", help="print the case matrix without starting processes")
     parser.add_argument("--case", action="append", default=[], help="select a named case (repeatable)")
+    parser.add_argument("--mission-first", action="store_true",
+                        help="use the mission-first SITL template on corridor-dogleg only")
     parser.add_argument("--checkpoint", type=lambda path: Path(path).resolve())
     parser.add_argument("--llama-server", type=lambda path: Path(path).resolve(), default=LLAMA)
     parser.add_argument("--cuda-device", type=int, help="physical CUDA index for Altair (default: CPU)")
@@ -648,7 +691,10 @@ def parse_args(argv=None):
     parser.add_argument("--plan-only", action="store_true", help="run the real planner and plan-only validation")
     args = parser.parse_args(argv)
     try:
-        selected = select_cases(args.case, include_opt_in=args.list_cases)
+        if args.mission_first and args.case not in ([], ["corridor-dogleg"]):
+            raise ValueError("--mission-first requires corridor-dogleg")
+        selected = select_cases(["corridor-dogleg"] if args.mission_first else args.case,
+                                include_opt_in=args.list_cases)
     except ValueError as exc:
         parser.error(str(exc))
     args.slots = tuple(args.slot or (7, 6, 5))

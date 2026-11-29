@@ -292,3 +292,9 @@ Altair 可在巡航期间根据新观测提交完整的 **剩余** `MissionPlan 
 事件与周期请求均通过 #70 的 `ToolRunner` 读 `look` 和 `target_status`，票据上限 3000 ms、工具窗口上限 2500 ms、读数年龄上限 1000 ms，均不延长。`finding:1` 仅在同一张票据实际读取了匹配的 `target_status`、且边界处仍为同一条新鲜、误差有界的观测时可用。`scenario_observation` 只写入审计日志，不发送给模型。换装后，`route_status` 显示已安装的后缀。
 
 当前准入范围是固定 Iowa `ASSUMED_SIM` 假设及一次空中替换。假设和运动证明均带范围摘要。`evidence-follow` 在 FW 巡航末段报告原航线外的地面标记，recorded backend 请求接近、盘旋观察、后过渡、返航和降落。周期变体在普通周期和 `target_found` 事件票据上回复 `continue`，在标记后的下一张周期票据提交 `retask`；真实新事件仍可抢占周期票据。验收脚本要求同一修订有 FW 穿越、盘旋持续驻留、MC 过渡、回家稳定及落地的 PX4 遥测。Iowa CPU 预检与 SITL 遥测验收分别运行。命令见 lane 的 `.tmp/x1-live-retask-port-REPORT.md`。
+
+### Mission-first 逐票审计（SITL dogleg）
+
+启用命名 profile 后，每张完成的票据都会写入 `mission-first-events.jsonl` 和 collector 回执。配置 `--decision-audit` 时，决策审计也保存同一份主机数据。票据包含 run、request、event、动作、phase、step index、任务、修订和安装计划摘要。策略标识、模板与 scope SHA-256 随票记录。`mission_first_evaluated` 标记本票是否执行了策略判定。执行了判定的票据附带完整 `mission_first_audit`，包括旧首个 veto、阻断原因、HARD 标记、候选放宽、实际放宽和原始证据。按 run、request、action、reason 校验唯一性。
+
+实际准入并放宽的 `continue` 同时保留 `reason=no_new_command` 和 `policy_reason=accepted_under_mission_first`。原生发送、ACK、读回与接地分别记录。写入异常、缺行、重复或收尾对账不一致时，该次 SITL run 返回失败。默认路径保留原回执和 quiet cadence 汇总格式。

@@ -192,24 +192,54 @@ def test_hard_stops_route_writer_without_native_dispatch():
     assert gate.owner == "mission_first_hard_veto" and sent == []
 
 
-@pytest.mark.parametrize("lost", [False, True])
+@pytest.mark.parametrize("lost", [None, "durable", "observer"])
 def test_finish_retains_cadence_receipt_and_enforces_required_sink(issued, lost):
     package, profile, capability = issued
-    receipts, audit_rows = [], []
+    receipts, events, audits = [], [], []
+
+    def observe(row):
+        if lost == "observer":
+            raise OSError("simulated audit I/O failure")
+        audits.append(row)
+
     tick = DecisionTick(package, profile, None, None, receipts.append, run_id="test",
                         plan_digest="a" * 64, cpu_replay=True, mission_first_policy=capability,
-                        mission_first_event=lambda row: audit_rows.append(row) or not lost)
-    request = {"request_id": "test:1", "event_id": 4, "trigger": "cadence", "state": {"t_ms": 1000}}
-    audit = {"relaxed": []}
+                        mission_first_event=lambda row: events.append(row) or lost != "durable", audit=observe)
+    request = {"request_id": "test:1", "event_id": 4, "trigger": "cadence", "state": {"t_ms": 1000},
+               "mission_progress": {"phase": "cruise", "step_index": 2}}
+    audit = {"relaxed": [], "candidate_relaxations": [{"code": "energy_or_reserve_limit"}],
+             "legacy_first_veto": "energy_or_reserve_limit", "blocking_reasons": ["predicted_dynamics_limit"],
+             "hard": False}
+    admission = Admission("rejected", "predicted_dynamics_limit", "continue")
     try:
         if lost:
             with pytest.raises(MissionFirstAuditError):
-                tick._finish(request, 1100, Admission("rejected", "flight_mode_or_position_unverified", "continue"),
-                             mission_first_audit=audit)
+                tick._finish(request, 1100, admission, policy_audit=audit)
         else:
-            tick._finish(request, 1100, Admission("rejected", "flight_mode_or_position_unverified", "continue"),
-                         mission_first_audit=audit)
-            assert receipts[0]["mission_first_audit"] == audit_rows[0]["mission_first_audit"] == audit
+            from scripts.x1_mission_first_audit import verify_receipts
+
+            tick._finish(request, 1100, admission, policy_audit=audit)
+            verify_receipts(events, receipts)
+            verify_receipts(events, audits)
+            assert events[0]["mission_first_audit"] == audit
+            assert (events[0]["phase"], events[0]["run_id"], events[0]["step_index"]) == ("cruise", "test", 2)
+    finally:
+        tick.close()
+
+
+def test_unconfigured_finish_preserves_legacy_quiet_audit_bytes(issued):
+    package, profile, _ = issued
+    records, audits = [], []
+    tick = DecisionTick(package, profile, None, None, records.append, run_id="test", audit=audits.append,
+                        plan_digest="a" * 64, cpu_replay=True)
+    request = {"request_id": "test:1", "event_id": 4, "trigger": "cadence", "state": {"t_ms": 1000}}
+    try:
+        tick._finish(request, 1100, Admission("rejected", "flight_mode_or_position_unverified", "continue"))
+        assert records == []
+        assert json.dumps(audits[0], separators=(",", ":")) == (
+            '{"kind":"receipt","request_id":"test:1","status":"rejected","action":"continue",'
+            '"reason":"flight_mode_or_position_unverified","latency_ms":100,"suppressed":true}'
+        )
     finally:
         tick.close()
 

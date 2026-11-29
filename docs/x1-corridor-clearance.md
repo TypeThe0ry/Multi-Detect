@@ -115,3 +115,9 @@ PR#111 的两次 `unverified_clearance` 都发生在刚过顶点之后：飞机�
   且 pad 外、tube 外仍 closed，跳腿仍 closed；`corridor=None` 单航点黄金测试逐字节不变。
 - 适用边界：仅 `ASSUMED_SIM`/SITL 走廊模式。候选 1 的余量不变（最坏 DEM +0.325 m、储备后能量约 +5.7 Wh），本改动不
   代表可泛化航程，也不改变起飞/MC、前过渡、`back_transition`、MC 返航等未覆盖阶段的拒绝行为。
+
+## 8. Mission-first 的 SITL 验收入口
+
+`scripts/run_x1_closed_loop_suite.py --mission-first` 只运行 `corridor-dogleg`。worker 调用 `generate_x1_assumed_sim_bounds.generate_mission_first` 在本次尝试目录生成精确模板，并将模板和 `--mission-first-profile x1-mission-first-continue-gaps-v1` 同时交给预检及飞行入口。基线用 `--case corridor-dogleg` 选择同一航线。默认清单仍为八个用例。
+
+A/B 应固定任务包、模型、seed 与环境，分别保存 FW 航点到达、返航与接地读回、原生接管和逐票审计。崩溃和 near-miss 的结论需要对应的飞行证据。预检和 CPU 回归覆盖模板绑定及审计损坏路径，实际航迹由 SITL 读回检验。

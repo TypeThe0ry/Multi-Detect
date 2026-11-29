@@ -637,3 +637,38 @@ def test_horizon_stabilization_miss_before_takeoff_is_retried():
     log = "RuntimeError: gazebo horizon stabilization did not settle with fresh readback"
     assert suite.retryable({"flight": {}, "validator": {}}, log)
     assert not suite.retryable({"flight": {}, "validator": {}}, "RuntimeError: something else")
+
+
+def test_mission_first_selects_only_dogleg_and_pins_generated_template(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    from scripts import run_x1_autonomy_demo as demo
+
+    args, selected = suite.parse_args(["--list-cases", "--mission-first"])
+    assert args.mission_first and [case.id for case in selected] == ["corridor-dogleg"]
+    assert len(suite.select_cases([])) == 8
+    with pytest.raises(SystemExit):
+        suite.parse_args(["--list-cases", "--mission-first", "--case", "vtol-transect"])
+    case, = selected
+    spec = {"case": asdict(case), "slot": 7, "attempt_dir": str(tmp_path), "args": {
+        "port": 9998, "planner_timeout_s": 3, "checkpoint": "fake.gguf", "llama_server": "fake-llama",
+        "mission_package": "unused.json", "plan_only": True, "mission_first": True}}
+    calls = []
+
+    def fake_demo(argv, shared_post):
+        calls.append(argv)
+        flag = argv.index("--mission-first-profile")
+        profile = argv[flag + 1]
+        assert profile == demo.assumptions.MISSION_FIRST_PROFILE_ID
+        template = Path(argv[argv.index(demo.ASSUMED_SIM_FLAG) + 1])
+        demo.verified_assumed_corridor(template, mission_first_profile=profile)
+        output = Path(argv[argv.index("--output") + 1])
+        output.mkdir()
+        suite.write_json(output / "result.json", {"contingency_scenario": {
+            "live_evidence": {"base_mission_sha256": demo.assumptions.CORRIDOR_BASE_SHA},
+            "motion_scope_sha256": demo.assumptions.CORRIDOR_SCOPES["nominal"],
+        }})
+        return 0
+
+    monkeypatch.setattr(demo, "main", fake_demo)
+    assert suite.run_worker(spec) == 0 and len(calls) == 1
