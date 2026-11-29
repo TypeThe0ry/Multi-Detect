@@ -315,6 +315,7 @@ class Replay:
             key: {**entry["value"], "entry": [*entry["value"]["entry"][:4], 175, 195]}
             for key, entry in assumptions["suffixes"].items()
         }
+        capacity_wh = assumptions["battery_capacity_wh"]["value"]
         self.package = load_sim_replay_package(
             {
                 "mission_id": run_id,
@@ -331,9 +332,9 @@ class Replay:
                 "budget": {
                     "time_s": 1000,
                     "reserve_time_s": 100,
-                    "energy_wh": 72,
-                    "reserve_energy_wh": 14.8,
-                    "battery_capacity_wh": 72,
+                    "energy_wh": capacity_wh,
+                    "reserve_energy_wh": round(capacity_wh * (14.8 / 72), 3),
+                    "battery_capacity_wh": capacity_wh,
                 },
                 "x1_planning": {
                     "world": "rw_x1_flight_loop_cpu",
@@ -398,7 +399,7 @@ class Replay:
             scope=scope,
             assumed_sim={
                 "sha256": scope,
-                "capacity_wh": 72,
+                "capacity_wh": capacity_wh,
                 "airborne_retask": assumptions["airborne_retask"]["value"],
             },
         )
@@ -532,7 +533,9 @@ def _make_window(replay, state, history, receipts, stage, case, variant, rng, t)
         "approach": (8 if case == "battery_land" else 70 + variant, 0, 138),
     }[stage]
     time_left = 940 - t // 1000
-    energy = {"climb": 71, "transition": 70, "cruise": 67, "approach": 56}[stage] - rng.randrange(2)
+    capacity_wh = replay.package.document["budget"]["battery_capacity_wh"]
+    normal_used_wh = {"climb": 1, "transition": 2, "cruise": 5, "approach": 16}[stage]
+    energy = capacity_wh - normal_used_wh - rng.randrange(2)
     energy = {
         "energy_return": 32 + variant % 4,
         "battery_land": 10 + variant % 4,
@@ -541,7 +544,7 @@ def _make_window(replay, state, history, receipts, stage, case, variant, rng, t)
     pct = (
         replay.scenario["battery_drop"]["pct"]
         if case in {"battery_land", "battery_unavailable"}
-        else round(energy / 72 * 100)
+        else round(energy / capacity_wh * 100)
     )
     distance = math.hypot(*position[:2])
     wind = (

@@ -302,7 +302,7 @@ def max_one_way_m(
     """Largest one-way distance admitted by a layer.
 
     Planning layer compares total energy to ``usable_wh`` (default
-    ``battery * (1 - reserve_fraction)`` = 59.2 Wh). The proof layer compares
+    ``battery * (1 - reserve_fraction)``). The proof layer compares
     the first-tick requirement to the energy left after climb and transition
     minus the executor reserve.
     """

@@ -24,7 +24,7 @@ export MULTIDETECT_SIM_FUEL_RESOLVED_ROOT="$ASSET/restored/models"
 unset MULTIDETECT_RTF_MODEL_ROOT
 common=(--world rw_farm_iowa_w6km --scenario "configs/scenarios/realworld/delta_tailsitter_gimbal_cam/$WORLD.scenario.json"
         --sentence 'Fly over the yard at 85 m AGL, then return home and land.'
-        --mission-package "$ARCHIVE/iowa-context.json" --recorded-output "$ARCHIVE/recorded-plan.json"
+        --mission-package configs/simulation/x1-iowa-mission.json --recorded-output "$ARCHIVE/recorded-plan.json"
         --contingency-scenario configs/simulation/x1-evidence-follow-faults-v1.json --inject-fault target_found
         --generate-live-evidence --slot 7)
 "$CPU" scripts/run_x1_autonomy_demo.py "${common[@]}" --plan-only --output "$RUN/plain"

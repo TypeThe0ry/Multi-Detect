@@ -19,7 +19,8 @@ def test_committed_assumptions_reproduce():
     generated = generator.generate(mode="sim", world=generator.WORLD, image=generator.IMAGE, profile_path=demo.PROFILE)
     assert PATH.read_text(encoding="utf-8") == json.dumps(generated, ensure_ascii=False, indent=2) + "\n"
     assert generated["dem_error_m"]["value"] >= 10
-    assert generated["battery_capacity_wh"]["value"] == 72
+    assert generated["battery_capacity_wh"]["value"] == 95.04
+    assert generated["battery"]["value"]["consumption_error_wh"] == 95.04
     pins = generated["px4_native_parameters"]["value"]
     assert {k: v for k, v in pins.items() if k.startswith("FW_AIRSPD_")} == {
         "FW_AIRSPD_MIN": 12, "FW_AIRSPD_TRIM": 15, "FW_AIRSPD_MAX": 18,
@@ -86,11 +87,9 @@ def test_production_import_and_cli_opt_in_are_confined_to_the_scenario_runner():
 
 @pytest.fixture
 def iowa_base():
-    # This is the existing recorded Iowa route, with the pre-evidence package
-    # reconstructed without the SIM-only battery override.
     archive = demo.read_object(demo.ROOT / "tests/fixtures/x1_continue_after_retask/episode-0000-68bf5c36.json")
-    doc = archive["package"]
-    del doc["x1_live_evidence"], doc["budget"]["battery_capacity_wh"]
+    doc = demo.read_object(demo.ROOT / "configs/simulation/x1-iowa-mission.json")
+    doc["task_text"] = archive["package"]["task_text"]
     return load_mission_package(doc, mode="sim"), archive["original_plan"]
 
 
@@ -115,6 +114,25 @@ def test_model_aliases_share_exact_canonical_graph_and_binding(iowa_base):
     assert canonical == baseline == demo.canonical_mission_plan(canonical)
     assert [step.id for step in canonical.steps] == [step["id"] for step in recorded["steps"]]
     assert demo.compiled_mission_digest(package, canonical) == generator.BASE_SHA
+
+
+def test_long_range_binding_uses_current_budget_and_stays_energy_rejected(iowa_base):
+    from multidetect.autonomy.mission_package import check_plan_against_package
+    from scripts import run_x1_closed_loop_suite as suite
+
+    document = demo.read_object(demo.ROOT / suite.LONG_RANGE_PACKAGE)
+    document["task_text"] = suite.LONG_RANGE_SENTENCE
+    package = load_mission_package(document, mode="sim", allow_assumed_sim=True,
+                                   assumed_sim_max_distance_m=4000.0)
+    assert package.document["budget"]["reserve_energy_wh"] == pytest.approx(0.1 * 97.68)
+    _, recorded = iowa_base
+    for step in recorded["steps"]:
+        if step["skill"] == "fw_goto_waypoint":
+            step["params"]["target_ref"] = "poi:far-marker"
+    caps = frozenset(package.document["capabilities"])
+    plan = demo.canonical_mission_plan(validate_mission_plan(recorded, capabilities=caps))
+    assert demo.compiled_mission_digest(package, plan) == generator.LONG_RANGE_BASE_SHA
+    assert {row["code"] for row in check_plan_against_package(plan, package, capabilities=caps)} == {"X1_ENERGY"}
 
 
 @pytest.mark.parametrize("change", ["skill", "param", "order", "success", "failure", "target", "altitude", "report", "task"])
@@ -240,6 +258,7 @@ def test_suite_model_reaches_scoped_sim_boundary(iowa_base, tmp_path, monkeypatc
         assert {k: float(v) for k, v in params.items() if k.startswith("FW_AIRSPD_")} == {
             "FW_AIRSPD_MIN": 12, "FW_AIRSPD_TRIM": 15, "FW_AIRSPD_MAX": 18,
         }
+        assert mission["assumed_sim"]["parameters"]["BAT1_CAPACITY"] == 6600
         assert "RTL_RETURN_ALT" not in mission["assumed_sim"]["parameters"]
         scenario_run = demo.make_scenario(args, mission, steps, current)
         tick = scenario_run.make_decision(None, lambda _: None, "cpu", (1, 1))

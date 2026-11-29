@@ -91,7 +91,7 @@
     }
   },
   "endurance": {
-    "battery_wh": 74.0,
+    "battery_wh": 97.68,
     "reserve_fraction": 0.2,
     "hover_power_w": 500.0,
     "cruise_power_w": 160.0,
@@ -111,7 +111,7 @@
     "设计计算报告方案 E：壳体化优化目标，非当前实体 CAD 的实际质量；未经实飞验证，也未进行本机 SITL 飞行整定。",
     "四电机 X 布局、无任何舵面，所有轴依赖差动推力；质量 2.929 kg、CG CAD (0,646,-9) mm、整体惯量 base_link diag(0.431,0.097,0.373) kg·m²。",
     "S=0.607 m²、MAC=0.569 m、CLα=2.82/rad、CD0=0.032、e=0.8、CLmax 取 0.8；NP 比 CG 靠尾 20 mm，静稳定裕度仅 3.5%，报告建议前移 CG 25 mm。",
-    "74 Wh ×80% /500 W=7.1 min 悬停；/160 W=22.2 min 理论巡航；过渡另留 6 Wh，实际混合任务约 17 min 的报告估计仍须飞行日志验证。",
+    "97.68 Wh ×80% /500 W=9.4 min 悬停；/160 W=29.3 min 理论巡航；过渡另留 6 Wh，实际混合任务续航仍须飞行日志验证。",
     "爬升/下降/盘旋功率、过渡能量及风裕度为保守工程初值；无舵面，不将滑翔或腹部着陆作为已验证能力。"
   ],
   "provenance": {
@@ -119,7 +119,7 @@
     "px4": "4050_gz_delta_tailsitter，基于镜像 4018_gz_quadtailsitter；VT_TYPE=0、CA_AIRFRAME=4、四 MC 电机、零舵面。",
     "geometry": "CAD mm -> Gazebo MC FLU m: (-(z+9),x,646-y)/1000；PX4 FRD=(x,-y,-z)；机头 +Z，尾部四支脚 CAD y=1055。",
     "camera": "C11 CAD (0,258,-55) mm -> base_link (0.046,0,0.388) m；固定俯仰 -20°，沿用 quadtailsitter 光学安装矩阵；PX4 tailsitter 的 MC/FW 均报告 MC FRD 姿态，因此两模式矩阵相同。相机链节仅数值质量，C11 100 g 已在整机质量预算中。",
-    "power": "4S 5000 mAh=74 Wh；报告悬停约 34 A/500 W、巡航 10–12 A/约 160 W；20% 储备。",
+    "power": "TT 确认（协调方转述）：两块 4S 3300 mAh 并联=4S 6600 mAh=97.68 Wh；报告悬停约 34 A/500 W、巡航 10–12 A/约 160 W；20% 储备。",
     "validation": "未经实飞验证；占位几何、VLM 中性点（误差约 ±15 mm）、电机反扭矩及控制增益均待 SITL/台架/实飞核验。"
   }
 }

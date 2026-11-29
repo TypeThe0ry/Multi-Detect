@@ -10,7 +10,7 @@
 
 ## 首轮 Iowa 命令
 
-在合入补丁的工作树根目录运行。把本 lane 的 `iowa-context.json` 放到该树的 `.tmp/x1-demo-inputs/`。其中 `poi:yard` 为示范用场地引用，距 home 向北 320 m。它与算力线的模型 checkpoint 无关。
+在合入补丁的工作树根目录运行。使用仓库中的 `configs/simulation/x1-iowa-mission.json`。其中 `poi:yard` 为示范用场地引用，距 home 向北 320 m。它与算力线的模型 checkpoint 无关。
 
 ```bash
 export PYTHONPATH=src:. PYTHONUTF8=1 TMPDIR="$PWD/.tmp"
@@ -27,7 +27,7 @@ checkpoint=/ABSOLUTE/PATH/TO/DELIVERED-X1-PLANNER.gguf
 server=/ABSOLUTE/PATH/TO/llama-server
 common=(--world rw_farm_iowa_w6km
   --scenario "configs/scenarios/realworld/delta_tailsitter_gimbal_cam/$world.scenario.json"
-  --mission-package "$TMPDIR/x1-demo-inputs/iowa-context.json"
+  --mission-package configs/simulation/x1-iowa-mission.json
   --sentence 'Fly over the yard at 85 m AGL, then return home and land.'
   --checkpoint "$checkpoint" --llama-server "$server" --planner-device cpu
   --planner-port 9957 --slot 7)

@@ -471,7 +471,8 @@ def load_assumed_sim(path, *, package, site, collector_plan, faults, site_bounds
     capacity = raw["battery_capacity_wh"]["value"]
     # PX4 native-mode parameters are set before arming and read back like the battery model.
     state = {"sha256": hashlib.sha256(data).hexdigest(), "image_id": assumptions.IMAGE_ID,
-             "capacity_wh": capacity, "parameters": {"SIM_BAT_DRAIN": battery["nominal_drain_s"],
+             "capacity_wh": capacity, "parameters": {"BAT1_CAPACITY": assumptions.SITL_BATTERY_CAPACITY_MAH,
+                                                      "SIM_BAT_DRAIN": battery["nominal_drain_s"],
                                                       "SIM_BAT_MIN_PCT": battery["nominal_floor_pct"],
                                                       **raw["px4_native_parameters"]["value"]}}
     if fault == "target_found":

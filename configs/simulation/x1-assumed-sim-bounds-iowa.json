@@ -7,15 +7,15 @@
     "image_id": "sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d",
     "world_sha256": "4e09aa4febff6b78568201a94bc4552ac5bbc6420f2c128d0784e1845bb9999c",
     "dem_sha256": "4bb6d4a0d3bf3bd6adaf512af722135bbf99448907161a328326a0d620a97cae",
-    "profile_sha256": "b3faa1b755017d6269f90ffb919c2fde407cb8d5b941d7b497094419f9aa7266",
-    "base_mission_sha256": "e8f9731e9fe511e6f45c4af5ae0402042640b7d6022285379e8f7f74806e7ce2",
+    "profile_sha256": "5e9609a9f32c216b204185d1ef56fdb59af3056eb76a28b85ad8306c3c80997c",
+    "base_mission_sha256": "0e5acb6ecbad1be6a6fa0209bf2183466e2ca40f29ffff00c8edd98556260023",
     "scenarios": {
-      "target_found": "a0499238a83ee19872d46b592313d1883d0e2df861d8b618c7ebe3fbf44b54bd",
-      "battery_drop": "11e617b8bba7fc931fb72070ab6c850d4f81d8f694868b5c7d8496ac7e2c0f61",
-      "link_loss": "f825effdde8a264e2d7d005e61f62b6b913f702638b9599896911d5152e2ced1",
-      "wind_step": "5500bcd114c41250745dac58ff3d21b45baf4fd53b1ae73b6e436c00c765aff3",
-      "link_loss:mc_return": "bc36ef6a6717a37d857722566464124cc4a93be667c39c4bdd1b16d677d78e95",
-      "battery_drop:mc_return": "f09ddb15d724e92b8839cc72d8bf0bb683218664b5a2469d2703b4c871ae032a"
+      "target_found": "13825e839314ac61468224474c84723e89ac337ebac97c4710f13a71ba663289",
+      "battery_drop": "e24db86baa983ad973e0e07109bc55b95af45642cff092f553c35bfb3ee9b632",
+      "link_loss": "9e8d71a2c62980738ec2c8a8d35f977c5580addbf939036aaddcb42afd404230",
+      "wind_step": "5d0241d9e05966af2f493ccb77c72b08fead6f62d31a5b3a58ab992ee241c7ab",
+      "link_loss:mc_return": "3099d29b705279bdf10f7cf66537b190ac0c054d7c4f4ee204377c5a973f1ed7",
+      "battery_drop:mc_return": "57a89fc6e90a5f31dfab5c8db4f54c0d936eafe77187e6532a6bc6474b4a764d"
     }
   },
   "airborne_retask": {
@@ -48,9 +48,9 @@
     "justification": "20 m 内切圆内留 4 m 径向余量，DEM 12 m 假设另加 1 m 覆盖台面与局部地形起伏。"
   },
   "battery_capacity_wh": {
-    "value": 72.0,
+    "value": 95.04,
     "basis": "ASSUMED_SIM",
-    "justification": "PX4 SIM airframe 4051 继承 5000 mAh，四节各按 3.6 V 下限计算。"
+    "justification": "PX4 SIM airframe 4051 继承 6600 mAh，四节各按 3.6 V 下限计算。"
   },
   "battery": {
     "value": {
@@ -62,10 +62,10 @@
       "fault_soc_error_pct": 54,
       "max_sample_age_ms": 500,
       "max_voltage_v": 16.2,
-      "consumption_error_wh": 72.0
+      "consumption_error_wh": 95.04
     },
     "basis": "ASSUMED_SIM",
-    "justification": "1800 s/50% 或故障 1 s/17%，500 ms 内分别向上计 1/50 百分点再留 3/4 点滤波量化余量；上限 4×4.05 V，意外出现计量值时扣满 72 Wh。"
+    "justification": "1800 s/50% 或故障 1 s/17%，500 ms 内分别向上计 1/50 百分点再留 3/4 点滤波量化余量；上限 4×4.05 V，意外出现计量值时扣满 95.04 Wh。"
   },
   "suffixes": {
     "1": {

@@ -30,6 +30,8 @@ def _scenario(archive):
     doc = archive["package"]
     terrain = load_local_dem_grid("simulation/terrain/rw_farm_iowa_w6km__clear_noon.dem.json")
     profile = load_airframe_profile(PROFILE)
+    # Match the archived telemetry and evidence to its original pack rating.
+    profile = replace(profile, endurance=replace(profile.endurance, battery_wh=doc["budget"]["energy_wh"]))
     package = load_mission_package(doc, mode="sim", allow_assumed_sim=True)
     capabilities = frozenset(doc["capabilities"])
     plan = validate_mission_plan(archive["original_plan"], capabilities=capabilities)

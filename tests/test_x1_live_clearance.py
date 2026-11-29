@@ -351,7 +351,8 @@ def test_assumed_sim_replay(terrain, profile, monkeypatch, tmp_path, fault_kind,
     state = {"sha256": evidence_hash, "capacity_wh": raw["battery_capacity_wh"]["value"]}
 
     def package_override(_package, doc):
-        doc["budget"]["battery_capacity_wh"] = state["capacity_wh"]
+        doc["budget"].update(energy_wh=97.68, reserve_energy_wh=19.536,
+                             battery_capacity_wh=state["capacity_wh"])
         evidence = doc["x1_live_evidence"]
         evidence.update(basis="ASSUMED_SIM", assumed_bounds_sha256=evidence_hash)
         key = "fault_soc_error_pct" if fault_kind == "battery_drop" else "nominal_soc_error_pct"
@@ -381,7 +382,7 @@ def test_assumed_sim_replay(terrain, profile, monkeypatch, tmp_path, fault_kind,
     if case == "battery_17":
         assert proof.available_energy_wh == 0
     if case == "complete":
-        assert proof.available_energy_wh == pytest.approx(64.08)
+        assert proof.available_energy_wh == pytest.approx(84.5856)
 
 
 def test_iowa_case_b_mc_return_geometry_matches_archived_bounds():
@@ -412,7 +413,8 @@ def test_iowa_mc_return_battery_replay(terrain, profile, monkeypatch, case, avai
     state = {"sha256": archived["bounds_sha256"], "capacity_wh": raw["battery_capacity_wh"]["value"]}
 
     def package_override(_package, doc):
-        doc["budget"]["battery_capacity_wh"] = state["capacity_wh"]
+        doc["budget"].update(energy_wh=97.68, reserve_energy_wh=19.536,
+                             battery_capacity_wh=state["capacity_wh"])
         evidence = doc["x1_live_evidence"]
         evidence.update(basis="ASSUMED_SIM", assumed_bounds_sha256=state["sha256"])
         evidence["battery"] = {"max_voltage_v": battery["max_voltage_v"],

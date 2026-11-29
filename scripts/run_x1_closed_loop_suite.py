@@ -603,7 +603,7 @@ def parse_args(argv=None):
     parser.add_argument("--cuda-device", type=int, help="physical CUDA index for Altair (default: CPU)")
     parser.add_argument("--port", type=int, default=9957, help="single port for planning and decision requests")
     parser.add_argument("--slot", action="append", type=int, choices=(5, 6, 7))
-    parser.add_argument("--mission-package", type=lambda path: Path(path).resolve(), default=ARCHIVE / "iowa-context.json")
+    parser.add_argument("--mission-package", type=lambda path: Path(path).resolve(), default=ROOT / "configs/simulation/x1-iowa-mission.json")
     parser.add_argument("--world-root", type=lambda path: Path(path).resolve(), default=WORLD_ROOT)
     parser.add_argument("--models-root", type=lambda path: Path(path).resolve(), default=ASSETS / "restored/models")
     parser.add_argument("--site-inventory", type=lambda path: Path(path).resolve(), default=Path(

@@ -37,16 +37,16 @@ def _live(terrain, profile, *, corridor=CORRIDOR, failure=True, obstacles=(), pl
     fw = bounds["suffixes"]["1"]
     bounds["suffixes"]["2"] = {**fw, "entry": [-5, 5, -5, 5, 155, 165], "legs": fw["legs"][1:]}
     document = seed.document
-    document["budget"]["battery_capacity_wh"] = 74
-    # The synthetic recipe uses the real 74 Wh profile for lowering and a wide
-    # obstacle survey. Use generous frame budgets when testing geometry alone.
-    document["budget"].update(energy_wh=74, reserve_energy_wh=14.8)
+    capacity_wh = 95.04
+    # Use the current pack budget for lowering and a wide synthetic obstacle survey.
+    document["budget"].update(energy_wh=97.68, reserve_energy_wh=19.536,
+                              battery_capacity_wh=capacity_wh)
     document["x1_live_evidence"] = bounds
     package = load_mission_package(document, mode="sim", allow_assumed_sim=True,
                                    assumed_sim_max_distance_m=4000, assumed_sim_corridor=corridor)
     lowering = _lowering(package, [*places, "home"], terrain, profile)
     evidence = LiveContinueEvidence(package, profile, terrain, lowering.steps, scope=SCOPE,
-                                    assumed_sim={"sha256": SHA, "capacity_wh": 74, "airborne_retask": LIMITS},
+                                    assumed_sim={"sha256": SHA, "capacity_wh": capacity_wh, "airborne_retask": LIMITS},
                                     corridor=lowering)
     return evidence, lowering, package
 

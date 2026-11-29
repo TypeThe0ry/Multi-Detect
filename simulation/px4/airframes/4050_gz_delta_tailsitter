@@ -55,7 +55,7 @@ param set-default SIM_GZ_EC_MAX4 1100
 param set-default THR_MDL_FAC 1
 param set-default MPC_THR_HOVER 0.44
 param set-default BAT1_N_CELLS 4
-param set-default BAT1_CAPACITY 5000
+param set-default BAT1_CAPACITY 6600
 
 # 以 4018 为基准按本机惯量/差动控制力臂缩放速率环增益。
 # pitch: (0.097/0.030208)=3.21；roll->MC yaw: (0.373/0.083542)*(0.05/0.025)=8.93；

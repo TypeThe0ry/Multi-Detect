@@ -13,23 +13,24 @@ from multidetect.sim_teacher.x1_fw_native_rtl import suffix_power_w
 from multidetect.sim_teacher.x1_native_handoff import IOWA_FW_AIRSPEED_PARAMETERS, IOWA_RTL_DESCEND_ALT_M
 
 BASIS = "ASSUMED_SIM"
+SITL_BATTERY_CAPACITY_MAH = 6600
 WORLD = "rw_farm_iowa_w6km__clear_noon"
 IMAGE = "multidetect/px4-sitl-gazebo:gz-rendering-830-r1-gimbal-horizon4"
 IMAGE_ID = "sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d"
 WORLD_SHA = "4e09aa4febff6b78568201a94bc4552ac5bbc6420f2c128d0784e1845bb9999c"
 DEM_SHA = "4bb6d4a0d3bf3bd6adaf512af722135bbf99448907161a328326a0d620a97cae"
-PROFILE_SHA = "b3faa1b755017d6269f90ffb919c2fde407cb8d5b941d7b497094419f9aa7266"
+PROFILE_SHA = "5e9609a9f32c216b204185d1ef56fdb59af3056eb76a28b85ad8306c3c80997c"
 # Exact Iowa package plus the canonical, validated launch plan.
-BASE_SHA = "e8f9731e9fe511e6f45c4af5ae0402042640b7d6022285379e8f7f74806e7ce2"
+BASE_SHA = "0e5acb6ecbad1be6a6fa0209bf2183466e2ca40f29ffff00c8edd98556260023"
 SCOPES = {
-    "target_found": "a0499238a83ee19872d46b592313d1883d0e2df861d8b618c7ebe3fbf44b54bd",
-    "battery_drop": "11e617b8bba7fc931fb72070ab6c850d4f81d8f694868b5c7d8496ac7e2c0f61",
-    "link_loss": "f825effdde8a264e2d7d005e61f62b6b913f702638b9599896911d5152e2ced1",
-    "wind_step": "5500bcd114c41250745dac58ff3d21b45baf4fd53b1ae73b6e436c00c765aff3",
+    "target_found": "13825e839314ac61468224474c84723e89ac337ebac97c4710f13a71ba663289",
+    "battery_drop": "e24db86baa983ad973e0e07109bc55b95af45642cff092f553c35bfb3ee9b632",
+    "link_loss": "9e8d71a2c62980738ec2c8a8d35f977c5580addbf939036aaddcb42afd404230",
+    "wind_step": "5d0241d9e05966af2f493ccb77c72b08fead6f62d31a5b3a58ab992ee241c7ab",
     # configs/simulation/x1-native-handoff-faults-v1.json: link loss inside the MC return.
-    "link_loss:mc_return": "bc36ef6a6717a37d857722566464124cc4a93be667c39c4bdd1b16d677d78e95",
+    "link_loss:mc_return": "3099d29b705279bdf10f7cf66537b190ac0c054d7c4f4ee204377c5a973f1ed7",
     # Same 17% / 12 s battery fault, at 50 s for the Iowa MC return case.
-    "battery_drop:mc_return": "f09ddb15d724e92b8839cc72d8bf0bb683218664b5a2469d2703b4c871ae032a",
+    "battery_drop:mc_return": "57a89fc6e90a5f31dfab5c8db4f54c0d936eafe77187e6532a6bc6474b4a764d",
 }
 
 
@@ -41,18 +42,18 @@ def scopes_for(kind):
 # Iowa yard route. It still uses the same world, image, airframe and battery
 # model; only the assumed mission radius changes and the route is pinned.
 LONG_RANGE_MAX_DISTANCE_M = 4000.0
-LONG_RANGE_BASE_SHA = "84c739c114f6c7307392e578d47e94eccad3e585db0e6a6f18add1a2b39d1a11"
+LONG_RANGE_BASE_SHA = "0aa529f1e0e9e4e9b8ba7c3a3030953f8abb3242d93ce1a0d64fc8a7b08c322c"
 LONG_RANGE_SCOPES = {
-    "nominal": "5fd735eee2c7c2d30e789c955e029ee45979f691cbe70e42e5db011f1d89fb2a",
-    "wind_step": "36cb0448c1555ce35ef149280bdc7f84db53884752ccad96a130d60e466f449f",
+    "nominal": "0c6fcd7317cc98b08c2037e468ee83c43aa3f63bca3c9e5396927deb3dd55d7f",
+    "wind_step": "c0bfc71e71ad2b3c484a056886477011b460917c11c86382895ccdf72e8cd2a1",
 }
 ENVELOPE_KEYS = {"basis", "scope", "max_distance_from_home_m"}
 
 # Canonical plan and lowered motion scope of the nominal Iowa corridor-dogleg.
 # The old long-range route never authorizes this corridor template.
-CORRIDOR_BASE_SHA = "a16d3ddc1646ef3105814880b7a02ba033cc0348d9e82aa2810bbfa46f788191"
+CORRIDOR_BASE_SHA = "de95ea9d9739b703ac48c4fe1cc81ae9aeb406f76664363bdadfffdf9f018445"
 CORRIDOR_SCOPES = {
-    "nominal": "48f994e28a8227b6cb73b615ffd77ed73796a63569017d58b702e1110615c494",
+    "nominal": "288694a5aa8a8358916253650f931b5b446786fa9d42f4846afb9e1451342f22",
 }
 CORRIDOR_SCHEMA = "x1.corridor.v1"
 CORRIDOR_FW_LEG_PEAK_POWER_W = 500.0
@@ -129,7 +130,7 @@ def generate(*, mode, world, image, profile_path):
     home_z = 318.23
     cruise_z = 317.404 + 85.0
     dem_error = 12.0
-    capacity = 5.0 * 4 * 3.6
+    capacity = SITL_BATTERY_CAPACITY_MAH * 4 * 3.6 / 1000
     ground_speed = p["max_airspeed_mps"] + 9.0  # Wind step magnitude rounded up.
     fw_power, motion_power = suffix_power_w(p["endurance"])
 
@@ -173,12 +174,13 @@ def generate(*, mode, world, image, profile_path):
         "dem_error_m": assumed(dem_error, "全站残差 9.14 m（走廊 5.41 m）加 2×1 m sigma 后向上取整为 12 m，作为 SIM 硬界假设。"),
         "landing_pad": assumed({"radius_m": 16, "elevation_error_m": dem_error + 1},
             "20 m 内切圆内留 4 m 径向余量，DEM 12 m 假设另加 1 m 覆盖台面与局部地形起伏。"),
-        "battery_capacity_wh": assumed(capacity, "PX4 SIM airframe 4051 继承 5000 mAh，四节各按 3.6 V 下限计算。"),
+        "battery_capacity_wh": assumed(capacity,
+            f"PX4 SIM airframe 4051 继承 {SITL_BATTERY_CAPACITY_MAH} mAh，四节各按 3.6 V 下限计算。"),
         "battery": assumed({"nominal_drain_s": 1800, "nominal_floor_pct": 50,
             "nominal_soc_error_pct": 4, "fault_drain_s": 1, "fault_floor_pct": 17,
             "fault_soc_error_pct": 54, "max_sample_age_ms": 500,
             "max_voltage_v": 4 * 4.05, "consumption_error_wh": capacity},
-            "1800 s/50% 或故障 1 s/17%，500 ms 内分别向上计 1/50 百分点再留 3/4 点滤波量化余量；上限 4×4.05 V，意外出现计量值时扣满 72 Wh。"),
+            f"1800 s/50% 或故障 1 s/17%，500 ms 内分别向上计 1/50 百分点再留 3/4 点滤波量化余量；上限 4×4.05 V，意外出现计量值时扣满 {capacity:g} Wh。"),
         "suffixes": {
             "1": assumed(suffix(entry, [cruise, transition, *inbound, landing], True, failure=True),
                 "固定北向 320 m 路线，FW 跟踪 19 m，15 m/s 巡航按 55 s 与两倍盘旋功率预算，失败由 runner 阻断后续写入。"),
@@ -285,10 +287,12 @@ def main():
     parser.add_argument("--world", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--profile", type=Path, default=Path("configs/airframes/delta_tailsitter_gimbal.json"))
+    parser.add_argument("--variant", choices=("iowa", "longrange", "corridor"), default="iowa")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        document = generate(mode=args.mode, world=args.world, image=args.image, profile_path=args.profile)
+        build = {"iowa": generate, "longrange": generate_long_range, "corridor": generate_corridor}[args.variant]
+        document = build(mode=args.mode, world=args.world, image=args.image, profile_path=args.profile)
     except ValueError as exc:
         parser.error(str(exc))
     args.output.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
