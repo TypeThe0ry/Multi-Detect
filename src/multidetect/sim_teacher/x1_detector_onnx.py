@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 from typing import Any, Literal
 
 from multidetect.autonomy.x1_perception_tools import (
@@ -11,6 +12,7 @@ from multidetect.autonomy.x1_perception_tools import (
     DetectorPrediction,
     DetectorProvider,
 )
+from multidetect.model_manifest import sha256_file
 from multidetect.vision import (
     OnnxNx6Config,
     OnnxNx6Detector,
@@ -23,6 +25,20 @@ from .x1_detector_config import DetectorConfig, DetectorConfigError, DetectorFor
 
 _CPU = "CPUExecutionProvider"
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def onnx_provider_sha256(config: DetectorConfig) -> str | None:
+    """Fingerprint the installed ORT native binaries and selected provider name."""
+    from onnxruntime.capi import onnxruntime_pybind11_state
+
+    extension = Path(onnxruntime_pybind11_state.__file__)
+    try:
+        files = {extension, *(p for p in extension.parent.iterdir()
+                              if p.name.startswith(("libonnxruntime", "onnxruntime_providers")) and p.is_file())}
+        entries = [(p.name, sha256_file(p)) for p in sorted(files)]
+    except OSError:
+        return None
+    return hashlib.sha256(json.dumps([config.provider, entries], separators=(",", ":")).encode()).hexdigest()
 
 
 def probe_onnx_provider(format: DetectorFormat, requested: str) -> str:

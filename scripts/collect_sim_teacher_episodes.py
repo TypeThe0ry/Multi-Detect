@@ -7093,9 +7093,10 @@ def run_episode(
         if (plan.attach_container or plan.gimbal_eval_track_step is None or not land_after_route
                 or x1_scenario is not None or plan.teacher != "explore" or policy_override is None):
             raise ValueError("detector tracking requires an owned isolated X1 gimbal evaluation")
-        from multidetect.sim_teacher.x1_detector_onnx import build_onnx_provider
+        from multidetect.sim_teacher.x1_detector_onnx import build_onnx_provider, onnx_provider_sha256
 
         detector_provider = build_onnx_provider(detector_config)
+        detector_provider_sha256 = onnx_provider_sha256(detector_config)
         detector_fw_targets = plan.gimbal_eval_fw_targets
         detector_fw_legs = plan.gimbal_eval_fw_legs
         # Keep the old world-target FW evaluator and its LOS-based flight gates out of this run.
@@ -7226,6 +7227,7 @@ def run_episode(
             "manifest_sha256": detector_config.manifest_sha256,
             "weights_sha256": detector_config.artifact.sha256,
             "model_id": detector_config.model_id, "provider": detector_config.provider,
+            "provider_sha256": detector_provider_sha256,
             "output_root": str(Path(plan.out).resolve()), "fw_legs": detector_fw_legs,
         }
     recorder.meta["provenance"]["px4_logger_mode"] = px4_logger_mode
@@ -7942,7 +7944,8 @@ def run_episode(
 
                     def record_detector_frame(row, estimate):
                         # Positions and references are fetched only by this post-dispatch sink.
-                        from multidetect.sim_teacher.horizon_stabilization import rotation_deg
+                        from multidetect.camera_mount import _mat_transpose, _mat_vec
+                        from multidetect.sim_teacher.horizon_stabilization import c11_rotation_deg, rotation_deg
 
                         stamp_ns = row["sim_stamp_ns"]
                         phase_index = next((step for start, step in reversed(detector_phase_starts)
@@ -7952,7 +7955,11 @@ def run_episode(
                         aligned = mav_reader.aligned_state(stamp_ns, timeout_s=0)
                         vehicle = aligned.get("GLOBAL_POSITION_INT")
                         gps_ms = _field(vehicle, "time_boot_ms", None)
-                        row["truth_comparison"] = {"reference": reference.reference(), "pair_status": "unavailable"}
+                        row["truth_comparison"] = {
+                            "reference": reference.reference(), "pair_status": "unavailable",
+                            "frame_id": row["frame_id"], "sim_stamp_ns": stamp_ns,
+                            "captured_ms": row["captured_ms"],
+                        }
                         body = row["capture_body_deg"]
                         if gps_ms is not None and abs(gps_ms - stamp_ns / 1e6) <= 100 and body is not None:
                             origin = world_target_from_mavlink(vehicle)
@@ -7964,8 +7971,17 @@ def run_episode(
                                 else:
                                     bearing = math.degrees(math.atan2(east, north))
                                     elevation = math.degrees(math.atan2(-down, math.hypot(north, east)))
-                                    row["truth_comparison"].update(reference_bearing_deg=bearing,
-                                                                   reference_elevation_deg=elevation)
+                                    row["truth_comparison"].update(
+                                        reference_bearing_deg=bearing, reference_elevation_deg=elevation,
+                                        truth_source_sim_stamp_ns=int(gps_ms) * 1_000_000,
+                                        pair_status="reference_only",
+                                    )
+                                    gimbal = row["capture_gimbal"]
+                                    if gimbal is not None and abs(gimbal["captured_ms"] - row["captured_ms"]) <= 100:
+                                        optical_to_body = c11_rotation_deg(gimbal["readback"]["actual_deg"])
+                                        row["truth_comparison"]["camera_ray_frd"] = _mat_vec(
+                                            _mat_transpose(optical_to_body), (north, east, down)
+                                        )
 
                                     def paired(comparison):
                                         row["truth_comparison"].update(comparison, pair_status="paired")
@@ -7974,10 +7990,12 @@ def run_episode(
                                             reference_bearing_deg=bearing, reference_elevation_deg=elevation,
                                             record=paired)
                         row["step_index"] = phase_index
+                        row["detector_provenance"] = recorder.meta["detector_tracking"]
                         recorder.record_mavlink(row)
 
                     detector_loop = DetectorLoop(detector_config, detector_provider, capture_detector_rgb,
-                                                 detector_readback, record_detector_frame)
+                                                 detector_readback, record_detector_frame,
+                                                 record_census=recorder.record_mavlink)
                 horizon_loop = HostHorizonLoop(
                     horizon_stabilizer,
                     sample,
@@ -9493,6 +9511,7 @@ def run_episode(
                         row = _x1_track_sample(
                             mav_reader, sample, camera_mount=camera_mount,
                             camera_geometry=camera_geometry,
+                            extra_keys=("attitude",) if detector_loop is not None else (),
                         )
                     if fw_hover_preaim:
                         if sensor_reader.meta_supported:
