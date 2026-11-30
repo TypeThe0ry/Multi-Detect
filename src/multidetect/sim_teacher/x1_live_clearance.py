@@ -23,7 +23,7 @@ from multidetect.autonomy.x1_motion_proof import (
 from multidetect.autonomy.x1_perception_tools import soc_energy_interval
 from multidetect.autonomy.x1_contingency_state import require_token
 from multidetect.autonomy.x1_wind_estimate import WindReading
-from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_PROFILE_ID, matches_package
+from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT, matches_package
 from multidetect.autonomy.x1_visible_calibration import (
     BASIS, BatteryProof, SitlBatteryProducer, VisibleFrameCapture, VisibleFrameProof,
     _digest, derive_visible_package_constants,
@@ -298,7 +298,7 @@ class LiveContinueEvidence:
         self.mc_battery = (
             mission_first_enabled and corridor is None and mission_first_capability is not None
             and matches_package(mission_first_capability, package)
-            and mission_first_capability.profile_id == MC_BATTERY_PROFILE_ID
+            and mission_first_capability.profile_id in MC_BATTERY_FAULT_PCT
         )
         if mission_first_enabled and ((corridor is None and not self.mc_battery)
                                       or package.mode != "sim" or assumed_sim is None):

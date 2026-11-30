@@ -17,7 +17,7 @@ from .serialization import canonical_sha256, strict_json_loads
 from .x1_corridor import X1CorridorLowering
 from .x1_mission import FW_PASS_MAX_STEP_M, MC_RETURN_SPEED_MPS, POSITION_MARGIN_M
 from .x1_mission_first import Action, Battery, Quality
-from .x1_sitl_policy import MC_BATTERY_PROFILE_ID, SITLMissionFirstPolicy, is_issued, matches_package
+from .x1_sitl_policy import MC_BATTERY_FAULT_PCT, SITLMissionFirstPolicy, is_issued, matches_package
 from .x1_visible_battery import BASIS, _round_float, _scalar, battery_from_visible_wh
 
 if TYPE_CHECKING:
@@ -75,7 +75,7 @@ class BatteryReadback:
     current_override_off: bool
     applied: bool
 
-    def model(self):
+    def model(self, *, fault_pct=17):
         drain, floor_pct, empty, charged = map(_scalar, (
             self.drain_s, self.floor_pct, self.empty_v, self.charged_v))
         if (type(self.generation) is not int or self.generation < 0
@@ -83,7 +83,7 @@ class BatteryReadback:
                 or self.current_override_off is not True or self.applied is not True
                 or type(self.capacity_mah) is not int or self.capacity_mah != 6600
                 or type(self.cells) is not int or self.cells != 4
-                or (drain, floor_pct) not in {(1800, 50), (1, 17)}
+                or (drain, floor_pct) not in {(1800, 50), (1, fault_pct)}
                 or (empty, charged) != (Fraction("3.6"), Fraction("4.05"))):
             raise ValueError("unverified SITL battery parameter snapshot")
         return drain, floor_pct / 100, self.cells * empty, self.cells * (charged - empty)
@@ -174,14 +174,17 @@ class VerifiedSITLScope:
 
     def verified(self):
         cap, readback = self.capability, self.readback
+        if not is_issued(cap):
+            return False
         try:
-            self.parameters.model()
+            fault_pct = MC_BATTERY_FAULT_PCT.get(cap.profile_id)
+            self.parameters.model(fault_pct=fault_pct)
             battery_state = (self.parameters.drain_s, self.parameters.floor_pct, self.frame.fault_generation)
             nominal = battery_state == (1800, 50, 0)
-            injected = (is_issued(cap) and cap.profile_id == MC_BATTERY_PROFILE_ID
-                        and battery_state == (1, 17, 1) and self.parameters.generation == 1)
+            injected = (fault_pct is not None
+                        and battery_state == (1, fault_pct, 1) and self.parameters.generation == 1)
             return bool(
-                is_issued(cap) and readback == self.frame.identity
+                readback == self.frame.identity
                 and readback.image_id == cap.image_id and readback.px4_revision == PX4_PIN
                 and readback.world_sha256 == cap.world_sha256 and readback.transport == "isolated-sitl"
                 and readback.session == cap.run_nonce and readback.boot
@@ -216,7 +219,7 @@ def derive_visible_package_constants(
     cap = scope.capability
     if not scope.verified() or not matches_package(cap, package):
         return empty
-    if cap.profile_id == MC_BATTERY_PROFILE_ID:
+    if cap.profile_id in MC_BATTERY_FAULT_PCT:
         if compiled is not None or package.document["budget"].get("battery_capacity_wh") != 95.04:
             return empty
         profile_doc = strict_json_loads(scope.profile_bytes, name="airframe profile")
@@ -408,10 +411,11 @@ class SitlBatteryProducer:
     """
 
     def __init__(self, identity: SitlIdentity, arm_epoch: str, *,
-                 counters: tuple[CounterCalibration, ...] = (), allow_battery_fault=False):
+                 counters: tuple[CounterCalibration, ...] = (), allow_battery_fault=False, fault_pct=17):
         self.identity = identity
         self.arm_epoch = arm_epoch
         self.allow_battery_fault = allow_battery_fault
+        self.fault_pct = fault_pct
         self._channels = {(c.source, c.unit): c for c in counters}
         if not arm_epoch or len(self._channels) != len(counters) or any(not name for name, _ in self._channels):
             raise ValueError("counter sources and arm epoch must be independently bound")
@@ -441,7 +445,7 @@ class SitlBatteryProducer:
                 or sample.continuous_to_frame is not True):
             return invalid("unbound_or_faulted_battery")
         try:
-            drain, floor_soc, v0, span = parameters.model()
+            drain, floor_soc, v0, span = parameters.model(fault_pct=self.fault_pct)
         except ValueError:
             return invalid("parameters_not_read_back")
         if ((parameters.generation, parameters.parameter_sha256, frame.fault_generation) != (

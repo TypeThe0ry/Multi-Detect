@@ -6,7 +6,7 @@ from math import ceil, hypot, isfinite
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
 from multidetect.autonomy.x1_mission_first import Quality
-from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_PROFILE_ID
+from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT
 from multidetect.autonomy.x1_visible_calibration import _digest, position_truth_residual
 from multidetect.autonomy.x1_visible_flight import FlightPreview
 from multidetect.autonomy.x1_visible_recovery import (
@@ -60,7 +60,7 @@ def sign_mc_stress(
     cap, frame = scope.capability, scope.frame
     obs, truth = scope.position, scope.position_truth
     if (
-        cap.profile_id != MC_BATTERY_PROFILE_ID
+        cap.profile_id not in MC_BATTERY_FAULT_PCT
         or not scope.verified()
         or seed != 91000
         or dem_sha256 != cap.dem_sha256

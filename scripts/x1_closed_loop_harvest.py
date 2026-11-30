@@ -486,6 +486,7 @@ def harvest(
     validate_retask: Callable[[MissionPlan, dict], str | None] | None = None,
     cadence_race_non_model: bool = False,
     mission_first: bool = False, mission_first_events=None, mission_first_event_errors=0,
+    mission_first_abstention_ids=None,
 ) -> tuple[list[dict], dict]:
     """Return failure SFT rows and additive metrics for one audit stream.
 
@@ -505,7 +506,8 @@ def harvest(
     """
     trace_rows = list(trace_rows)
     policy = summarize_receipts(trace_rows, case_id=case_id, policy_enabled=mission_first,
-                                events=mission_first_events, event_errors=mission_first_event_errors)
+                                events=mission_first_events, event_errors=mission_first_event_errors,
+                                abstention_ids=mission_first_abstention_ids)
     rows, metrics = [], _metrics()
     if mission_first or case_id == "corridor-dogleg" or not passed(policy):
         metrics["policy_audit"] = policy

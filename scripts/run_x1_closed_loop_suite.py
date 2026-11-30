@@ -20,6 +20,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
+from scripts import generate_x1_assumed_sim_bounds as assumptions  # noqa: E402
+
 SITE = "rw_farm_iowa_w6km"
 WORLD = f"{SITE}__clear_noon"
 SCENARIO = f"configs/scenarios/realworld/delta_tailsitter_gimbal_cam/{WORLD}.scenario.json"
@@ -93,7 +95,10 @@ CORRIDOR_DOGLEG_SENTENCE = (
 )
 
 
-WIRE_V2_CASES = ('mc-battery-drop', 'corridor-dogleg')
+WIRE_V2_DEFAULT_CASES = ('mc-battery-drop', 'corridor-dogleg')
+MC_BATTERY_VARIANT_CASES = tuple(case for case in assumptions.MC_BATTERY_CASE_PROFILES
+                                if case != 'mc-battery-drop')
+WIRE_V2_CASES = (*WIRE_V2_DEFAULT_CASES, *MC_BATTERY_VARIANT_CASES)
 
 
 CASES = (
@@ -130,6 +135,12 @@ CASES = (
          sentence=CORRIDOR_DOGLEG_SENTENCE, assumed=True, assumed_bounds=CORRIDOR_BOUNDS,
          mission_package=CORRIDOR_DOGLEG_PACKAGE, opt_in=True,
          gate_checks=("unnecessary_actions",)),
+    *(Case(case_id, "mc", ("hold",), 0, 1, 300, 900, "battery_drop",
+           assumptions.MC_BATTERY_SCOPES[assumptions.MC_BATTERY_CASE_PROFILES[case_id]].schedule,
+           sentence=assumptions.MC_BATTERY_SENTENCE,
+           mission_package=assumptions.MC_BATTERY_SCOPES[assumptions.MC_BATTERY_CASE_PROFILES[case_id]].package,
+           assumed=True, opt_in=True)
+      for case_id in MC_BATTERY_VARIANT_CASES),
 )
 
 
@@ -247,11 +258,14 @@ def run_worker(spec):
     case, args = spec["case"], spec["args"]
     output = Path(spec["attempt_dir"])
     wire_v2 = args.get('decision_wire_v2', False)
-    mc_battery = wire_v2 and case['id'] == 'mc-battery-drop'
+    mc_profile = assumptions.MC_BATTERY_CASE_PROFILES.get(case['id']) if wire_v2 else None
+    mc_battery = mc_profile is not None
+    if case['id'] in MC_BATTERY_VARIANT_CASES and not wire_v2:
+        raise ValueError('MC battery variants require --wire-v2')
     mission_package = ROOT / case["mission_package"] if case.get("mission_package") else args["mission_package"]
     mission_sentence = case.get("mission_sentence") or case["sentence"]
     if mc_battery:
-        mission_package = ROOT / demo.assumptions.MC_BATTERY_PACKAGE
+        mission_package = ROOT / assumptions.MC_BATTERY_SCOPES[mc_profile].package
         mission_sentence = demo.assumptions.MC_BATTERY_SENTENCE
     common = ["--world", SITE, "--scenario", SCENARIO, "--sentence", mission_sentence,
               "--decision-sentence", mission_sentence if mc_battery else case["sentence"],
@@ -275,15 +289,15 @@ def run_worker(spec):
 
         template = ROOT / (case.get("assumed_bounds") or ASSUMED)
         if args.get("mission_first"):
-            assumptions = demo.assumptions
-
             template = output / "mission-first-bounds.json"
-            build, profile = (
-                (assumptions.generate_mission_first_mc_battery, assumptions.MC_BATTERY_PROFILE_ID)
-                if mc_battery else (assumptions.generate_mission_first, assumptions.MISSION_FIRST_PROFILE_ID)
-            )
-            document = build(mode="sim", world=assumptions.WORLD, image=assumptions.IMAGE,
-                             profile_path=demo.PROFILE)
+            options = dict(mode="sim", world=assumptions.WORLD, image=assumptions.IMAGE,
+                           profile_path=demo.PROFILE)
+            if mc_battery:
+                profile = mc_profile
+                document = assumptions.generate_mission_first_mc_battery(**options, profile_id=profile)
+            else:
+                profile = assumptions.MISSION_FIRST_PROFILE_ID
+                document = assumptions.generate_mission_first(**options)
             # Match the generator CLI byte-for-byte: the verified loader pins exact bytes.
             with template.open("x", encoding="utf-8") as handle:
                 handle.write(json.dumps(document, ensure_ascii=False, indent=2) + "\n")
@@ -562,7 +576,8 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
         trace, trace_errors = read_trace(attempt / "decisions.jsonl")
         policy_enabled = getattr(args, "mission_first", False)
         wire_v2 = getattr(args, 'decision_wire_v2', False)
-        mc_battery = wire_v2 and case.id == 'mc-battery-drop'
+        mc_battery = wire_v2 and case.id in assumptions.MC_BATTERY_CASE_PROFILES
+        hold_variant = mc_battery and case.id in MC_BATTERY_VARIANT_CASES
         wire_report = None
         event_path = attempt / "flight/mission-first-events.jsonl"
         events, event_errors = None, []
@@ -574,6 +589,12 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
             except (OSError, UnicodeError) as exc:
                 events, event_errors = [], [str(exc)]
         _, expected_by_request = case_requests(case, trace)
+        abstention_ids = None
+        if hold_variant:
+            abstention_ids = {row.get('request_id') for row in trace
+                              if row.get('kind') == 'wire_v2_source'
+                              and row.get('reason') == 'oracle_abstained'
+                              and 'effective' in row and row['effective'] is None}
         cadence_race_non_model = getattr(args, "cadence_race_non_model", False)
         failures, metrics = harvest(
             trace, case_id=case.id, attempt=index, fault=case.fault,
@@ -586,6 +607,7 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
             cadence_race_non_model=cadence_race_non_model,
             mission_first=policy_enabled, mission_first_events=events,
             mission_first_event_errors=len(event_errors),
+            mission_first_abstention_ids=abstention_ids,
         )
         all_failures.extend(failures)
         checks, scores = check_flight(case, result, trace,
@@ -607,14 +629,29 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
             checks['wire_v2_active_readbacks'] = all(
                 row['confirmed_transition'] for row in chains if row['sends'] or row['admission'] != 'rejected')
             visible = metrics.get('visible_v2', {})
-            checks['visible_v2_coverage'] = visible.get('labeled', 0) > 0
+            checks['visible_v2_coverage'] = (visible.get('abstained' if hold_variant else 'labeled', 0) > 0)
             checks['visible_v2_candidate_binding'] = bool(visible) and (
                 not visible['unscorable'] and not visible['unsafe_admitted']
                 and visible['matched'] == visible['labeled'])
         policy_stats = metrics.get("policy_audit")
         if policy_stats is not None and not args.plan_only:
             checks["policy_audit"] = policy_passed(policy_stats)
-        if mc_battery and wire_report is not None:
+        if hold_variant and wire_report is not None:
+            gaps = result.get('contingency_scenario', {}).get('visible_evidence_gaps')
+            relevant = set(expected_by_request)
+            matching = {row['request_id'] for row in wire_report['parity']['rows']
+                        if row['status'] == 'match' and row['gate'] is None}
+            checks['expected_receipt'] = bool(relevant) and relevant <= matching
+            checks['executor_effect'] = (not result.get('flight', {}).get('native_handoff')
+                and not handoffs and not any(row.get('native_commands') or row.get('status') == 'installed'
+                                             for row in trace if row.get('kind') == 'receipt')
+                and not any(marker.get('message_type') in {'scenario_native_command', 'scenario_plan_replaced'}
+                            for marker in result.get('contingency_scenario', {}).get('markers', ()))
+                and not any(row['admission'] != 'rejected' for row in wire_report['active_actions']))
+            wire_report.update(basis='ASSUMED_SIM', positive_evidence='HOLD', evidence_gaps=gaps,
+                               hold_verified=rc == 0 and all(checks.values()),
+                               failed_checks=sorted(key for key, value in checks.items() if not value))
+        elif mc_battery and wire_report is not None:
             flight = result.get('flight', {})
             native = flight.get('native_handoff') or {}
             admitted = {(r['request_id'], r['action']) for r in scores['admitted']}
@@ -764,7 +801,7 @@ def parse_args(argv=None):
     parser.add_argument("--output", type=lambda path: Path(path).resolve())
     parser.add_argument("--plan-only", action="store_true", help="run the real planner and plan-only validation")
     parser.add_argument('--wire-v2', action='store_true',
-                        help='use SITL v2 for mc-battery-drop and/or corridor-dogleg')
+                        help='use SITL v2 for MC battery cases and/or corridor-dogleg')
     parser.add_argument('--decision-wire-v2', action='store_true', help='opt in to SITL recovery wire')
     parser.add_argument('--decision-session-wire-version', type=int, choices=(1, 2), default=1,
                         help='declared wire capability for this backend session')
@@ -777,9 +814,11 @@ def parse_args(argv=None):
     try:
         if args.wire_v2:
             if set(args.case) - set(WIRE_V2_CASES):
-                raise ValueError('--wire-v2 permits only mc-battery-drop and corridor-dogleg')
-            selected = select_cases(args.case or WIRE_V2_CASES)
+                raise ValueError('--wire-v2 permits only MC battery cases and corridor-dogleg')
+            selected = select_cases(args.case or WIRE_V2_DEFAULT_CASES)
         else:
+            if not args.list_cases and set(args.case) & set(MC_BATTERY_VARIANT_CASES):
+                raise ValueError('MC battery variants require --wire-v2')
             if args.mission_first and args.case not in ([], ["corridor-dogleg"]):
                 raise ValueError("--mission-first requires corridor-dogleg")
             selected = select_cases(["corridor-dogleg"] if args.mission_first else args.case,

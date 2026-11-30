@@ -1,6 +1,7 @@
 """Runtime-only capability shared by the verified SITL issuer and executor."""
 
 from dataclasses import InitVar, astuple, dataclass
+from types import MappingProxyType
 from weakref import WeakValueDictionary
 
 from . import x1_mission_first as mf
@@ -8,6 +9,18 @@ from . import x1_mission_first as mf
 _MISSION_FIRST_SEAL = object()
 _ISSUED = WeakValueDictionary()
 MC_BATTERY_PROFILE_ID = "x1-mission-first-mc-battery-v1"
+_MC_BATTERY_VARIANTS = (("return-40", 40), ("low-10", 10),
+                        ("return-40-near", 40), ("return-40-far", 40))
+MC_BATTERY_CASE_PROFILES = MappingProxyType({
+    "mc-battery-drop": MC_BATTERY_PROFILE_ID,
+    **{f"mc-battery-drop-{name}": f"x1-mission-first-mc-battery-{name}-v1"
+       for name, _ in _MC_BATTERY_VARIANTS},
+})
+MC_BATTERY_FAULT_PCT = MappingProxyType({
+    MC_BATTERY_PROFILE_ID: 17,
+    **{MC_BATTERY_CASE_PROFILES[f"mc-battery-drop-{name}"]: pct
+       for name, pct in _MC_BATTERY_VARIANTS},
+})
 
 
 @dataclass(frozen=True)
@@ -44,7 +57,7 @@ def matches_package(capability, package):
     if (not is_issued(capability) or package.mode != "sim"
             or any(key in package.document for key in ("signature", "signature_alg", "key_id"))):
         return False
-    if capability.profile_id == MC_BATTERY_PROFILE_ID:
+    if capability.profile_id in MC_BATTERY_FAULT_PCT:
         if package.assumed_sim_corridor is not None or package.assumed_sim_max_distance_m is not None:
             return False
     elif package.assumed_sim_corridor is None:

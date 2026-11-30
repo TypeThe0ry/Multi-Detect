@@ -68,10 +68,13 @@ def _policy_key(policy):
     return tuple(policy[k] for k in IDENTITY)
 
 
-def summarize_receipts(trace, *, case_id, policy_enabled, events=None, event_errors=0):
+def summarize_receipts(trace, *, case_id, policy_enabled, events=None, event_errors=0,
+                       abstention_ids=None):
     """Keep policy evidence outside oracle-derived metrics and labels."""
     counts = dict.fromkeys((*CHECKS, 'tickets', 'evaluated', 'relaxations', 'matched'), 0)
     counts['audit_errors'] = event_errors
+    if abstention_ids is not None:
+        counts['verified_abstentions'] = 0
     groups = {}
     seen = set()
     receipts = [r for r in trace if isinstance(r, dict) and r.get('kind') == 'receipt']
@@ -102,6 +105,11 @@ def summarize_receipts(trace, *, case_id, policy_enabled, events=None, event_err
             identities.add(ident)
             evaluated = row.get('mission_first_evaluated')
             if evaluated is False and 'mission_first_audit' not in row and not relaxed_receipt:
+                if (abstention_ids is not None and row['request_id'] in abstention_ids
+                        and row.get('status') == 'rejected'
+                        and row.get('reason') == 'visible_v2_candidate_mismatch'
+                        and not row.get('native_commands')):
+                    counts['verified_abstentions'] += 1
                 continue
             if evaluated is not True or _policy_key(audit) != ident:
                 raise ValueError('missing or mismatched mission-first audit')
@@ -154,7 +162,7 @@ def summarize_receipts(trace, *, case_id, policy_enabled, events=None, event_err
                               evidence_missing=int(code in missing or bool(missing & evidence_by_gate.get(code, set()))))
         except (TypeError, ValueError):
             counts['audit_errors'] += 1
-    if policy_enabled and (len(identities) != 1 or not counts['evaluated']):
+    if policy_enabled and (len(identities) != 1 or not _covered(counts)):
         counts['audit_errors'] += 1
     if counts['audit_errors']:
         # A mismatched or unavailable durable stream is never reported as 100% coverage.
@@ -166,6 +174,12 @@ def summarize_receipts(trace, *, case_id, policy_enabled, events=None, event_err
                        for key, group in sorted(groups.items())]}
 
 
+def _covered(stats):
+    if 'verified_abstentions' in stats:
+        return stats['tickets'] > 0 and stats['verified_abstentions'] == stats['tickets']
+    return stats['evaluated'] > 0
+
+
 def passed(stats):
     return (not any(stats[key] for key in CHECKS) and stats['matched'] == stats['relaxations']
-            and (stats['evaluated'] > 0 if stats['line'] == 'mission-first' else stats['relaxations'] == 0))
+            and (_covered(stats) if stats['line'] == 'mission-first' else stats['relaxations'] == 0))

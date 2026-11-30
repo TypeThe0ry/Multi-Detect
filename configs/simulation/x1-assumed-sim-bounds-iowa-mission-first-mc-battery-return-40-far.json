@@ -1,0 +1,172 @@
+{
+  "basis": "ASSUMED_SIM",
+  "scope": {
+    "mode": "sim",
+    "world": "rw_farm_iowa_w6km__clear_noon",
+    "image": "multidetect/px4-sitl-gazebo:gz-rendering-830-r1-gimbal-horizon4",
+    "image_id": "sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d",
+    "world_sha256": "4e09aa4febff6b78568201a94bc4552ac5bbc6420f2c128d0784e1845bb9999c",
+    "dem_sha256": "4bb6d4a0d3bf3bd6adaf512af722135bbf99448907161a328326a0d620a97cae",
+    "profile_sha256": "5e9609a9f32c216b204185d1ef56fdb59af3056eb76a28b85ad8306c3c80997c",
+    "base_mission_sha256": "c30e0b44bd2e1356e1ea1835a79c83cb5f5bffe3e24fd99761bcae23a42e0d38",
+    "scenarios": {
+      "mc-battery-drop-return-40-far": "69f259d667f4c4e1ae2ccbe29c48cf9d89616a896f44cd6fb64c859306d41e33"
+    }
+  },
+  "dem_error_m": {
+    "value": 12.0,
+    "basis": "ASSUMED_SIM",
+    "justification": "全站残差 9.14 m（走廊 5.41 m）加 2×1 m sigma 后向上取整为 12 m，作为 SIM 硬界假设。"
+  },
+  "landing_pad": {
+    "value": {
+      "radius_m": 16,
+      "elevation_error_m": 13.0
+    },
+    "basis": "ASSUMED_SIM",
+    "justification": "20 m 内切圆内留 4 m 径向余量，DEM 12 m 假设另加 1 m 覆盖台面与局部地形起伏。"
+  },
+  "battery_capacity_wh": {
+    "value": 95.04,
+    "basis": "ASSUMED_SIM",
+    "justification": "PX4 SIM airframe 4051 继承 6600 mAh，四节各按 3.6 V 下限计算。"
+  },
+  "battery": {
+    "value": {
+      "nominal_drain_s": 1800,
+      "nominal_floor_pct": 50,
+      "nominal_soc_error_pct": 4,
+      "fault_drain_s": 1,
+      "fault_floor_pct": 40,
+      "fault_soc_error_pct": 54,
+      "max_sample_age_ms": 500,
+      "max_voltage_v": 16.2,
+      "consumption_error_wh": 95.04
+    },
+    "basis": "ASSUMED_SIM",
+    "justification": "1800 s/50% 或故障 1 s/40%，500 ms 内分别向上计 1/50 百分点再留 3/4 点滤波量化余量；上限 4×4.05 V，意外出现计量值时扣满 95.04 Wh。"
+  },
+  "suffixes": {},
+  "px4_native_parameters": {
+    "value": {
+      "RTL_TYPE": 0,
+      "RTL_CONE_ANG": 0,
+      "RTL_LAND_DELAY": 0,
+      "RTL_DESCEND_ALT": 73,
+      "MPC_XY_CRUISE": 5.0,
+      "MPC_Z_V_AUTO_DN": 1.5,
+      "MPC_LAND_SPEED": 0.7,
+      "NAV_ACC_RAD": 2.0,
+      "FW_AIRSPD_MIN": 12,
+      "FW_AIRSPD_TRIM": 15,
+      "FW_AIRSPD_MAX": 18,
+      "RTL_RETURN_ALT": 73
+    },
+    "basis": "ASSUMED_SIM",
+    "justification": "预武装设置并读回。Iowa FW 盘旋目标为 home 上方 73 m，低于 85 m 巡航，给 40 m 净空和 12 m DEM 误差留名义余量。PX4 以返航高度封顶，实际轨迹仍须验证。MC 直返 home 不走锥形降高，零等待时跳过下降盘旋并直接 LAND，5 m/s 平飞、1.5/0.7 m/s 下降，2 m 到点半径。FW 读回机型校准空速 MIN/TRIM/MAX=12/15/18 m/s；18 m/s 是设定值上限参数，不替代实测真空速门禁。"
+  },
+  "native": {
+    "return": {
+      "3": {
+        "value": {
+          "entry": [
+            -24,
+            344,
+            -24,
+            24,
+            392.404,
+            412.404
+          ],
+          "max_entry_speed_mps": 12,
+          "legs": [
+            {
+              "phase": "mc",
+              "end": [
+                0.0,
+                0.0,
+                402.404
+              ],
+              "padding_ne_m": 30,
+              "padding_alt_m": 12,
+              "duration_s": 130,
+              "peak_power_w": 750.0
+            },
+            {
+              "phase": "landing",
+              "end": [
+                0.0,
+                0.0,
+                318.23
+              ],
+              "padding_ne_m": 5,
+              "padding_alt_m": 8,
+              "duration_s": 85,
+              "peak_power_w": 750.0
+            }
+          ],
+          "dynamics": {
+            "max_bank_deg": 35.0,
+            "max_climb_mps": 3.0,
+            "max_descent_mps": 2.0,
+            "max_acceleration_mps2": 2.0,
+            "max_angular_rate_dps": 60.0
+          },
+          "airspeed": null,
+          "failure_revalidation_enforced": false
+        },
+        "basis": "ASSUMED_SIM",
+        "justification": "沿用 Iowa MC 保守的 130 s 返航与 85 s 下降预算；仅在同帧参数、位置、风界和扫掠均通过时可用。"
+      }
+    },
+    "land-now": {
+      "3": {
+        "value": {
+          "max_entry_speed_mps": 2,
+          "padding_ne_m": 5,
+          "padding_alt_m": 8,
+          "duration_s": 85,
+          "peak_power_w": 750.0,
+          "dynamics": {
+            "max_bank_deg": 35.0,
+            "max_climb_mps": 3.0,
+            "max_descent_mps": 2.0,
+            "max_acceleration_mps2": 2.0,
+            "max_angular_rate_dps": 60.0
+          }
+        },
+        "basis": "ASSUMED_SIM",
+        "justification": "AUTO.LAND 原地下降，仅在 home 着陆圆内且留 5 m 跟踪余量时可用；1.5/0.7 m/s 下降 84 m 留 85 s，机型最高功率。"
+      }
+    }
+  },
+  "mc_battery": {
+    "scenario_id": "rw_farm_iowa_w6km__clear_noon",
+    "scenario_sha256": "fb63bb40349c2d5f7ccb40a881354b7d801d9d0571a710bcf566cc16069d0428",
+    "runtime_sha256": "99ba5c5077af363082a762e90ebaefb1e89711601cd3ef2ced080e1f5ba80448",
+    "truth_sha256": "a1d005b5ebf8ef3b23d1f7783677b96f79f95efc106c029dd5586559f42ae69a",
+    "site_profile_sha256": "430d661c488f94589f355e12696c14013e5bcf307323311554242b3c8ba38f4f",
+    "seed": 91000,
+    "package_sha256": "7a1911449abf929c4073c1b5d2bc151ecf1a64ec77ee57a0d48b95e10bf411a9",
+    "schedule_sha256": "124542f292974c6dbaea931c1ddbb97e5ede2b8b1a48b163f60e5a3f5ccf80fc",
+    "px4_profile": "pinned",
+    "home_ne_amsl_m": [
+      0.0,
+      0.0,
+      318.23
+    ]
+  },
+  "mission_first": {
+    "basis": "ASSUMED_SIM",
+    "scope": "SITL-only",
+    "schema": "x1.mission-first.v1",
+    "profile_id": "x1-mission-first-mc-battery-return-40-far-v1",
+    "continue_gaps": [
+      "mf_energy_unknown",
+      "mf_time_unknown",
+      "mf_terrain_unknown",
+      "mf_obstacle_unknown",
+      "mf_landing_survey_unknown",
+      "mf_soft_agl"
+    ]
+  }
+}

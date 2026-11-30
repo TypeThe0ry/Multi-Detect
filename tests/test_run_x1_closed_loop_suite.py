@@ -37,7 +37,8 @@ def decision_trace(*, action="continue", receipt="continued", fault=None, mode="
 
 def test_case_table(monkeypatch):
     # Keep the legacy catalog assertions as a regression for the original cases.
-    monkeypatch.setattr(suite, "CASES", tuple(case for case in suite.CASES if case.id != "corridor-dogleg"))
+    monkeypatch.setattr(suite, "CASES", tuple(case for case in suite.CASES if case.id != "corridor-dogleg"
+                              and case.id not in suite.MC_BATTERY_VARIANT_CASES))
     args, rows = suite.parse_args(["--list-cases", "--case", "quiet-cadence", "--case", "ramped-wind"])
     assert args.slots == (7, 6, 5)
     assert [r.id for r in rows] == ["ramped-wind", "quiet-cadence"]
@@ -765,3 +766,76 @@ def test_mc_battery_no_same_ticket_readback_remains_hold(tmp_path):
     chain, = proof['active_actions']
     assert chain['request_id'] == 'case:1' and chain['sends'][0]['ack_result'] == 0
     assert chain['readback'] == [] and not chain['confirmed_transition']
+
+
+@pytest.mark.parametrize('case_id', suite.MC_BATTERY_VARIANT_CASES)
+def test_battery_variant_explicit_v2_worker(case_id, tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from scripts import run_x1_autonomy_demo as demo
+
+    assert len(suite.select_cases([])) == 8
+    assert tuple(row.id for row in suite.parse_args(['--list-cases', '--wire-v2'])[1]) == suite.WIRE_V2_DEFAULT_CASES
+    with pytest.raises(SystemExit):
+        suite.parse_args(['--case', case_id])
+    args, (case,) = suite.parse_args(['--list-cases', '--wire-v2', '--case', case_id])
+    assert case.opt_in and case.expected == ('hold',)
+    monkeypatch.setattr(suite, 'local_json', lambda *_, **__: {'choices': [{'message': {'content': '{}'}}]})
+    calls = []
+    monkeypatch.setattr(demo, 'main', lambda argv, **_: calls.append(argv) or 0)
+    worker_args = {**vars(args), 'plan_only': True, 'mission_package': 'base.json'}
+    spec = dict(case=asdict(case), args=worker_args, attempt_dir=str(tmp_path), slot=5)
+    with pytest.raises(ValueError, match='require --wire-v2'):
+        suite.run_worker({**spec, 'args': {**worker_args, 'decision_wire_v2': False}})
+    assert suite.run_worker(spec) == 0
+    argv, = calls
+    options = lambda opt: argv[argv.index(opt) + 1]
+    profile = options('--mission-first-profile')
+    assert profile == demo.assumptions.MC_BATTERY_CASE_PROFILES[case_id]
+    scope = demo.assumptions.MC_BATTERY_SCOPES[profile]
+    assert Path(options(demo.ASSUMED_SIM_FLAG)).read_bytes() == (suite.ROOT / scope.template).read_bytes()
+    assert options('--mission-package') == str(suite.ROOT / scope.package)
+    assert options('--contingency-scenario') == scope.schedule
+
+
+@pytest.mark.parametrize('leak', ['none', 'native_send', 'wrong_receipt', 'missing_parity'])
+def test_battery_variant_hold_requires_same_ticket_rejection(tmp_path, leak):
+    from multidetect.autonomy.serialization import canonical_sha256
+    from multidetect.autonomy.x1_request_wire import render_x1_request
+    from multidetect.autonomy.x1_visible_evidence import select_v2, visible_selection_audit
+
+    case, = suite.select_cases(['mc-battery-drop-low-10'])
+    args = SimpleNamespace(case_budget_s=10, retries=0, slots=(7,), retry_interval_s=0,
+                           plan_only=False, mission_first=True, decision_wire_v2=True)
+    trace = decision_trace(action='return', receipt='rejected', fault='battery_drop', mode='mc',
+                           trigger='event', reason='visible_v2_candidate_mismatch')
+    req = trace[0]['request']
+    req.pop('perception')
+    req.update(schema='x1.contingency.request.v1', wire_v=2, recovery={'b': [9.5, 9.7], 'f': 2},
+               native_owner=None, remaining_plan_sha256='a' * 64)
+    trace[1]['body_json'] = json.dumps({'messages': [{'role': 'user', 'content':
+        render_x1_request(task='survey', base_request=req).user_content}]})
+    source = visible_selection_audit(select_v2(req))
+    receipt = trace[-1]
+    receipt.update(run_id='test', mission_first_evaluated=False, native_commands=[], mission_first_policy={
+        'policy_id': suite.assumptions.MC_BATTERY_CASE_PROFILES[case.id],
+        'template_sha256': 'a' * 64, 'scope_sha256': 'b' * 64})
+    if leak == 'native_send':
+        receipt['native_commands'] = [{'sent_monotonic_ns': 10}]
+    if leak == 'wrong_receipt':
+        receipt['reason'] = 'decision_timeout'
+    if leak != 'missing_parity':
+        trace.append(dict(kind='wire_v2_source', request_id=req['request_id'],
+                          request_sha256=canonical_sha256(req), frame_id='frame', effective=None,
+                          reason='oracle_abstained', **source))
+    result = fixture_flight()
+    result['contingency_scenario'] = {'markers': [{'message_type': f'scenario_{kind}', 'fault': 'battery_drop'}
+                                                for kind in ('injected', 'observed')]}
+    runner = FAKE_RUNNER + "\n(root / 'flight/mission-first-events.jsonl').write_text(sys.argv[5])"
+    record, _ = suite.run_case(case, args, tmp_path, os.environ, command_factory=lambda spec: [
+        sys.executable, '-c', runner, str(spec), 'once', json.dumps(result),
+        ''.join(json.dumps(row) + '\n' for row in trace), json.dumps(receipt) + '\n',
+    ])
+    wire = record['attempts'][0]['wire_v2']
+    assert wire['positive_evidence'] == 'HOLD'
+    assert wire['hold_verified'] is (leak == 'none'), wire
+    assert record['status'] == ('pass' if leak == 'none' else 'fail')

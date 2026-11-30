@@ -72,7 +72,9 @@ def test_mc_template_fails_closed(tmp_path, mutation):
 
 
 @pytest.fixture
-def inputs(tmp_path, monkeypatch):
+def inputs(tmp_path, monkeypatch, request):
+    profile = getattr(request, "param", PROFILE)
+    scope = A.MC_BATTERY_SCOPES[profile]
     root = os.environ.get('MULTIDETECT_RTF_WORLD_ROOT')
     if not root or not (Path(root) / 'rw_farm_iowa_w6km__clear_noon.sdf').is_file():
         pytest.skip('needs MULTIDETECT_RTF_WORLD_ROOT (inside the repo) holding the generated Iowa SDF')
@@ -95,22 +97,23 @@ def inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(x1_resume, 'image_check', lambda _: A.IMAGE_ID)
     bounds = tmp_path / 'iowa.site-bounds.json'
     bounds.write_text(json.dumps(dict(
-        scope_sha256=A.MC_BATTERY_MOTION_SHA, base_mission_sha256=A.MC_BATTERY_BASE_SHA,
+        scope_sha256=scope.motion_sha256, base_mission_sha256=scope.base_sha256,
         dem_sha256=A.DEM_SHA, obstacles=[], obstacle_coverage=[-1800, 1800, -1500, 1500, 200, 600],
     )))
     # Verified-inventory deployment files are not required by this CPU test.
     monkeypatch.setattr(demo.x1_site_evidence, 'verify_site_bounds', lambda path, **_: demo.read_object(path))
-    package = demo.ROOT / A.MC_BATTERY_PACKAGE
+    package = demo.ROOT / scope.package
     args = SimpleNamespace(output=tmp_path / 'demo', world=suite.SITE, scenario=scenario,
                            sentence=A.MC_BATTERY_SENTENCE, plan_only=False, slot=7,
-                           mission_package=package, mission_first_profile=PROFILE,
-                           assumed_sim_bounds=TEMPLATE, live_evidence_bounds=bounds,
-                           contingency_scenario=SCHEDULE, inject_fault=['battery_drop'],
+                           mission_package=package, mission_first_profile=profile,
+                           assumed_sim_bounds=demo.ROOT / scope.template, live_evidence_bounds=bounds,
+                           contingency_scenario=demo.ROOT / scope.schedule, inject_fault=['battery_drop'],
                            decision_wire_v2=True, decision_session_wire_version=2, decision_port=1234,
                            decision_cadence_s=0, generate_live_evidence=True, perception_tools=True)
     return args
 
 
+@pytest.mark.parametrize("inputs", A.MC_BATTERY_SCOPES, indirect=True)
 def test_actual_demo_reaches_mock_collector_with_sealed_event_scope(inputs, monkeypatch):
     args = inputs
     executed = []
@@ -122,13 +125,14 @@ def test_actual_demo_reaches_mock_collector_with_sealed_event_scope(inputs, monk
         assert collection.attach_container is None and collection.onboard_config is None
         assumed = mission['assumed_sim']
         cap = assumed['mission_first_policy']
-        assert cap.template_sha256 == A.MC_BATTERY_TEMPLATE_SHA256
-        assert cap.scope_sha256 == A.MC_BATTERY_MOTION_SHA
-        assert cap.base_mission_sha256 == A.MC_BATTERY_BASE_SHA
+        scope = A.MC_BATTERY_SCOPES[args.mission_first_profile]
+        assert cap.template_sha256 == scope.template_sha256
+        assert cap.scope_sha256 == scope.motion_sha256
+        assert cap.base_mission_sha256 == scope.base_sha256
         assert demo.matches_package(cap, mission['scenario_package'])
         assert len(steps) == 4  # takeoff, MC waypoint and return, vertical landing
         scenario = demo.make_scenario(args, mission, steps, record)
-        assert scenario.faults == demo.load_schedule(SCHEDULE, ['battery_drop'])
+        assert scenario.faults == demo.load_schedule(args.contingency_scenario, ['battery_drop'])
         tick = scenario.make_decision(None, lambda _: None, 'cpu-boundary', (1, 1))
         assert tick.executor.visible_wire_enabled
         assert scenario.motion_evidence.suffixes == {}
@@ -144,6 +148,7 @@ def test_actual_demo_reaches_mock_collector_with_sealed_event_scope(inputs, monk
     assert result['flight']['reason'] == finish
     meta = result['contingency_scenario']
     assert meta['basis'] == 'ASSUMED_SIM'
+    assert meta['mission_first_profile'] == args.mission_first_profile
     assert meta['visible_evidence_gaps']['distance_error_m'] is None
     assert meta['visible_evidence_gaps']['pad_contact'] is None
 
@@ -257,3 +262,75 @@ def test_sealed_issuance_isolation(issuance, invalid):
         path.write_text(json.dumps(bounds))
     with pytest.raises(ValueError):
         read(TEMPLATE, **kw)
+
+
+NEW_PROFILES = tuple(profile for profile in A.MC_BATTERY_SCOPES if profile != PROFILE)
+
+
+@pytest.mark.parametrize('profile', NEW_PROFILES)
+def test_variant_template_byte_pin_and_scope_isolation(profile, tmp_path):
+    scope = A.MC_BATTERY_SCOPES[profile]
+    path = demo.ROOT / scope.template
+    raw = A.generate_mission_first_mc_battery(mode='sim', world=A.WORLD, image=A.IMAGE,
+                                              profile_path=demo.PROFILE, profile_id=profile)
+    data = (json.dumps(raw, ensure_ascii=False, indent=2) + '\n').encode()
+    assert path.read_bytes() == data and sha256(data).hexdigest() == scope.template_sha256
+    assert raw['scope']['scenarios'] == {scope.case_id: scope.motion_sha256}
+    assert raw['mc_battery']['seed'] == 91000
+    assert raw['scope']['image_id'] == A.IMAGE_ID
+    assert raw['scope']['world_sha256'] == A.WORLD_SHA and raw['scope']['dem_sha256'] == A.DEM_SHA
+    assert raw['mc_battery']['schedule_sha256'] == scope.schedule_sha256
+    assert raw['battery']['value']['fault_floor_pct'] == A.MC_BATTERY_FAULT_PCT[profile]
+    demo.verified_assumed_mc_battery(path, mission_first_profile=profile)
+    for other, other_scope in A.MC_BATTERY_SCOPES.items():
+        if other != profile:
+            with pytest.raises(ValueError):
+                demo.verified_assumed_mc_battery(demo.ROOT / other_scope.template, mission_first_profile=profile)
+            with pytest.raises(ValueError):
+                demo.verified_assumed_mc_battery(path, mission_first_profile=other)
+    changed = tmp_path / 'changed.json'
+    mutations = (
+        {**raw, 'extra': True},
+        {key: val for key, val in raw.items() if key != 'mc_battery'},
+        {**raw, 'mc_battery': {**raw['mc_battery'], 'seed': 91001}},
+        {**raw, 'mission_first': {**raw['mission_first'], 'extra': True}},
+    )
+    for content in (*[json.dumps(doc).encode() for doc in mutations], data + b'\n'):
+        changed.write_bytes(content)
+        with pytest.raises(ValueError):
+            demo.verified_assumed_mc_battery(changed, mission_first_profile=profile)
+
+
+@pytest.mark.parametrize('inputs', NEW_PROFILES, indirect=True)
+def test_variant_issuance_rejects_other_fault_tables_and_isolated_inputs(issuance, inputs):
+    read, kw = issuance
+    profile = inputs.mission_first_profile
+    site, plan, path = kw['site'], kw['collector_plan'], kw['schedule_path']
+    for other, scope in A.MC_BATTERY_SCOPES.items():
+        if other != profile:
+            other_path = demo.ROOT / scope.schedule
+            other_faults = demo.load_schedule(other_path, ['battery_drop'])
+            for candidate_path, faults in ((other_path, other_faults), (path, other_faults), (other_path, kw['faults'])):
+                with pytest.raises(ValueError, match='fault schedule mismatch'):
+                    demo._verify_mc_battery_inputs(site, plan, faults, schedule_path=candidate_path,
+                                                   mission_first_profile=profile)
+    for changes in ({'collector_plan': replace(plan, seed=91001)},
+                    {'collector_plan': replace(plan, attach_container='other')},
+                    {'site': replace(site, world_sha256='0' * 64)},
+                    {'package': replace(kw['package'], mode='hil')},
+                    {'allow_assumed_sim': False}):
+        with pytest.raises(ValueError):
+            read(inputs.assumed_sim_bounds, **{**kw, **changes})
+
+
+def test_variant_fault_floor_readback_is_profile_scoped():
+    from multidetect.autonomy.x1_visible_calibration import BatteryReadback
+
+    for profile, expected in A.MC_BATTERY_FAULT_PCT.items():
+        for actual in set(A.MC_BATTERY_FAULT_PCT.values()):
+            readback = BatteryReadback(1, 'a' * 64, 1, actual, 6600, 4, 3.6, 4.05, True, True, True)
+            if actual != expected:
+                with pytest.raises(ValueError, match='unverified SITL battery'):
+                    readback.model(fault_pct=expected)
+            else:
+                assert float(readback.model(fault_pct=expected)[1]) == actual / 100
