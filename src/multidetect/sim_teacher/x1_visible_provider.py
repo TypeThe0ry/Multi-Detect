@@ -47,6 +47,7 @@ from multidetect.autonomy.x1_visible_recovery import (
 
 from .streams import MavlinkReader
 from .x1_native_handoff import px4_mode
+from .x1_position_truth import TOPIC, LiveTruthSample, live_position_truth
 
 _PX4 = "/opt/px4-gazebo/bin/px4"
 # Archived executable (includes the GZ bridge), independently pinned to this image.
@@ -174,7 +175,7 @@ class SitlVisibleProvider:
     """One instance and one monotonic battery producer per owned collection run."""
 
     def __init__(self, capability, template_bytes, profile_bytes, *, terrain, revision, home, pad,
-                 mc_bounds_readback=None):
+                 mc_bounds_readback=None, truth_seed=None):
         if not is_issued(capability):
             raise ValueError("visible provider requires issued SITL mission-first policy")
         self.cap = capability
@@ -186,8 +187,11 @@ class SitlVisibleProvider:
         self.pad_error = pad["elevation_error_m"]
         self.mc_battery = capability.profile_id == MC_BATTERY_PROFILE_ID
         # Optional trusted, nonblocking collector port; never sourced from prompts or a template.
-        # The current pin provides no independent truth/pack-power port by default.
         self._mc_bounds_readback = mc_bounds_readback
+        self._truth_seed = truth_seed if self.mc_battery else None
+        self._truth_thread = None
+        self._truth_samples = ()
+        self._truth_gap = "mc_position_truth_missing"
         self.native = strict_json_loads(template_bytes, name="visible template")[
             "px4_native_parameters"
         ]["value"]
@@ -253,6 +257,12 @@ class SitlVisibleProvider:
                 target=self._poll, args=(command,), name="x1-visible-uorb", daemon=True
             )
             self.thread.start()
+            if self._truth_seed is not None:
+                self._truth_thread = Thread(
+                    target=self._poll_truth, args=(docker, identity.boot.split("/", 1)[0], command),
+                    name="x1-visible-truth", daemon=True,
+                )
+                self._truth_thread.start()
         except _READ_ERRORS as exc:
             record(
                 {
@@ -301,6 +311,7 @@ class SitlVisibleProvider:
         with self.lock:
             self.generation += 1
             self.parameters = self.sample = None
+            self._truth_samples, self._truth_gap = (), "mc_truth_scope_mismatch"
         yield
         try:
             parameters = self._parameters(get_param)
@@ -364,6 +375,69 @@ class SitlVisibleProvider:
                     pass
             self.stop.wait(0.08)
 
+    def _poll_truth(self, docker, container_id, command):
+        # Separate worker: a slow listener cannot delay battery/reset reads or control.
+        def px4_pid():
+            text = subprocess.check_output(
+                [docker, "top", container_id, "-eo", "pid,comm"], text=True, timeout=1
+            )
+            (pid,) = re.findall(r"(?m)^\s*(\d+)\s+(?:\S*/)?px4\s*$", text)
+            return pid
+
+        pid = None
+        last_hrt = None
+        while not self.stop.is_set():
+            with self.lock:
+                params = self.parameters
+            if params is None:
+                self.stop.wait(0.18)
+                continue
+            binding = (self.identity, params.generation, params.parameter_sha256, params.generation)
+            try:
+                before_pid = px4_pid()
+                if pid is not None and before_pid != pid:
+                    self._clear_truth("mc_truth_boot_changed")
+                    return
+                pid = before_pid
+                begin = time.monotonic_ns() // 1000
+                text = command(_PX4 + "-listener", TOPIC, "-i", "0", "-n", "1")
+                end = time.monotonic_ns() // 1000
+                if px4_pid() != pid:
+                    self._clear_truth("mc_truth_boot_changed")
+                    return
+                reading = LiveTruthSample.read(text, begin, end, binding, px4_pid=pid)
+            except _READ_ERRORS as exc:
+                code = str(exc)
+                self._clear_truth(code if code in {"mc_truth_invalid_fields", "mc_truth_stale"}
+                                  else "mc_truth_listener_unavailable")
+            else:
+                hrt = reading.row["timestamp"], reading.row["timestamp_sample"]
+                if last_hrt is not None and any(a < b for a, b in zip(hrt, last_hrt, strict=True)):
+                    self._clear_truth("mc_truth_hrt_not_increasing")
+                    return  # A backward HRT invalidates this run's truth stream.
+                with self.lock:
+                    if self.parameters is not params:
+                        self._truth_samples, self._truth_gap = (), "mc_truth_scope_mismatch"
+                    else:
+                        self._truth_samples = (*self._truth_samples[-1:], reading)
+                        self._truth_gap = "mc_truth_insufficient_samples"
+                last_hrt = hrt
+            self.stop.wait(0.18)
+
+    def _clear_truth(self, reason):
+        with self.lock:
+            self._truth_samples, self._truth_gap = (), reason
+
+    def mc_bounds_readback(self, position, path):
+        """Join the latest cached samples to this frame; no I/O or power certification."""
+        if self.terrain.source_sha256 != self.cap.dem_sha256:
+            return None, "mc_truth_scope_mismatch"
+        with self.lock:
+            samples, gap = self._truth_samples, self._truth_gap
+        if len(samples) != 2:
+            return None, gap
+        return live_position_truth(position, path, *samples, dem=self.terrain, seed=self._truth_seed)
+
     def _store_battery(self, params, hrt, before, after, voltage):
         with self.lock:
             if self.parameters is not params:
@@ -380,6 +454,8 @@ class SitlVisibleProvider:
         self.stop.set()
         if self.thread is not None:
             self.thread.join(timeout=4.5)
+        if self._truth_thread is not None:
+            self._truth_thread.join(timeout=6.5)
 
     def __call__(self, *, state, now_ns, boot_ms, point, index):
         if self.producer is None:
@@ -410,28 +486,38 @@ class SitlVisibleProvider:
             battery = self._battery(state, now_ns, stamp, hb, sample)
             position, path, position_gaps = self._position(state, now_ns, stamp, point, hb, resets)
         gaps = list(position_gaps)
+        live_truth = None
         if self.mc_battery and path is not None:
-            truth = envelope = descent = None
+            envelope = descent = None
             if self._mc_bounds_readback is not None:
+                # Existing trusted power/readback port. The live listener never uses it.
+                truth = None
                 try:
                     truth, envelope, descent = self._mc_bounds_readback(position, path)
                 except _READ_ERRORS:
                     gaps.append(("position_truth", "mc_bounds_readback_failed"))
+                residual = (position_truth_residual(truth)
+                            if type(truth) is PositionTruthPair and truth.observation == position else None)
+                if residual is None:
+                    gaps.append(("position_truth", "mc_position_truth_missing" if truth is None
+                                 else "mc_position_truth_join_invalid"))
+                elif residual > position.fix_and_sync_bound_m:
+                    gaps.append(("position_truth", "mc_position_truth_residual_exceeds_bound"))
+                    position = path = None
+                elif assumed_sim_distance_error(stamp, position) is not None:
+                    position = replace(position, fix_and_sync_bound_m=residual)
+                    path = replace(path, position_truth_sha256=truth.truth_source_sha256,
+                                   mc_recovery=envelope if type(envelope) is MCRecoveryEnvelope else None,
+                                   mc_descent=descent if type(descent) is MCImmediateDescentEnvelope else None)
+            elif self._truth_seed is not None:
+                try:
+                    live_truth, truth_gap = self.mc_bounds_readback(position, path)
+                except _READ_ERRORS:
+                    truth_gap = "mc_bounds_readback_failed"
+                if live_truth is None:
+                    gaps.append(("position_truth", truth_gap))
             else:
                 gaps.append(("position_truth", "mc_bounds_readback_unwired"))
-            residual = (position_truth_residual(truth)
-                        if type(truth) is PositionTruthPair and truth.observation == position else None)
-            if residual is None:
-                gaps.append(("position_truth", "mc_position_truth_missing" if truth is None
-                             else "mc_position_truth_join_invalid"))
-            elif residual > position.fix_and_sync_bound_m:
-                gaps.append(("position_truth", "mc_position_truth_residual_exceeds_bound"))
-                position = path = None
-            elif assumed_sim_distance_error(stamp, position) is not None:
-                position = replace(position, fix_and_sync_bound_m=residual)
-                path = replace(path, position_truth_sha256=truth.truth_source_sha256,
-                               mc_recovery=envelope if type(envelope) is MCRecoveryEnvelope else None,
-                               mc_descent=descent if type(descent) is MCImmediateDescentEnvelope else None)
             if type(envelope) is not MCRecoveryEnvelope:
                 gaps.append(("mc_recovery", "mc_phase_envelope_missing"))
             if type(descent) is not MCImmediateDescentEnvelope:
@@ -447,6 +533,7 @@ class SitlVisibleProvider:
             stamp,
             0.0 if self.still_air else None,
             position,
+            live_truth.pair if live_truth is not None else None,
         )
         clock = None
         if (
@@ -480,7 +567,8 @@ class SitlVisibleProvider:
         if clock is None:
             gaps.append(("h", "heartbeat_unavailable" if hb is None else "watchdog_unverified"))
         return VisibleFrameCapture(scope, battery, clock=clock, path=path,
-                                   gaps=tuple(gaps)), self.producer
+                                   gaps=tuple(gaps), position_truth_manifest=(
+                                       live_truth.manifest if live_truth is not None else None)), self.producer
 
     def _battery(self, state, now_ns, stamp, hb, sample):
         mode = hb.get("base_mode") if hb else None

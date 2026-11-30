@@ -2,6 +2,7 @@
 """CPU vectors using the real sealed MC demo entry, no SITL or model process."""
 
 import json
+from copy import copy
 from dataclasses import replace
 from fractions import Fraction
 from types import SimpleNamespace
@@ -483,7 +484,7 @@ def test_control_and_omission_reasons_are_out_of_band(scene):
     reasons = loop._visible_evidence_gaps(request, frame, proof, preview)
     assert request['recovery']['f'] & 2
     assert request['recovery']['l'][0][3:5] == [None, None]
-    assert ('position_truth', 'mc_bounds_readback_unwired') in reasons['producer_gaps']
+    assert ('position_truth', 'mc_truth_scope_mismatch') in reasons['producer_gaps']
     assert ('mc_recovery', 'mc_phase_envelope_missing') in reasons['producer_gaps']
     assert 'mc_contact_position_truth_unproven' in reasons['omissions']['n']
     assert reasons['omissions']['u'] == ['no_registered_propulsion_cutoff_or_loss_envelope']
@@ -606,3 +607,112 @@ def test_w2h_recorded_snapshot_cross_stream_hrt(scene, cpu_proofs):
         assert preview.paths[0].bounds_sha256 == 'b' * 64
     else:
         assert row[3:5] == [None, None]
+
+
+@pytest.mark.parametrize("fix_lat, expected_floor", [(420161100, True), (420150000, False)])
+def test_live_truth_on_off_preserves_control(scene, monkeypatch, fix_lat, expected_floor):
+    from multidetect.autonomy.x1_contingency_executor import DECISION_SCHEMA
+    from multidetect.sim_teacher.x1_position_truth import LiveTruthSample
+    from test_x1_truth_probe import flight_sample
+
+    _, live, provider, loop, _ = scene
+    provider._mc_bounds_readback = None  # No MC power certificates on either run.
+    seed = provider._truth_seed
+    assert seed == 91000
+    watchdog_calls, dispatched = [], []
+    provider.watchdog = lambda *args: watchdog_calls.append(args) is None
+    monkeypatch.setattr(type(loop.executor), "_dispatch", lambda _, *args: dispatched.append(args))
+    kwargs = {"voltage": 14.706, "fault": True, "edits": {"GLOBAL_POSITION_INT": {"lat": fix_lat}}}
+
+    initial_executor, initial_producer = loop.executor, provider.producer
+
+    def run():
+        loop.executor = copy(initial_executor)  # Independent consumers of the same input frame.
+        provider.producer = copy(initial_producer)
+        provider.sample = None
+        live._visible_clock_stamp = live._visible_battery_producer = None
+        frame, *_ = snapshot(scene, **kwargs)
+        req, proof, preview = render(scene, frame)
+        wire_text = render_x1_request(task="survey", base_request=req).user_content
+        assert select_v2(req).key is None
+        assert req["recovery"]["l"][0][3:5] == [None, None]
+        assert "n" not in req["recovery"]
+        reply = json.dumps(dict(schema=DECISION_SCHEMA, request_id=req["request_id"],
+                                mission_id=frame.mission_id, revision=frame.revision,
+                                event_id=frame.event_id, action="return", params={}))
+        admission = loop.executor.apply(reply, frame, now_ms=frame.t_ms, visible_turn=req)
+        assert (admission.status, admission.reason) == ("rejected", "visible_v2_candidate_mismatch")
+        return frame, req, proof, preview, wire_text, admission
+
+    provider._truth_seed = None
+    off = run()
+    position = off[2].capture.scope.position
+    hrt, host = position.source_us, position.frame.received_us
+    params = provider.parameters
+    binding = (provider.identity, params.generation, params.parameter_sha256, params.generation)
+    provider._truth_samples = tuple(
+        LiveTruthSample.read(text, host - age, host - age + 100_000, binding, px4_pid="100")
+        for text, age in ((flight_sample(hrt - 340_000, 120.79459), 450_000),
+                          (flight_sample(hrt, 123.24488, y=0.08366, z=-84.50869), 110_000))
+    )
+    provider._truth_seed = seed
+    on = run()
+    assert off[0].position_ne_amsl == on[0].position_ne_amsl
+    assert off[2].capture.scope.position == on[2].capture.scope.position
+    assert off[2].capture.path == on[2].capture.path
+    assert off[2].capture.clock == on[2].capture.clock
+    assert [path.primitive for path in off[3].paths] == [path.primitive for path in on[3].paths]
+    assert off[4:] == on[4:]
+    assert watchdog_calls[0] == watchdog_calls[1] and dispatched == []
+    proof = on[2]
+    pair = proof.capture.scope.position_truth
+    assert pair.publisher_status == "sim_publisher_unflagged"
+    assert pair.truth_source_sha256 == canonical_sha256(proof.capture.position_truth_manifest)
+    assert proof.ledger(request_key=[])["position_truth_status"] == pair.publisher_status
+    assert (proof.constants.distance_error_m == 20.5) is expected_floor
+    assert proof.constants.distance_error_m >= 20.5
+    gaps = loop._visible_evidence_gaps(on[1], on[0], proof, on[3])
+    assert gaps["position_truth_sha256"] == pair.truth_source_sha256
+    assert ("mc_recovery", "mc_phase_envelope_missing") in gaps["producer_gaps"]
+    assert ("mc_descent", "mc_descent_power_missing") in gaps["producer_gaps"]
+
+    provider._truth_samples = tuple(replace(sample, host_end_us=sample.host_end_us - 510_000,
+                                            host_begin_us=sample.host_begin_us - 510_000,
+                                            oldest_host_us=sample.oldest_host_us - 510_000)
+                                    for sample in provider._truth_samples)
+    stale = run()
+    assert stale[2].constants.distance_error_m == 20.5
+    assert ("position_truth", "mc_truth_stale") in stale[2].capture.gaps
+    assert stale[4:] == off[4:] and dispatched == []
+
+
+def test_truth_worker_fences_battery_change_and_boot(scene, monkeypatch):
+    from test_x1_truth_probe import flight_sample
+
+    scenario, _, provider, _, params = scene
+    # Only the truth worker gets these reader calls. The first generation is in flight
+    # when the simulated battery write occurs; it cannot seed a new-generation pair.
+    calls = []
+    pids = iter(("100", "100", "100", "100", "100", "100", "200"))
+    monkeypatch.setattr(adapter.subprocess, "check_output",
+                        lambda *_, **__: f"PID COMMAND\n{next(pids)} px4\n")
+    clock = iter((1500, 1600, 1780, 1880, 2120, 2220))
+    monkeypatch.setattr(adapter.time, "monotonic_ns", lambda: next(clock) * 1_000_000)
+    monkeypatch.setattr(provider.stop, "wait", lambda _: None)
+    def command(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            with scenario.transport.visible_battery_change():
+                params.update(SIM_BAT_DRAIN=1, SIM_BAT_MIN_PCT=17)
+                assert provider.parameters is None
+            return flight_sample(95_196_000, 118.34430)
+        if len(calls) == 2:
+            assert provider._truth_samples == ()
+            return flight_sample(95_536_000, 120.79459)
+        assert len(provider._truth_samples) == 1
+        assert provider._truth_samples[0].frame_binding[1] == 1
+        return flight_sample(95_876_000, 123.24488, y=0.08366, z=-84.50869)
+
+    provider._poll_truth("fake-docker", "fake-container", command)
+    assert calls == [(adapter._PX4 + "-listener", adapter.TOPIC, "-i", "0", "-n", "1")] * 3
+    assert provider._truth_samples == () and provider._truth_gap == "mc_truth_boot_changed"

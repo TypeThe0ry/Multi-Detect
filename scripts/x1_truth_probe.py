@@ -25,7 +25,10 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT / "src"))
 
 from multidetect.autonomy.x1_visible_calibration import PX4_PIN  # noqa: E402
-from multidetect.sim_teacher.x1_position_truth import IMAGE_ID, TOPIC, fields_valid, parse_listener  # noqa: E402
+from multidetect.sim_teacher.x1_position_truth import (  # noqa: E402
+    IMAGE_ID, MAX_AGE_US, SIM_UNFLAGGED, TOPIC, LiveTruthSample, fields_valid, parse_listener,
+    sim_publisher_status,
+)
 from scripts.analyze_px4_ulog import HEADER_SIZE, MAGIC  # noqa: E402
 
 PX4 = "/opt/px4-gazebo/bin/px4"
@@ -75,9 +78,10 @@ def _missing(reason, **fields):
     return dict(status="not_available", reason=reason, **fields)
 
 
-def listener_summary(commands):
+def listener_summary(commands, *, pinned_sitl=False):
     samples = []
     finite_rows = []
+    live_rows = []
     for cmd in commands:
         text = cmd["stdout"]
         sample = {
@@ -99,15 +103,25 @@ def listener_summary(commands):
             sample["non_finite"] = any(
                 type(v) is float and not math.isfinite(v) for v in row.values()
             )
-            sample["valid"] = fields_valid(row)
+            sample["valid"] = fields_valid(row) and (
+                not pinned_sitl or not any(row.get(k) is False for k in ("v_xy_valid", "v_z_valid"))
+            )
             if sample["valid"]:
                 sample["reason"] = None
-            elif any(row.get(k) is False for k in ("xy_valid", "z_valid", "xy_global", "z_global")):
+            elif any(row.get(k) is False for k in ("xy_valid", "z_valid", "xy_global", "z_global", "v_xy_valid", "v_z_valid")):
                 sample["reason"] = "position_or_global_validity_flag_false"
             else:
                 sample["reason"] = "invalid_or_missing_fields"
             if sample["valid"]:
                 finite_rows.append(row)
+            if pinned_sitl:
+                try:
+                    reading = LiveTruthSample.read(text, cmd["host_begin_monotonic_ns"] // 1000,
+                                                   cmd["host_end_monotonic_ns"] // 1000, ())
+                    live_rows.append(reading)
+                except (ValueError, TypeError, KeyError) as exc:
+                    sample["sim_reason"] = ("mc_truth_stale" if str(exc) == "mc_truth_stale"
+                                            else "mc_truth_invalid_fields")
             for k, v in row.items():
                 if type(v) is float and not math.isfinite(v):
                     sample[k] = None  # Strict JSON; raw output and NaN flags remain available.
@@ -134,6 +148,29 @@ def listener_summary(commands):
         )
         for r in finite_rows
     }
+    publisher_status = sim_reason = None
+    if pinned_sitl and samples and len(finite_rows) < len(samples):
+        if len(live_rows) != len(samples):
+            sim_reason = next((s["sim_reason"] for s in samples if "sim_reason" in s),
+                              "mc_truth_invalid_fields")
+        elif len(live_rows) < 2:
+            sim_reason = "mc_truth_insufficient_samples"
+        else:
+            for old, new in zip(live_rows, live_rows[1:], strict=False):
+                if (not 0 <= new.host_begin_us - old.host_end_us <= MAX_AGE_US
+                        or not 0 < new.host_end_us - old.host_end_us <= MAX_AGE_US):
+                    sim_reason = "mc_truth_stale"
+                    break
+                _, sim_reason = sim_publisher_status(old.row, new.row)
+                if sim_reason:
+                    break
+            if sim_reason is None:
+                publisher_status = SIM_UNFLAGGED
+                finite_rows = [reading.row for reading in live_rows]
+                for sample in samples:
+                    sample.update(valid=True, status="ok", reason=None, publisher_status=publisher_status)
+                refs = {(r["ref_lat"], r["ref_lon"], r["ref_alt"], r["ref_timestamp"],
+                         r["xy_reset_counter"], r["z_reset_counter"]) for r in finite_rows}
     position_static = (
         None if len(finite_rows) < 2 else len({(r["x"], r["y"], r["z"]) for r in finite_rows}) == 1
     )
@@ -158,6 +195,8 @@ def listener_summary(commands):
         status="ok" if reason is None else "not_available",
         reason=reason,
         valid=reason is None,
+        publisher_status=publisher_status,
+        sim_reason=sim_reason,
         timebase="px4_hrt",
         instance=0,
         backwards=backwards,
@@ -180,6 +219,8 @@ def listener_summary(commands):
                 "ref_alt",
                 "xy_valid",
                 "z_valid",
+                "v_xy_valid",
+                "v_z_valid",
                 "xy_global",
                 "z_global",
             )
@@ -410,7 +451,7 @@ def probe(
         listener.append(exec_(PX4 + "-listener", TOPIC, "-i", "0", "-n", "1"))
         if i + 1 < samples and stop.wait(interval):
             break
-    report["listener"] = listener_summary(listener)
+    report["listener"] = listener_summary(listener, pinned_sitl=True)
     top = exec_(PX4 + "-uorb", "top", "-a", "-1", timeout=15)
     status = exec_(PX4 + "-uorb", "status")
 
@@ -434,7 +475,7 @@ def probe(
         != {k: identity[k] for k in ("container_id", "started_at", "image_id")}
         or _px4_pid(report["process_end"]) != identity["px4_host_pid"]
     ):
-        report["listener"].update(_missing("container_or_px4_boot_changed", valid=False))
+        report["listener"].update(_missing("container_or_px4_boot_changed", valid=False, publisher_status=None))
         return unavailable("container_or_px4_boot_changed")
     truth = report["listener"]
     return {**report, "status": truth["status"], "reason": truth["reason"], "valid": truth["valid"]}

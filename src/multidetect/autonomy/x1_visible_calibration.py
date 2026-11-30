@@ -1,8 +1,7 @@
 """X1 C1 scoped proof producers. ASSUMED_SIM，换真机必须实测.
 
 Only a trusted collector can supply readbacks and same-frame observations. Neither
-legacy MAVLink SOC nor the generated template is a runtime readback. The replay
-truth checker at the bottom is deliberately not part of the live adapter.
+legacy MAVLink SOC nor the generated template is a runtime readback. The truth residual is an evidence bound, independent of navigation.
 """
 from __future__ import annotations
 
@@ -10,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from hashlib import sha256
-from math import ceil, dist, floor, inf, isqrt
+from math import ceil, dist, floor, inf, isqrt, isfinite
 from typing import TYPE_CHECKING
 
 from .airframe_profile import AirframeProfile
@@ -31,6 +30,8 @@ DISCLAIMER = "ASSUMED_SIM，换真机必须实测"
 PRODUCER_ID = "x1-visible-c1-pr2a/v1"
 PX4_PIN = "83c4f4e580558816f0e398918f66358988004696"
 MAX_AGE_US = 500_000
+TRUTH_JOIN_US = 50_000
+PX4_TRUTH_IMAGE_ID = "sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d"
 _CAPACITY = Fraction("95.04")
 _MAX_COUNTER = 2**31 - 1
 _DATUM = "iowa-dem-local-NE/AMSL"
@@ -169,6 +170,7 @@ class VerifiedSITLScope:
     frame: FrameStamp
     wind_upper_mps: float | None = None
     position: PositionObservation | None = None
+    position_truth: PositionTruthPair | None = None
 
     def verified(self):
         cap, readback = self.capability, self.readback
@@ -225,9 +227,15 @@ def derive_visible_package_constants(
             return empty
         wind_ok = (type(scope.wind_upper_mps) in (int, float)
                    and 0 <= scope.wind_upper_mps <= profile.endurance.wind_margin_mps)
+        distance_error = assumed_sim_distance_error(scope.frame, scope.position) if wind_ok else None
+        truth = scope.position_truth
+        if distance_error is not None and type(truth) is PositionTruthPair and truth.observation == scope.position:
+            residual = position_truth_residual(truth)
+            if residual is not None and isfinite(residual):
+                distance_error = max(distance_error, residual)
         return VisiblePackageConstants(
             authorized_actions=frozenset({Action.RETURN, Action.LAND_NOW}),
-            distance_error_m=assumed_sim_distance_error(scope.frame, scope.position) if wind_ok else None,
+            distance_error_m=distance_error,
             max_ground_speed_mps=21 if wind_ok else None, battery_capacity_wh=float(_CAPACITY),
             basis=BASIS, scope="SITL-only",
         )
@@ -510,6 +518,7 @@ class VisibleFrameCapture:
     path: PathReadback | None = None
     flight: FlightReadback | None = None
     gaps: tuple[tuple[str, str], ...] = ()
+    position_truth_manifest: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,6 +542,11 @@ class VisibleFrameProof:
             "position_source_us": scope.position.source_us if scope.position else None,
             **({"position_truth_sha256": self.capture.path.position_truth_sha256}
                if self.capture.path and self.capture.path.position_truth_sha256 else {}),
+            **({"position_truth_sha256": scope.position_truth.truth_source_sha256,
+                "position_truth_status": scope.position_truth.publisher_status,
+                "position_truth_residual_m": position_truth_residual(scope.position_truth),
+                "position_truth_manifest": self.capture.position_truth_manifest}
+               if scope.position_truth is not None else {}),
             "battery_source_us": self.capture.raw_battery.source_us if self.capture.raw_battery else None,
             "battery_received_us": self.capture.raw_battery.received_us if self.capture.raw_battery else None,
             "identity": asdict(scope.readback), "site_bounds_sha256": cap.site_bounds_sha256,
@@ -548,7 +562,7 @@ class VisibleFrameProof:
 
 @dataclass(frozen=True, slots=True)
 class PositionTruthPair:
-    """Offline, already time-joined truth and estimator in the same DEM datum."""
+    """Time-joined truth and estimator in the same DEM datum."""
 
     observation: PositionObservation
     fix_ne_m: tuple[float, float]
@@ -559,15 +573,24 @@ class PositionTruthPair:
     seed: int
     truth_source_us: int | None = None  # HRT after clock alignment by the truth collector.
     truth_source_sha256: str | None = None
+    publisher_status: str | None = None
 
 
 def position_truth_residual(pair: PositionTruthPair):
     """Check the join before comparing the estimator with independent truth."""
     row = pair.observation
+    publisher_join = pair.publisher_status in ("publisher_flagged", "sim_publisher_unflagged")
+    if pair.publisher_status is not None and (
+            not publisher_join or row.frame.identity.image_id != PX4_TRUTH_IMAGE_ID
+            or row.frame.identity.transport != "isolated-sitl"
+            or row.frame.identity.px4_revision != PX4_PIN or not row.frame.identity.boot
+            or not row.frame.identity.session):
+        return None
+    join_limit = TRUTH_JOIN_US if publisher_join else MAX_AGE_US
     if (pair.truth_ne_m is None or pair.truth_datum != row.datum
             or not _digest(pair.truth_source_sha256)
             or type(pair.truth_source_us) is not int
-            or not 0 <= row.frame.hrt_us - pair.truth_source_us <= MAX_AGE_US
+            or not -(TRUTH_JOIN_US if publisher_join else 0) <= row.frame.hrt_us - pair.truth_source_us <= MAX_AGE_US
             or (row.fix_ne_m is not None and pair.fix_ne_m != row.fix_ne_m)):
         return None
     try:
@@ -576,7 +599,7 @@ def position_truth_residual(pair: PositionTruthPair):
         sync = _scalar(pair.sync_error_m)
         # Include the bound on motion between the two source timestamps.
         speed = _scalar(row.speed_upper_mps)
-        if sync < 0 or speed < 0 or abs(pair.truth_source_us - row.source_us) > MAX_AGE_US:
+        if sync < 0 or speed < 0 or abs(pair.truth_source_us - row.source_us) > join_limit:
             return None
         sync += speed * abs(pair.truth_source_us - row.source_us) / 1_000_000
         return _round_float(chord_upper_m((n, e), (tn, te)) + sync, inf)

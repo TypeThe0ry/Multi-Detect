@@ -850,6 +850,7 @@ def make_scenario(args, mission, steps, record):
                         capability, mission["visible_template_bytes"], PROFILE.read_bytes(),
                         terrain=mission["terrain"], revision=mission["scenario_revision"],
                         home=package.document["home"], pad=package.document["x1_live_evidence"]["landing_pad"],
+                        truth_seed=(assumptions.MC_BATTERY_SEED if mc_battery else None),
                     )
                 if provider is not None:
                     corridor_options.update(visible_provider=provider,
@@ -1015,6 +1016,8 @@ def _mc_visible_gaps(markers):
                  and (not path or (row.get("frame") or {}).get("frame_id") == path.get("frame_id"))), {})
     return {"reason": "oracle_abstained",
             "distance_error_m": diagnostics.get("distance_error_m", pr2a.get("distance_error_m")),
+            "position_truth_status": diagnostics.get("position_truth_status", pr2a.get("position_truth_status")),
+            "position_truth_sha256": diagnostics.get("position_truth_sha256", pr2a.get("position_truth_sha256")),
             "battery_interval_wh": facts.get("b"),
             "recovery_paths": {k: facts[k] for k in "cln" if k in facts} or None,
             "pad_contact": True if facts.get("n", [0])[-1] & 128 else None,

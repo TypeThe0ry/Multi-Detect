@@ -299,3 +299,49 @@ def test_publisher_observed_is_not_truth_admission():
     report = probe.listener_summary(rows)
     assert report["publisher_observed"] and not report["valid"]
     assert report["samples"][0]["reason"] == "position_or_global_validity_flag_false"
+
+
+def flight_sample(hrt, x, *, y=0.07763, z=-84.50604, vx=7.20392, ref_alt=318.63864):
+    # PR149 probe1 first sample (and rebased timestamps for provider tests).
+    return f"""TOPIC: {probe.TOPIC} instance 0 #1
+    timestamp: {hrt} (0.004000 seconds ago)
+    timestamp_sample: {hrt} (0 us before timestamp)
+    ref_timestamp: 3252000
+    ref_lat: 42.015000
+    ref_lon: -93.710000
+    ref_alt: {ref_alt}
+    x: {x}
+    y: {y}
+    z: {z}
+    vx: {vx}
+    vy: 0.01774
+    vz: -0.00792
+    xy_valid: False
+    z_valid: False
+    v_xy_valid: False
+    v_z_valid: False
+    xy_global: True
+    z_global: True
+    xy_reset_counter: 0
+    z_reset_counter: 0
+    vxy_reset_counter: 0
+    vz_reset_counter: 0
+    dist_bottom: nan
+    dist_bottom_valid: False
+"""
+
+
+def test_pinned_probe_admits_consistent_unflagged_publisher():
+    def read(text, start):
+        return {**cmd(text), "host_begin_monotonic_ns": start, "host_end_monotonic_ns": start + 100_000_000}
+
+    old = read(flight_sample(95_536_000, 120.79459), 1_000_000_000)
+    new = read(flight_sample(95_876_000, 123.24488, y=0.08366, z=-84.50869), 1_340_000_000)
+    assert not probe.listener_summary([old, new])["valid"]
+    result = probe.listener_summary([old, new], pinned_sitl=True)
+    assert result["valid"] and result["publisher_status"] == "sim_publisher_unflagged"
+    assert result["observed_sample_hz"] == pytest.approx(2.941176)
+    assert all(not sample["xy_valid"] and not sample["nan"] for sample in result["samples"])
+    broken = {**new, "stdout": new["stdout"].replace("123.24488", "133.24488")}
+    result = probe.listener_summary([old, broken], pinned_sitl=True)
+    assert not result["valid"] and result["sim_reason"] == "mc_truth_motion_inconsistent"

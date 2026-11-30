@@ -11,6 +11,8 @@ from multidetect.autonomy.serialization import canonical_sha256
 from multidetect.autonomy.x1_visible_calibration import (
     MAX_AGE_US,
     PX4_PIN,
+    PX4_TRUTH_IMAGE_ID,
+    TRUTH_JOIN_US,
     FrameStamp,
     PositionObservation,
     PositionTruthPair,
@@ -29,8 +31,15 @@ from multidetect.terrain_dem import LocalDemGrid
 
 DATUM = "iowa-dem-local-NE/AMSL"
 TOPIC = "vehicle_local_position_groundtruth"
-IMAGE_ID = "sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d"
-JOIN_US = 50_000
+IMAGE_ID = PX4_TRUTH_IMAGE_ID
+JOIN_US = TRUTH_JOIN_US
+SITE_REFERENCE = (42.015, -93.71, 318.23)  # Pinned Iowa world WGS84/AMSL.
+SIM_UNFLAGGED = "sim_publisher_unflagged"
+_FLAGGED = "publisher_flagged"
+_REFERENCE_HORIZONTAL_M = 1.0
+_REFERENCE_VERTICAL_M = 1.0
+_CONTINUITY_NOISE_M = 0.10
+_CONTINUITY_ACCEL_MPS2 = 4.0
 ROUND_TRIP_LIMIT_M = 0.05  # Consistency guard; measured transform error belongs in sync_error_m.
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _FLAGS = ("xy_valid", "z_valid", "xy_global", "z_global")
@@ -38,6 +47,11 @@ _COUNTERS = ("xy_reset_counter", "z_reset_counter")
 _TIMES = ("timestamp", "timestamp_sample", "ref_timestamp")
 _COORDS = ("x", "y", "z", "ref_lat", "ref_lon", "ref_alt")
 _FIELDS = frozenset((*_FLAGS, *_COUNTERS, *_TIMES, *_COORDS))
+_VELOCITY = ("vx", "vy", "vz")
+_VALIDITY = ("xy_valid", "z_valid", "v_xy_valid", "v_z_valid")
+_VELOCITY_COUNTERS = ("vxy_reset_counter", "vz_reset_counter")
+_PARSED = _FIELDS | set((*_VALIDITY, *_VELOCITY, *_VELOCITY_COUNTERS))
+_AGE = re.compile(r"(?m)^\s*timestamp: [0-9]+ \(([0-9]+\.[0-9]{6}) seconds ago\)\s*$")
 
 
 def parse_listener(text: str, *, require_header: bool = True) -> dict:
@@ -49,7 +63,7 @@ def parse_listener(text: str, *, require_header: bool = True) -> dict:
     fields = {}
     for line in lines:
         key, colon, raw = line.strip().partition(":")
-        if not colon or key not in _FIELDS:
+        if not colon or key not in _PARSED:
             continue
         if key in fields:
             raise ValueError(f"duplicate listener field: {key}")
@@ -57,12 +71,12 @@ def parse_listener(text: str, *, require_header: bool = True) -> dict:
         if match is None:
             raise ValueError(f"malformed listener field: {key}")
         value = match[1]
-        if key in _FLAGS:
+        if key in _FLAGS or key in _VALIDITY:
             flags = {"true": True, "false": False, "1": True, "0": False}
             if value.lower() not in flags:
                 raise ValueError(f"invalid listener flag: {key}")
             fields[key] = flags[value.lower()]
-        elif key in _TIMES or key in _COUNTERS:
+        elif key in _TIMES or key in _COUNTERS or key in _VELOCITY_COUNTERS:
             if not re.fullmatch(r"[0-9]{1,20}", value) or int(value) >= 2**64:
                 raise ValueError(f"invalid listener integer: {key}")
             fields[key] = int(value)
@@ -94,10 +108,11 @@ def _amsl(value):
     return _real(value) and -500 <= value <= 10_000
 
 
-def fields_valid(fields: dict) -> bool:
+def fields_valid(fields: dict, *, check_position_flags=True) -> bool:
     return (
         fields.keys() >= _FIELDS
-        and all(fields[k] is True for k in _FLAGS)
+        and fields["xy_global"] is fields["z_global"] is True
+        and (not check_position_flags or fields["xy_valid"] is fields["z_valid"] is True)
         and all(_positive_us(fields[k]) for k in _TIMES)
         and fields["ref_timestamp"] <= fields["timestamp_sample"] <= fields["timestamp"]
         and all(type(fields[k]) is int and 0 <= fields[k] <= 255 for k in _COUNTERS)
@@ -107,6 +122,73 @@ def fields_valid(fields: dict) -> bool:
         and _amsl(fields["ref_alt"])
         and _amsl(fields["ref_alt"] - fields["z"])
     )
+
+
+def listener_age_us(text):
+    """PX4 listener publication age, rounded up one µs for display precision."""
+    match = _AGE.search(_ANSI.sub("", text))
+    return None if match is None else int(match[1].replace(".", "")) + 1
+
+
+def _site_reference_matches(row, reference):
+    lat, lon, alt = reference
+    # Tight local WGS-84 upper scales (m/degree) for the pinned Iowa site.
+    dn = 112_000 * (row["ref_lat"] - lat)
+    de = 112_000 * (row["ref_lon"] - lon)
+    return (math.hypot(dn, de) <= _REFERENCE_HORIZONTAL_M
+            and abs(row["ref_alt"] - alt) <= _REFERENCE_VERTICAL_M)
+
+
+def sim_publisher_status(previous, current, *, reference=SITE_REFERENCE):
+    """Return (acceptance, rejection) for adjacent samples of the pinned publisher."""
+    rows = (previous, current)
+    if any(not fields_valid(row, check_position_flags=False)
+           or not all(type(row.get(k)) is bool for k in _VALIDITY)
+           or not all(_real(row.get(k)) for k in _VELOCITY)
+           or not all(type(row.get(k)) is int and 0 <= row[k] <= 255
+                      for k in _VELOCITY_COUNTERS) for row in rows):
+        return None, "mc_truth_invalid_fields"
+    for key in ("timestamp", "timestamp_sample"):
+        delta = current[key] - previous[key]
+        if delta <= 0:
+            return None, "mc_truth_hrt_not_increasing"
+        if delta > MAX_AGE_US:
+            return None, "mc_truth_stale"
+    generation = ("ref_lat", "ref_lon", "ref_alt", "ref_timestamp", *_COUNTERS, *_VELOCITY_COUNTERS)
+    if (any(previous[k] != current[k] for k in generation)
+            or not _site_reference_matches(current, reference)):
+        return None, "mc_truth_reference_or_reset_mismatch"
+    dt = (current["timestamp_sample"] - previous["timestamp_sample"]) / 1_000_000
+    tolerance = _CONTINUITY_NOISE_M + 0.5 * _CONTINUITY_ACCEL_MPS2 * dt**2
+    if (any(math.hypot(*(row[k] for k in _VELOCITY)) > 21 for row in rows)
+            or any(abs(current[p] - previous[p] - row[v] * dt) > tolerance
+                   for p, v in zip(("x", "y", "z"), _VELOCITY, strict=True) for row in rows)):
+        return None, "mc_truth_motion_inconsistent"
+    flagged = all(row[k] for row in rows for k in _VALIDITY)
+    return (_FLAGGED if flagged else SIM_UNFLAGGED), None
+
+
+@dataclass(frozen=True, slots=True)
+class LiveTruthSample:
+    row: dict
+    sha256: str
+    host_begin_us: int
+    host_end_us: int
+    oldest_host_us: int
+    frame_binding: tuple
+    px4_pid: str | None
+
+    @classmethod
+    def read(cls, text, begin_us, end_us, binding, *, px4_pid=None):
+        row = parse_listener(text)
+        age = listener_age_us(text)
+        if (age is None or not fields_valid(row, check_position_flags=False)
+                or not all(_real(row.get(k)) for k in _VELOCITY)):
+            raise ValueError("mc_truth_invalid_fields")
+        oldest_us = begin_us - age - (row["timestamp"] - row["timestamp_sample"])
+        if not 0 < oldest_us <= begin_us <= end_us or end_us - oldest_us > MAX_AGE_US:
+            raise ValueError("mc_truth_stale")
+        return cls(row, sha256(text.encode()).hexdigest(), begin_us, end_us, oldest_us, binding, px4_pid)
 
 
 def dem_to_wgs84(dem: LocalDemGrid, ne: tuple[float, float]) -> tuple[float, float] | None:
@@ -228,6 +310,7 @@ class TruthScope:
     seed: int
     source_hrt_verified: bool = False
     reference_verified: bool = False  # Includes world zero, yaw and AMSL semantics.
+    site_reference: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,7 +321,7 @@ class TruthEvidence:
     manifest: dict
 
 
-def _capture_fields(capture, expected):
+def _capture_fields(capture, expected, *, site_reference=None):
     if not isinstance(capture, TruthCapture):
         return None
     frame = capture.frame
@@ -262,7 +345,12 @@ def _capture_fields(capture, expected):
         return None
     row = parse_listener(capture.text)
     if (
-        not fields_valid(row)
+        not fields_valid(row, check_position_flags=site_reference is None)
+        or (site_reference is not None and (
+            (age := listener_age_us(capture.text)) is None
+            or frame.received_us - capture.host_begin_us + age
+            + row["timestamp"] - row["timestamp_sample"] > MAX_AGE_US
+        ))
         or frame.age(
             source_us=row["timestamp_sample"],
             received_us=capture.host_end_us,
@@ -363,7 +451,8 @@ def collect_position_truth(
             or position.speed_upper_mps < 0
         ):
             return None
-        old, row = _capture_fields(previous, expected), _capture_fields(current, expected)
+        old = _capture_fields(previous, expected, site_reference=scope.site_reference)
+        row = _capture_fields(current, expected, site_reference=scope.site_reference)
         if (
             old is None
             or row is None
@@ -375,6 +464,13 @@ def collect_position_truth(
             or abs(row["timestamp_sample"] - position.source_us) > JOIN_US
         ):
             return None
+        status = _FLAGGED
+        if scope.site_reference is not None:
+            if scope.site_reference != SITE_REFERENCE:
+                return None
+            status, _ = sim_publisher_status(old, row, reference=scope.site_reference)
+            if status is None:
+                return None
         point = ned_to_dem(
             dem,
             tuple(row[k] for k in ("x", "y", "z")),
@@ -388,6 +484,7 @@ def collect_position_truth(
         manifest = {
             "schema": "x1-position-truth/v1",
             "basis": "ASSUMED_SIM",
+            "publisher_status": status,
             "datum": DATUM,
             "scope": asdict(scope),
             "projection": "wgs84_forward_from_ned/LocalDemGrid.local_from_wgs84",
@@ -420,6 +517,7 @@ def collect_position_truth(
             scope.seed,
             row["timestamp_sample"],
             canonical_sha256(manifest),
+            status,
         )
         residual = _chord_residual(pair)
         if not _real(residual) or not 0 <= residual <= position.fix_and_sync_bound_m:
@@ -427,6 +525,72 @@ def collect_position_truth(
         return TruthEvidence(pair, residual, point, manifest)
     except (AttributeError, TypeError, ValueError, KeyError, OverflowError):
         return None
+
+
+def live_position_truth(position, path, previous, current, *, dem, seed):
+    """Join the latest background pair to an unchanged estimate and path."""
+    frame = position.frame
+    identity = frame.identity
+    binding = (identity, frame.parameter_generation, frame.parameter_sha256, frame.fault_generation)
+    if (identity.image_id != IMAGE_ID or identity.px4_revision != PX4_PIN
+            or identity.transport != "isolated-sitl" or not identity.boot or not identity.session
+            or previous.frame_binding != binding or current.frame_binding != binding
+            or not current.px4_pid or previous.px4_pid != current.px4_pid):
+        return None, "mc_truth_scope_mismatch"
+    if (path.frame != frame or (path.source_us, path.received_us, path.timebase)
+            != (position.source_us, position.received_us, position.timebase)
+            or position.datum != DATUM or position.fix_ne_m != path.point_ne_amsl[:2]
+            or position.same_estimator_and_reference is not True or position.reset is not False
+            or type(position.gps_fix_type) is not int or position.gps_fix_type < 3
+            or not _vectors(position.fix_ne_m, 2) or not _sha(path.source_sha256)
+            or not _sha(dem.source_sha256)
+            or not _site_reference_matches(dict(ref_lat=dem.origin_latitude_deg,
+                                                ref_lon=dem.origin_longitude_deg,
+                                                ref_alt=dem.origin_elevation_m), SITE_REFERENCE)):
+        return None, "mc_truth_scope_mismatch"
+    if (not 0 <= current.host_begin_us - previous.host_end_us <= MAX_AGE_US
+            or not 0 < current.host_end_us - previous.host_end_us <= MAX_AGE_US
+            or not 0 <= frame.received_us - current.host_end_us
+            or frame.received_us - current.oldest_host_us > MAX_AGE_US):
+        return None, "mc_truth_stale"
+    status, reason = sim_publisher_status(previous.row, current.row)
+    if reason is not None:
+        return None, reason
+    row = current.row
+    if (frame.age(source_us=position.source_us, received_us=position.received_us,
+                  timebase=position.timebase) is None
+            or not -JOIN_US <= frame.hrt_us - row["timestamp"] <= MAX_AGE_US
+            or abs(row["timestamp_sample"] - position.source_us) > JOIN_US):
+        return None, "mc_position_truth_join_invalid"
+    point = ned_to_dem(dem, tuple(row[k] for k in ("x", "y", "z")), ref_lat=row["ref_lat"],
+                       ref_lon=row["ref_lon"], ref_alt=row["ref_alt"], altitude_datum="AMSL")
+    if point is None:
+        return None, "mc_truth_projection_invalid"
+    # Covers site reference tolerance and horizontal projection/round-trip allowance.
+    sync_error_m = 1.0 + ROUND_TRIP_LIMIT_M
+    manifest = {
+        "schema": "x1-position-truth/v2", "basis": "ASSUMED_SIM", "publisher_status": status,
+        "datum": DATUM, "site_reference_wgs84_amsl": SITE_REFERENCE,
+        "reference_tolerance_m": [_REFERENCE_HORIZONTAL_M, _REFERENCE_VERTICAL_M],
+        "continuity_noise_m": _CONTINUITY_NOISE_M, "continuity_accel_mps2": _CONTINUITY_ACCEL_MPS2,
+        "host_max_age_us": MAX_AGE_US, "join_max_us": JOIN_US, "seed": seed,
+        "sync_error_m": sync_error_m, "dem_sha256": dem.source_sha256,
+        "estimate": asdict(position), "path_sha256": path.source_sha256,
+        "previous": _live_sample_manifest(previous), "current": _live_sample_manifest(current),
+        "truth_ne_amsl": point,
+    }
+    pair = PositionTruthPair(position, position.fix_ne_m, point[:2], sync_error_m, DATUM,
+                             "mc", seed, row["timestamp_sample"], canonical_sha256(manifest), status)
+    residual = _chord_residual(pair)
+    if residual is None:
+        return None, "mc_position_truth_join_invalid"
+    return TruthEvidence(pair, residual, point, manifest), None
+
+
+def _live_sample_manifest(sample):
+    return {"raw_sha256": sample.sha256, "fields": sample.row,
+            "host_begin_us": sample.host_begin_us, "received_us": sample.host_end_us,
+            "oldest_host_us": sample.oldest_host_us, "px4_host_pid": sample.px4_pid}
 
 
 def position_truth_residual(
