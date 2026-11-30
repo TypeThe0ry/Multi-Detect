@@ -992,6 +992,11 @@ def _mc_visible_gaps(markers):
     key = [request["request_id"], request["event_id"], state["mission_id"], state["revision"]]
     digest = request["remaining_plan_sha256"]
     before = markers[:i]
+    # Diagnostics bind even when v2 suppresses the source plan digest.
+    ticket_sha = canonical_sha256({k: v for k, v in request.items() if k != "scenario_observation"})
+    diagnostics = next((row for row in reversed(before)
+                        if row.get("message_type") == "scenario_decision_evidence_gaps"
+                        and row.get("request_sha256") == ticket_sha), {})
     # PR2b binds the source key to the projected digest. Do not join on ID alone.
     path = next((row for row in reversed(before) if row.get("message_type") == "scenario_visible_pr2b"
                  and list((row.get("request_key") or ())[:4]) == key
@@ -1001,12 +1006,15 @@ def _mc_visible_gaps(markers):
     pr2a = next((row for row in reversed(before) if row.get("message_type") == "scenario_visible_pr2a"
                  and list(row.get("request_key") or ()) == source_key
                  and (not path or (row.get("frame") or {}).get("frame_id") == path.get("frame_id"))), {})
-    return {"reason": "oracle_abstained", "distance_error_m": pr2a.get("distance_error_m"),
+    return {"reason": "oracle_abstained",
+            "distance_error_m": diagnostics.get("distance_error_m", pr2a.get("distance_error_m")),
             "battery_interval_wh": facts.get("b"),
             "recovery_paths": {k: facts[k] for k in "cln" if k in facts} or None,
             "pad_contact": True if facts.get("n", [0])[-1] & 128 else None,
             "hard_clock": facts.get("h"), "uncontrolled_flight": facts.get("u"),
-            "battery_reason": pr2a.get("battery_reason")}
+            "battery_reason": diagnostics.get("battery_reason", pr2a.get("battery_reason")),
+            **({"omissions": diagnostics["omissions"], "producer_gaps": diagnostics["producer_gaps"]}
+               if diagnostics else {})}
 
 def finish_flight(episode, steps, record):
     from scripts.smoke_airframe_flight import _jsonl, _mav_value

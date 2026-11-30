@@ -388,10 +388,19 @@ class SitlVisibleProvider:
             params, sample, resets = self.parameters, self.sample, self.reset_state
             if params is None:
                 return None
+            # The streams interleave; a current global fix can be newer than
+            # LOCAL_POSITION_NED by one PX4 tick. Include that source in the MC
+            # evidence frame only. Keep the watchdog on the collector clock.
+            frame_hrt = boot_ms * 1000
+            if self.mc_battery and point is not None:
+                global_row, _ = _mav(state, "GLOBAL_POSITION_INT", self.peer, now_ns)
+                global_hrt = _time_us(global_row, "time_boot_ms", 1000)
+                if global_hrt is not None and 0 < global_hrt - frame_hrt <= MAX_AGE_US:
+                    frame_hrt = global_hrt
             stamp = FrameStamp(
                 self.identity,
                 str(now_ns),
-                boot_ms * 1000,
+                frame_hrt,
                 now_ns // 1000,
                 params.generation,
                 params.parameter_sha256,
@@ -399,21 +408,34 @@ class SitlVisibleProvider:
             )
             hb, _ = _mav(state, "HEARTBEAT", self.peer, now_ns, max_age_us=1_500_000)
             battery = self._battery(state, now_ns, stamp, hb, sample)
-            position, path = self._position(state, now_ns, stamp, point, hb, resets)
-        if self.mc_battery and path is not None and self._mc_bounds_readback is not None:
-            try:
-                truth, envelope, descent = self._mc_bounds_readback(position, path)
-            except _READ_ERRORS:
-                truth = envelope = descent = None
-            if type(truth) is PositionTruthPair and truth.observation == position:
-                residual = position_truth_residual(truth)
-                if residual is not None and residual > position.fix_and_sync_bound_m:
-                    position = path = None
-                elif residual is not None and assumed_sim_distance_error(stamp, position) is not None:
-                    position = replace(position, fix_and_sync_bound_m=residual)
-                    path = replace(path, position_truth_sha256=truth.truth_source_sha256,
-                                   mc_recovery=envelope if type(envelope) is MCRecoveryEnvelope else None,
-                                   mc_descent=descent if type(descent) is MCImmediateDescentEnvelope else None)
+            position, path, position_gaps = self._position(state, now_ns, stamp, point, hb, resets)
+        gaps = list(position_gaps)
+        if self.mc_battery and path is not None:
+            truth = envelope = descent = None
+            if self._mc_bounds_readback is not None:
+                try:
+                    truth, envelope, descent = self._mc_bounds_readback(position, path)
+                except _READ_ERRORS:
+                    gaps.append(("position_truth", "mc_bounds_readback_failed"))
+            else:
+                gaps.append(("position_truth", "mc_bounds_readback_unwired"))
+            residual = (position_truth_residual(truth)
+                        if type(truth) is PositionTruthPair and truth.observation == position else None)
+            if residual is None:
+                gaps.append(("position_truth", "mc_position_truth_missing" if truth is None
+                             else "mc_position_truth_join_invalid"))
+            elif residual > position.fix_and_sync_bound_m:
+                gaps.append(("position_truth", "mc_position_truth_residual_exceeds_bound"))
+                position = path = None
+            elif assumed_sim_distance_error(stamp, position) is not None:
+                position = replace(position, fix_and_sync_bound_m=residual)
+                path = replace(path, position_truth_sha256=truth.truth_source_sha256,
+                               mc_recovery=envelope if type(envelope) is MCRecoveryEnvelope else None,
+                               mc_descent=descent if type(descent) is MCImmediateDescentEnvelope else None)
+            if type(envelope) is not MCRecoveryEnvelope:
+                gaps.append(("mc_recovery", "mc_phase_envelope_missing"))
+            if type(descent) is not MCImmediateDescentEnvelope:
+                gaps.append(("mc_descent", "mc_descent_power_missing"))
         scope = VerifiedSITLScope(
             self.cap,
             self.template,
@@ -455,7 +477,10 @@ class SitlVisibleProvider:
             )
         # No propulsion-cutoff/terminal loss readback in this pin. PR2c must not
         # infer u from low charge, or from the Gazebo motor power upper bound.
-        return VisibleFrameCapture(scope, battery, clock=clock, path=path), self.producer
+        if clock is None:
+            gaps.append(("h", "heartbeat_unavailable" if hb is None else "watchdog_unverified"))
+        return VisibleFrameCapture(scope, battery, clock=clock, path=path,
+                                   gaps=tuple(gaps)), self.producer
 
     def _battery(self, state, now_ns, stamp, hb, sample):
         mode = hb.get("base_mode") if hb else None
@@ -544,27 +569,31 @@ class SitlVisibleProvider:
         gps = _time_us(fix, "time_usec")
         source = _time_us(global_row, "time_boot_ms", 1000)
         local_source = _time_us(local, "time_boot_ms", 1000)
-        if (
-            point is None
-            or resets is None
-            or not fix
-            or type(fix.get("fix_type")) is not int
-            or fix["fix_type"] < 3
-            or None in (gps, source, local_source)
-            or max(source, gps, local_source) - min(source, gps, local_source) > MAX_AGE_US
-            or not 0 <= source - resets[3] - MAX_AGE_US
-            or stamp.age(
-                source_us=resets[0], received_us=resets[1] // 1000, timebase=stamp.timebase
-            )
-            is None
-        ):
-            return None, None
-        for source_us, received_us in ((source, pos_us), (gps, fix_us), (local_source, local_us)):
-            if (
-                stamp.age(source_us=source_us, received_us=received_us, timebase=stamp.timebase)
-                is None
-            ):
-                return None, None
+        gaps = []
+        if point is None:
+            gaps.append(("position", "collector_position_missing"))
+        if not fix or type(fix.get("fix_type")) is not int or fix["fix_type"] < 3:
+            gaps.append(("position", "fresh_peer_3d_gps_missing"))
+        if any(t is None for t in (gps, source, local_source)):
+            for name, source_us in (("gps", gps), ("global", source), ("local", local_source)):
+                if source_us is None:
+                    gaps.append(("position", f"{name}_source_time_missing_or_invalid"))
+        else:
+            if max(source, gps, local_source) - min(source, gps, local_source) > MAX_AGE_US:
+                gaps.append(("position", "position_source_skew_exceeded"))
+            for name, source_us, received_us in (("global", source, pos_us), ("gps", gps, fix_us),
+                                                  ("local", local_source, local_us)):
+                if stamp.age(source_us=source_us, received_us=received_us, timebase=stamp.timebase) is None:
+                    gaps.append(("position", f"{name}_outside_frame_age"))
+        if resets is None:
+            gaps.append(("position", "reset_counter_readback_missing"))
+        else:
+            if source is not None and source - resets[3] < MAX_AGE_US:
+                gaps.append(("position", "position_reset_guard_window"))
+            if stamp.age(source_us=resets[0], received_us=resets[1] // 1000, timebase=stamp.timebase) is None:
+                gaps.append(("position", "reset_counter_outside_frame_age"))
+        if gaps:
+            return None, None, tuple(gaps)
         # PR2a's fixed horizontal ASSUMED_SIM envelope, not MAVLink h_acc sigma.
         position = PositionObservation(
             stamp,
@@ -586,7 +615,8 @@ class SitlVisibleProvider:
         mode = px4_mode(hb.get("custom_mode")) if hb else None
         v = tuple(local.get(k) for k in ("vx", "vy", "vz"))
         if mode is None or not all(type(x) in (float, int) and math.isfinite(x) for x in v):
-            return position, None
+            return position, None, (("paths", "mode_readback_missing" if mode is None
+                                     else "local_velocity_invalid"),)
         duration = max(stamp.hrt_us - local_source, stamp.received_us - local_us) / 1_000_000
         speed = math.hypot(*v) + 2.0 * duration
         # MC envelope uses the scoped GNSS/DEM datum, with a 2 m vertical fix
@@ -617,7 +647,7 @@ class SitlVisibleProvider:
             native_parameters=native,
             verified_native_actions=frozenset(actions),
         )
-        return position, path
+        return position, path, ()
 
     def _home(self, home, global_row):
         if not home:

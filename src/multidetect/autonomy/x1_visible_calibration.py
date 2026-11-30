@@ -509,6 +509,7 @@ class VisibleFrameCapture:
     clock: ClockReadback | None = None
     path: PathReadback | None = None
     flight: FlightReadback | None = None
+    gaps: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

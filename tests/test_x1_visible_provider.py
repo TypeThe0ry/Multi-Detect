@@ -473,3 +473,136 @@ def test_listener_admits_single_instance_shape_only():
     ) == {"timestamp": "123", "voltage_v": "14.706"}
     with pytest.raises(ValueError, match="duplicate"):
         adapter._listener("timestamp: 1\ntimestamp: 2", {"timestamp"})
+
+
+def test_control_and_omission_reasons_are_out_of_band(scene):
+    _, live, provider, loop, _ = scene
+    provider._mc_bounds_readback = None
+    frame, *_ = snapshot(scene, near=False, fault=True, voltage=14.706)
+    request, proof, preview = render(scene, frame)
+    reasons = loop._visible_evidence_gaps(request, frame, proof, preview)
+    assert request['recovery']['f'] & 2
+    assert request['recovery']['l'][0][3:5] == [None, None]
+    assert ('position_truth', 'mc_bounds_readback_unwired') in reasons['producer_gaps']
+    assert ('mc_recovery', 'mc_phase_envelope_missing') in reasons['producer_gaps']
+    assert 'mc_contact_position_truth_unproven' in reasons['omissions']['n']
+    assert reasons['omissions']['u'] == ['no_registered_propulsion_cutoff_or_loss_envelope']
+    assert 'omissions' not in request and 'producer_gaps' not in request['recovery']
+
+    blocked = live.preview_visible_ticket(
+        replace(frame, position_ok=None, px4_failsafe=True), {**request, 'native_owner': 'return'},
+        custom_mode=None, lifecycle=None, route_owner='return', native_available=True,
+        plan_digest=loop.plan_digest,
+    )
+    blocked_request = {**request, 'recovery': {'f': 0, 'b': request['recovery']['b']}}
+    reasons = loop._visible_evidence_gaps(blocked_request, frame, proof, blocked)
+    assert set(reasons['omissions']['f_control']) == {
+        'route_writer_claimed', 'native_owner_claimed', 'control_position_unverified',
+        'failsafe_active_or_unknown', 'mode_or_lifecycle_unverified', 'control_gate_unverified',
+    }
+    log = {'message_type': 'scenario_decision_evidence_gaps', 'request_sha256': canonical_sha256(blocked_request),
+           **reasons}
+    marker = {'message_type': 'scenario_decision_request', 'request': blocked_request}
+    decoy = {**log, 'request_sha256': '0' * 64, 'distance_error_m': 5}
+    report = demo._mc_visible_gaps([log, decoy, marker])
+    assert report['omissions'] == reasons['omissions']
+    assert report['distance_error_m'] == proof.constants.distance_error_m
+
+
+@pytest.mark.parametrize('offset_ms, expected_reason', [
+    (8, None), (501, 'global_outside_frame_age'),
+])
+def test_global_clock_advance_requires_same_snapshot_window(scene, offset_ms, expected_reason):
+    scenario, _, _, _, _ = scene
+    point, _, state, boot = snapshot(scene)
+    state.messages['GLOBAL_POSITION_INT']['time_boot_ms'] = boot + offset_ms
+    proof = scenario.motion_evidence.capture_visible_proof(
+        state=state, now_ns=point.frame_id, boot_ms=boot, point=point.position_ne_amsl,
+        global_boot_ms=boot + offset_ms, index=0,
+    )
+    if expected_reason is None:
+        assert proof.capture.scope.frame.hrt_us == (boot + offset_ms) * 1000
+        assert proof.capture.scope.position is not None
+    else:
+        assert proof.capture.scope.frame.hrt_us == boot * 1000
+        assert proof.capture.scope.position is None
+        assert ('position', expected_reason) in proof.capture.gaps
+
+
+@pytest.mark.parametrize("cpu_proofs", [False, True], ids=["no-truth-phase", "cpu-truth-phase"])
+def test_w2h_recorded_snapshot_cross_stream_hrt(scene, cpu_proofs):
+    """Replay input rows at the exact decision frame. The CPU proof source is synthetic."""
+    import os
+    from pathlib import Path
+
+    root = os.environ.get('MULTIDETECT_X1_W2H_REPLAY')
+    if not root:
+        pytest.skip('provide the read-only w2h attempt-01 via MULTIDETECT_X1_W2H_REPLAY')
+    attempt = Path(root)
+    decisions = [json.loads(line) for line in (attempt / 'decisions.jsonl').read_text().splitlines()]
+    archived = next(row['request'] for row in decisions if row['kind'] == 'request_opened')
+    source = next(row for row in decisions if row['kind'] == 'wire_v2_source')
+    assert canonical_sha256(archived) == source['request_sha256']
+    assert archived['recovery'] == {'b': [16.1, 16.3], 'f': 0, 'h': [], 'p': [874, 875], 'q': [19.6, 120]}
+    assert select_v2(archived).key is None
+    ns = source['frame_id']
+    names = {'HEARTBEAT', 'EXTENDED_SYS_STATE', 'GPS_RAW_INT', 'GLOBAL_POSITION_INT',
+             'LOCAL_POSITION_NED', 'BATTERY_STATUS', 'HOME_POSITION'}
+    rows, received, archived_stamp = {}, {}, None
+    with next(attempt.glob('flight/flight/episodes/*/mavlink.jsonl')).open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            kind, time_ns = row['message_type'], row['receive_monotonic_ns']
+            if kind == 'scenario_visible_pr2a' and row['frame']['frame_id'] == str(ns):
+                archived_stamp = row['frame']
+            if kind in names and time_ns <= ns and (row.get('_source_system'), row.get('_source_component')) == (1, 1):
+                rows[kind], received[kind] = row, time_ns
+    assert rows.keys() == names and archived_stamp is not None
+    boot = archived_stamp['hrt_us'] // 1000
+    assert rows['GLOBAL_POSITION_INT']['time_boot_ms'] - boot == 8
+    assert rows['LOCAL_POSITION_NED']['time_boot_ms'] == boot
+    state = MavlinkState(messages=rows, received_monotonic_ns=received,
+                         vehicle_time_boot_ms=rows['GLOBAL_POSITION_INT']['time_boot_ms'],
+                         received_vehicle_ms={'BATTERY_STATUS': boot - 20})
+    scenario, live, provider, loop, params = scene
+    with scenario.transport.visible_battery_change():
+        params.update(SIM_BAT_DRAIN=1, SIM_BAT_MIN_PCT=17)
+    # The archived log lacks this off-wire uORB reset-counter poll. Use an
+    # explicitly synthetic, stable reset counter and matching battery samples.
+    provider.reset_state = (boot * 1000 - 12_000, ns - 10_000_000, (0,) * 4, boot * 1000 - 2_000_000)
+    volts = rows['BATTERY_STATUS']['voltages'][0] / 1000
+    for lag in (25, 15):
+        provider._store_battery(provider.parameters, (boot - lag) * 1000,
+                                ns - lag * 1_000_000, ns - (lag - 2) * 1_000_000, volts)
+
+    def replay():
+        point, energy, remain, inputs = scenario._motion_data(0, boot, state, now_ns=ns, include_mission_first=True)
+        frame = MissionFirstFrame(
+            frame_id=ns, t_ms=ns // 1_000_000, mission_id=loop.mission_id, revision=1, event_id=1,
+            px4_failsafe=False, armed_in_air=True, vtol_state='mc', agl_m=84, airspeed_mps=0,
+            position_ok=scenario._position_ok(rows, state=state, now_ns=ns), hold_sites={}, position_ne_amsl=point,
+            active_motion_index=0, remaining_energy_wh=energy, remaining_time_s=remain, mission_first_inputs=inputs,
+        )
+        return render(scene, frame)
+
+    provider._mc_bounds_readback = None
+    if cpu_proofs:
+        provider._mc_bounds_readback = lambda pos, path: (
+            fixture_truth(pos), cpu_envelope(path.frame, path.point_ne_amsl, live.pad.point), None,
+        )
+    replayed, proof, preview = replay()
+    print('W2H_ARCHIVED', archived['recovery'])
+    print('W2H_REPLAY_WITH_CPU_TRUTH_PHASE' if cpu_proofs else 'W2H_REPLAY_WITHOUT_TRUTH_PHASE',
+          replayed['recovery'])
+    print('W2H_SCOPED_HRT', proof.capture.scope.frame.hrt_us)
+    print('W2H_DISTANCE_ERROR_M', proof.constants.distance_error_m)
+    assert proof.constants.distance_error_m == 20.5
+    assert replayed['recovery']['f'] & 2
+    assert 'n' not in replayed['recovery'] and 'u' not in replayed['recovery']
+    assert select_v2(replayed).key is None
+    row = replayed['recovery']['l'][0]
+    if cpu_proofs:
+        assert 250 < row[2] < 500 and row[4] < 16.1
+        assert preview.paths[0].bounds_sha256 == 'b' * 64
+    else:
+        assert row[3:5] == [None, None]
