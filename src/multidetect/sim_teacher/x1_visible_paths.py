@@ -16,6 +16,8 @@ from multidetect.autonomy.x1_visible_flight import FlightPreview, preview_flight
 from multidetect.autonomy.x1_visible_recovery import (
     AlternateLandingPreview,
     JMask,
+    MCImmediateDescentEnvelope,
+    MCRecoveryEnvelope,
     PathPreview,
     PathReadback,
     PrimitivePreview,
@@ -177,7 +179,7 @@ def _overbound_leg(leg, ne, z):
 
 def _bound_path(
     live, decision, frame, sweep, errors, constants, primitive, *,
-    terminal=False, executable=False, retask_anchors=None,
+    terminal=False, executable=False, retask_anchors=None, scope=None, readback=None,
 ):
     if sweep is None:
         return None
@@ -242,8 +244,35 @@ def _bound_path(
     vmax = _scalar(constants.max_ground_speed_mps)
     seconds = sum(Fraction(leg.duration_s) for leg in legs)
     d_hi = seconds * vmax  # Includes transients, turns, waits and touchdown drift.
+    required_wh = None if live.mc_battery else live.builder._required_energy(legs, exact=True)
+    bounds_sha256 = None
+    if live.mc_battery:
+        # The legacy 750 W template is not a measured pack-side cap for this fault.
+        envelope = readback.mc_recovery if readback is not None else None
+        descent = readback.mc_descent if readback is not None else None
+        if (decision.action == "return" and type(envelope) is MCRecoveryEnvelope and scope is not None
+                and _digest(readback.position_truth_sha256)):
+            tightened = envelope.bounds(
+                frame=scope.frame, entry=frame.position_ne_amsl, home=live.pad.point,
+                error=_scalar(constants.distance_error_m), altitude_error=vertical,
+                speed=_scalar(readback.ground_speed_upper_mps), wind=scope.wind_upper_mps,
+                ground_speed_cap=vmax,
+            )
+            if tightened is not None:
+                d_hi, seconds, required_wh = tightened
+                bounds_sha256 = envelope.certification_sha256
+        elif (decision.action == "land-now" and type(descent) is MCImmediateDescentEnvelope
+              and scope is not None and descent.frame == scope.frame and descent.basis == BASIS
+              and descent.entry_ne_amsl == frame.position_ne_amsl and _digest(descent.source_sha256)):
+            try:
+                peak = _scalar(descent.pack_power_upper_w)
+                if peak > 0:
+                    required_wh = peak * seconds / 3600
+                    bounds_sha256 = descent.source_sha256
+            except ValueError:
+                pass
     time = quantize(displacement / vmax, seconds)
-    energy = quantize(0, live.builder._required_energy(legs, exact=True), scale=10, max_units=9999)
+    energy = (None, None) if required_wh is None else quantize(0, required_wh, scale=10, max_units=9999)
     distance = quantize(displacement, d_hi) if decision.action == "return" else None
     if time is None or energy is None or (decision.action == "return" and distance is None):
         return None
@@ -264,7 +293,7 @@ def _bound_path(
             if leg.vertex_turn_deg > 1e-6
         )
     return PathPreview(
-        decision.action, (*energy, *time, int(mask)), legs, turn_boxes, primitive, distance
+        decision.action, (*energy, *time, int(mask)), legs, turn_boxes, primitive, distance, bounds_sha256
     )
 
 
@@ -497,6 +526,7 @@ def ticket_preview(
                 elif (
                     live.pad.point[2] < start[2] - vertical
                     and start[2] + vertical <= landing_ceiling
+                    and (not mc_battery or _digest(readback.position_truth_sha256))
                 ):
                     sweep = _native_sweep(live, decision, use_frame, bound)
                     executable = (
@@ -526,16 +556,24 @@ def ticket_preview(
                 primitive,
                 terminal=terminal,
                 executable=executable,
+                scope=scope,
+                readback=readback,
             )
             if sweep is not None
             else None
         )
         if proof is not None:
             paths.append(proof)
+            if mc_battery and action == "return" and proof.bounds_sha256 is None:
+                gaps.append((action, "mc_position_truth_or_phase_bounds_unproven"))
             if action == "return" and not (proof.j[-1] & JMask.ACTION_EXECUTABLE):
                 gaps.append((action, "native_dispatch_gate_or_clearance_unproven"))
             if action == "land-now" and not (proof.j[-1] & JMask.IMMEDIATE):
                 gaps.append((action, "immediate_contact_or_clearance_unproven"))
+            elif mc_battery and action == "land-now" and proof.bounds_sha256 is None:
+                gaps.append((action, "mc_descent_power_unproven"))
+        elif mc_battery and action == "land-now" and not _digest(readback.position_truth_sha256):
+            gaps.append((action, "mc_contact_position_truth_unproven"))
         else:
             gaps.append((action, "phase_entry_installation_or_native_envelope_unproven"))
     native_route_sha = None

@@ -2,17 +2,20 @@
 """CPU vectors using the real sealed MC demo entry, no SITL or model process."""
 
 import json
+from dataclasses import replace
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
 from test_x1_mission_first_mc_battery import WIRE, inputs  # noqa: F401
 
 from multidetect.autonomy.serialization import canonical_sha256
-from multidetect.autonomy.x1_mission_first import Action, HardClockStatus, Quality
+from multidetect.autonomy.x1_mission_first import Action, Code, HardClockStatus, Quality, Reachability
 from multidetect.autonomy.x1_motion_proof import MissionFirstFrame
 from multidetect.autonomy.x1_request_wire import parse_x1_request, render_x1_request
-from multidetect.autonomy.x1_visible_calibration import PX4_PIN, SitlIdentity
-from multidetect.autonomy.x1_visible_evidence import evidence_from_request
+from multidetect.autonomy.x1_visible_calibration import PX4_PIN, PositionTruthPair, SitlIdentity
+from multidetect.autonomy.x1_visible_evidence import evidence_from_request, select_v2
+from multidetect.autonomy.x1_visible_recovery import MCImmediateDescentEnvelope, MCRecoveryEnvelope, quantize
 from multidetect.sim_teacher import x1_visible_provider as adapter
 from multidetect.sim_teacher.streams import MavlinkState
 from scripts import run_x1_autonomy_demo as demo
@@ -74,6 +77,8 @@ def scene(inputs, monkeypatch):
         scenario.target_peer, scenario.record = (1, 1), lambda _: None
         scenario.prepare()
         assert provider.producer is not None and provider.still_air
+        provider._mc_bounds_readback = lambda pos, path: (
+            fixture_truth(pos), None, MCImmediateDescentEnvelope(path.frame, "c" * 64, path.point_ne_amsl, 330))
         loop = scenario.make_decision(None, lambda _: None, "cpu", (1, 1))
         seen.append((scenario, live, provider, loop, params))
         raise RuntimeError("CPU fixture, no simulator started")
@@ -83,6 +88,11 @@ def scene(inputs, monkeypatch):
     yield seen[0]
     seen[0][2].close()
     seen[0][3].close()
+
+
+def fixture_truth(pos):
+    return PositionTruthPair(pos, pos.fix_ne_m, pos.fix_ne_m, 0, pos.datum, "mc", 91000,
+                             truth_source_us=pos.source_us, truth_source_sha256="a" * 64)
 
 
 def snapshot(scene, *, offset=0, near=True, voltage=16.15, fault=False, omit=(), edits=None):
@@ -259,11 +269,13 @@ def test_low_voltage_is_narrow_but_does_not_make_a_path_reachable(scene):
     print("LOW_WIRE:", json.dumps(req["recovery"], sort_keys=True))
     assert {"b", "h", "l", "n"} <= req["recovery"].keys()
     assert parity.policy(req) is None
+    assert req["recovery"]["l"][0][3:5] == [None, None]
     report = demo._mc_visible_gaps(
         [
             dict(
                 message_type="scenario_visible_pr2a",
-                request_key=[req["request_id"]],
+                request_key=[req["request_id"], req["event_id"], req["state"]["mission_id"],
+                             req["state"]["revision"], req["remaining_plan_sha256"]],
                 distance_error_m=20.5,
                 battery_reason=proof.battery_proof.reason,
             ),
@@ -271,7 +283,116 @@ def test_low_voltage_is_narrow_but_does_not_make_a_path_reachable(scene):
         ]
     )
     assert report["battery_interval_wh"] == [16.1, 16.3] and report["pad_contact"] is True
+    assert report["distance_error_m"] == 20.5
     assert report["uncontrolled_flight"] is None and report["reason"] == "oracle_abstained"
+
+
+def cpu_envelope(frame, entry, home):
+    # Arithmetic fixture only; deliberately not used as a flight calibration.
+    return MCRecoveryEnvelope(frame, "b" * 64, entry, home, 25, 3, 2, 0,
+                              5, 2, 4.5, 5, 85, 0.5, 380, 340, 290)
+
+
+def test_tight_native_bounds_require_truth_and_dynamics(scene):
+    _, live, provider, _, _ = scene
+    # Match the existing PR2a frame uncertainty to keep the archived distance lower bound.
+    provider._mc_bounds_readback = lambda pos, p: (
+        replace(fixture_truth(pos), sync_error_m=8), cpu_envelope(p.frame, p.point_ne_amsl, live.pad.point), None)
+    frame, *_ = snapshot(scene, near=False, fault=True, voltage=14.706,
+                          edits={"GLOBAL_POSITION_INT": {"lat": 420178763}})
+    req, _, preview = render(scene, frame)
+    row = req["recovery"]["l"][0]
+    assert 250 < row[1] < row[2] < 500 and row[4] < 16.1 and row[-1] == 15
+    assert preview.paths[0].bounds_sha256 == "b" * 64
+    assert "n" not in req["recovery"] and "u" not in req["recovery"]
+    assert select_v2(req).key is None  # No task completion/return authorization on this ticket.
+
+
+@pytest.mark.parametrize("bad", ["missing", "wrong_datum", "stale", "outside_assumption"])
+def test_unqualified_contact_is_not_published(scene, bad):
+    _, _, provider, _, _ = scene
+    changes = {"wrong_datum": {"truth_datum": "ellipsoid"}, "stale": {"truth_source_us": 0},
+               "outside_assumption": {"sync_error_m": 8.01}}
+    provider._mc_bounds_readback = (None if bad == "missing" else
+                                   lambda pos, _: (replace(fixture_truth(pos), **changes[bad]), None, None))
+    frame, *_ = snapshot(scene, near=True, fault=True, voltage=14.706)
+    req, proof, _ = render(scene, frame)
+    assert "n" not in req["recovery"] and "u" not in req["recovery"]
+    if bad == "outside_assumption":
+        assert proof.constants.distance_error_m is None and "l" not in req["recovery"]
+    else:
+        assert req["recovery"]["l"][0][3:5] == [None, None]
+
+
+ARCHIVED_FACTS = {"b": [16.1, 16.3], "f": 2, "h": [], "l": [[0, 293, 4515, 0, 44.8, 13, 215, 15]],
+                  "p": [877, 878], "q": [19.6, 120]}
+
+
+def archived_request(facts):
+    return dict(schema="x1.contingency.request.v1", wire_v=2, request_id="episode:1", event_id=1,
+                remaining_plan_sha256="d" * 64, native_owner=None,
+                state=dict(mission_id="x1-test", revision=1, telemetry={"vtol": {"state": "mc", "age_ms": 8}}),
+                actions=["continue", "return", "land-now"], hold_refs=[], recovery=facts)
+
+
+def test_archived_bounds_and_separately_qualified_oracle_vector(scene):
+    frame, *_ = snapshot(scene)
+    stamp = frame.mission_first_inputs.visible_proof.capture.scope.frame
+    entry, home = (320.16, 0, 402.404), (0, 0, 318.23)
+    envelope = cpu_envelope(stamp, entry, home)
+    setup = dict(frame=stamp, entry=entry, home=home, altitude_error=2, speed=0, wind=0, ground_speed_cap=21)
+    assert envelope.bounds(error=Fraction(41, 2), **{**setup, "wind": 1}) is None
+    assert envelope.bounds(error=26, **setup) is None
+    assert envelope.bounds(error=20, **{**setup, "frame": replace(stamp, fault_generation=1)}) is None
+    assert replace(envelope, cruise_power_w=0).bounds(error=20, **setup) is None
+    out = []
+    for e in (Fraction("18.5"), Fraction("20.5"), Fraction("22.5")):
+        meters, seconds, wh = envelope.bounds(error=e, **setup)
+        out.append([0, 293, quantize(293, meters)[1], 0, quantize(0, wh, scale=10)[1],
+                    13, quantize(13, seconds)[1], 15])
+    assert out == [[0, 293, 442, 0, 14.8, 13, 168, 15],
+                   [0, 293, 444, 0, 14.8, 13, 169, 15],
+                   [0, 293, 446, 0, 14.8, 13, 169, 15]]
+    home_key = (Action.RETURN, 0)
+    base = select_v2(archived_request(ARCHIVED_FACTS))
+    assert base.key is None and base.diagnoses[home_key].energy is Reachability.UNKNOWN
+    exact = select_v2(archived_request({**ARCHIVED_FACTS, "l": [out[1]]}))
+    assert exact.key is None and exact.diagnoses[home_key].energy is Reachability.PROVEN_REACHABLE
+    assert Code.ENERGY_RESERVE in {r.code for r in exact.diagnoses[home_key].reasons}
+    synthetic = {**ARCHIVED_FACTS, "f": 38, "q": [1, 120]}
+    assert select_v2(archived_request(synthetic)).key is None
+    assert select_v2(archived_request({**synthetic, "l": [out[1]]})).key == home_key
+    overlap = [*out[1][:4], 16.2, *out[1][5:]]
+    result = select_v2(archived_request({**synthetic, "l": [overlap], "q": [0, 120]}))
+    assert result.key is None and result.diagnoses[home_key].energy is Reachability.UNKNOWN
+    print("ARCHIVED: dHi=4515 WhHi=44.8 abstain; SYNTHETIC:", out, "old=abstain new=return overlap=abstain")
+
+
+def test_failed_audit_keeps_projected_outbound_ticket(tmp_path, monkeypatch):
+    from scripts import x1_mission_first_audit as audit
+
+    req = archived_request(ARCHIVED_FACTS)
+    original_key = [req["request_id"], 1, "x1-test", 1, "c" * 64]
+    position = dict(message_type="scenario_visible_pr2a", request_key=original_key,
+                    frame={"frame_id": "one"}, distance_error_m=20.5)
+    rows = [position, {**position, "frame": {"frame_id": "wrong"}, "distance_error_m": 1},
+            dict(message_type="scenario_visible_pr2b", request_key=original_key, frame_id="one",
+                 native_route_sha256=req["remaining_plan_sha256"]),
+            dict(message_type="scenario_decision_request", request=req)]
+    (tmp_path / "episode.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "mavlink.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    events = tmp_path / "events.jsonl"
+    events.touch()
+    monkeypatch.setattr(audit, "summarize_receipts", lambda *_, **__: {})
+    monkeypatch.setattr(audit, "passed", lambda _: False)
+    scenario = dict(mission_first_profile="mc-battery-drop", mission_first_events_path=events,
+                    visible_evidence_gaps={})
+    with pytest.raises(ValueError, match="mission-first event coverage or admission audit failed"):
+        demo.finish_flight(tmp_path, (), {"contingency_scenario": scenario})
+    assert scenario["mission_first_audit_result"] == {}
+    report = scenario["visible_evidence_gaps"]
+    assert report["distance_error_m"] == 20.5 and report["pad_contact"] is None
+    assert report["recovery_paths"] == {"l": ARCHIVED_FACTS["l"]}
 
 
 @pytest.mark.parametrize(
