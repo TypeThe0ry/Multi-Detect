@@ -861,6 +861,7 @@ def make_scenario(args, mission, steps, record):
                         terrain=mission["terrain"], revision=mission["scenario_revision"],
                         home=package.document["home"], pad=package.document["x1_live_evidence"]["landing_pad"],
                         truth_seed=(assumptions.MC_BATTERY_SEED if mc_battery else None),
+                        truth_diagnostics=mc_battery,  # This provider is constructed only for wire v2.
                     )
                 if provider is not None:
                     corridor_options.update(visible_provider=provider,
@@ -1034,7 +1035,8 @@ def _mc_visible_gaps(markers):
             "hard_clock": facts.get("h"), "uncontrolled_flight": facts.get("u"),
             "battery_reason": diagnostics.get("battery_reason", pr2a.get("battery_reason")),
             **({"omissions": diagnostics["omissions"], "producer_gaps": diagnostics["producer_gaps"]}
-               if diagnostics else {})}
+               if diagnostics else {}),
+            **{key: diagnostics[key] for key in ("position_truth_poll", "mc_phase_inputs") if key in diagnostics}}
 
 def finish_flight(episode, steps, record):
     from scripts.smoke_airframe_flight import _jsonl, _mav_value
