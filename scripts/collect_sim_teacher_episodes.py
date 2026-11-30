@@ -48,7 +48,10 @@ from multidetect.autonomy.airframe_profile import (  # noqa: E402
 from multidetect.autonomy.serialization import canonical_sha256  # noqa: E402
 from multidetect.camera_defaults import DEFAULT_CAMERA_INFO  # noqa: E402
 from multidetect.gimbal_controller import GimbalManagerSession, Px4GimbalController  # noqa: E402
-from multidetect.onboard_runtime.fw_vtol_commands import local_ned_to_global  # noqa: E402
+from multidetect.onboard_runtime.fw_vtol_commands import (  # noqa: E402
+    MAV_CMD_DO_REPOSITION,
+    local_ned_to_global,
+)
 from multidetect.provenance import build_provenance, model_paths_from_config, snapshot_config  # noqa: E402
 from multidetect.px4_mission import (  # noqa: E402
     MAV_CMD_NAV_LAND,
@@ -8979,7 +8982,7 @@ def run_episode(
             if x1_scenario is not None:
                 x1_scenario.start()
 
-            def _scenario_decision_tick(index: int, *, step_boundary: bool = False) -> None:
+            def _scenario_decision_tick(index: int, *, step_boundary: bool = False, active_mc_command=None) -> None:
                 if x1_scenario is not None:
                     gimbal = long_range_gimbal_hold if not landing_started else None
                     if step_boundary:
@@ -8991,7 +8994,10 @@ def run_episode(
                             ),
                         )
                     else:
-                        x1_scenario.tick(index, gimbal)
+                        if active_mc_command is None:
+                            x1_scenario.tick(index, gimbal)
+                        else:
+                            x1_scenario.tick(index, gimbal, active_mc_command=active_mc_command)
 
             def _x1_native_active() -> bool:
                 return x1_scenario is not None and x1_scenario.native_active
@@ -9355,6 +9361,9 @@ def run_episode(
                 result = None
                 result_box: list[Any] = []
                 execute_error: list[BaseException] = []
+                installed_mc = (threading.Event() if x1_scenario is not None
+                                and getattr(x1_scenario, "_visible_nominal_mc", False)
+                                and motion is not None and motion.kind == "mc_reposition" else None)
                 retask_deadline = (_X1RetaskDeadline(mav_reader, retask_timeout_s)
                                    if retask_timeout_s is not None else None)
 
@@ -9408,6 +9417,11 @@ def run_episode(
                             else:
                                 executor.note_loiter_captured()
                         if motion is not None and executed.status == "success":  # noqa: B023
+                            if installed_mc is not None:  # noqa: B023
+                                ack = executed.ack.get("reposition")
+                                if (getattr(ack, "command", None) == MAV_CMD_DO_REPOSITION
+                                        and getattr(ack, "ack_result", None) == 0):
+                                    installed_mc.set()  # noqa: B023
                             if fw_terminal_offboard_leg:  # noqa: B023
                                 fw_terminal_path = executed.ack.get("offboard_path")
                             elif fw_terminal_loiter_leg:  # noqa: B023
@@ -9507,7 +9521,8 @@ def run_episode(
                     episode_watchdog.check()
                     if horizon_loop is not None:
                         horizon_loop.check()
-                    _scenario_decision_tick(index)
+                    _scenario_decision_tick(index, active_mc_command=(
+                        motion if installed_mc is not None and installed_mc.is_set() else None))
                     if long_range_gimbal_hold is not None and not landing_started:
                         long_range_gimbal_hold.tick()
                     if x1_unwind is not None and sensor_reader.meta_supported:
@@ -9668,6 +9683,9 @@ def run_episode(
                             f"{json.dumps(failure, sort_keys=True)}"
                         )
                 result = result_box[0]
+                if (installed_mc is not None and installed_mc.is_set() and index == 0
+                        and result.status == "success" and result.ack.get("motion_wait", {}).get("waited") == "settled"):
+                    x1_scenario.retask.note_nominal_mc_waypoint(motion)
                 if retask_fields is not None:
                     recorder.record_mavlink({
                         "message_type": "collector_x1_retask_primitive_result", **retask_fields,

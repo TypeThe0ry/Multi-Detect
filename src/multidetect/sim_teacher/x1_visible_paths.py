@@ -8,8 +8,10 @@ from math import dist, inf, nextafter
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
 from multidetect.autonomy.x1_contingency_executor import Decision
+from multidetect.autonomy.x1_mission import MC_RETURN_SPEED_MPS
 from multidetect.autonomy.x1_mission_first import Clearance, Quality, _terrain
 from multidetect.autonomy.x1_motion_proof import LandingPad, SweptLeg
+from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID
 from multidetect.autonomy.x1_visible_battery import _scalar
 from multidetect.autonomy.x1_visible_calibration import BASIS, _digest
 from multidetect.autonomy.x1_visible_flight import FlightPreview, preview_flight
@@ -26,7 +28,13 @@ from multidetect.autonomy.x1_visible_recovery import (
     quantize,
 )
 
-from .x1_mc_stress import PROVENANCE as MC_PHASE_CAPS_PROVENANCE, cutoff_preview
+from .x1_mc_stress import (
+    MC_CONTINUE_FLOOR_SOURCE,
+    PROVENANCE as MC_PHASE_CAPS_PROVENANCE,
+    cutoff_preview,
+    mc_continue_resources,
+)
+from .x1_retask import NominalMCProgress
 from .x1_native_handoff import AUTO_LAND, AUTO_LOITER, px4_mode
 
 # This collector streams the host's compiled route in PX4 OFFBOARD, not AUTO.MISSION.
@@ -181,6 +189,7 @@ def _overbound_leg(leg, ne, z):
 def _bound_path(
     live, decision, frame, sweep, errors, constants, primitive, *,
     terminal=False, executable=False, retask_anchors=None, scope=None, readback=None,
+    mc_continue=None,
 ):
     if sweep is None:
         return None
@@ -204,6 +213,7 @@ def _bound_path(
     proof = live.builder.build(
         decision, frame, sweep, preview_terminal=terminal, preview_turn_error_m=turn_error,
         retask_anchors=retask_anchors, preview_contact_radius_m=contact_radius,
+        **({"preview_mc_targets": mc_continue[2]} if mc_continue else {}),
     )
     mf = getattr(proof, "mission_first", None)
     if mf is None or mf.quality is not Quality.VERIFIED or legs[-1].phase != "landing":
@@ -234,7 +244,7 @@ def _bound_path(
     immediate_requires = clear_landing | JMask.ACTION_EXECUTABLE
     if decision.action == "land-now" and mask & immediate_requires == immediate_requires:
         mask |= JMask.IMMEDIATE
-    # The only independent lower power bound in C1 is 0 W. Travel time's
+    # The only independent lower power bound in C1 outside scoped MC continue is 0 W. Travel time's
     # direct-displacement lower bound stays valid with turns and waiting.
     start, target = legs[0].start[:2], legs[-1].end[:2]
     direct = dist(start, target)
@@ -282,14 +292,18 @@ def _bound_path(
         if (decision.action == "land-now" and scope is not None and scope.position_truth is not None
                 and bounds_sha256 is None):
             mask &= ~JMask.IMMEDIATE
-    time = quantize(displacement / vmax, seconds)
-    energy = (None, None) if required_wh is None else quantize(0, required_wh, scale=10, max_units=9999)
+    if mc_continue is not None:
+        resources, bounds_sha256, _ = mc_continue
+        energy, time = resources[:2], resources[2:]
+    else:
+        time = quantize(displacement / vmax, seconds)
+        energy = (None, None) if required_wh is None else quantize(0, required_wh, scale=10, max_units=9999)
     distance = quantize(displacement, d_hi) if decision.action == "return" else None
     if time is None or energy is None or (decision.action == "return" and distance is None):
         return None
     turn_boxes = ()
     index = frame.active_motion_index
-    if decision.action == "continue" and not terminal and index <= len(live.corridor.legs):
+    if decision.action == "continue" and not terminal and live.corridor is not None and index <= len(live.corridor.legs):
         turn_boxes = tuple(
             SweptLeg(
                 "fw",
@@ -308,8 +322,74 @@ def _bound_path(
     )
 
 
+def _mc_installed_progress(nominal, frame, key, plan_digest, *, cadence):
+    if (type(nominal) is not NominalMCProgress or nominal.frame_id != frame.frame_id
+            or nominal.revision != key[3] or nominal.revision != frame.revision
+            or type(nominal.index) is not int or nominal.index not in (0, 1)
+            or nominal.index != frame.active_motion_index or nominal.plan_sha256 != plan_digest
+            or not _digest(plan_digest) or not _digest(nominal.suffix_sha256)
+            or frame.installed_plan_sha256 is not None
+            or key[-1] not in ((nominal.suffix_sha256,) if cadence else (plan_digest, nominal.suffix_sha256))):
+        return None
+    digest = canonical_sha256({"compiled_plan_sha256": plan_digest, "steps": [asdict(s) for s in nominal.steps]})
+    return (nominal.index + 1, 2) if digest == nominal.suffix_sha256 else None
+
+
+def _mc_continue_sweep(live, decision, frame, scope, readback, constants, nominal, bound, errors, speed):
+    envelope = readback.mc_recovery
+    horizontal, vertical = errors
+    vmax = _scalar(constants.max_ground_speed_mps)
+    entry, home = frame.position_ne_amsl, live.pad.point
+    error = _scalar(constants.distance_error_m)
+    if (type(envelope) is not MCRecoveryEnvelope or envelope.provenance != MC_PHASE_CAPS_PROVENANCE
+            or not _digest(readback.position_truth_sha256) or scope.wind_upper_mps != 0
+            or bound is None or envelope.bounds(frame=scope.frame, entry=entry, home=home,
+                error=error, altitude_error=vertical, speed=speed, wind=scope.wind_upper_mps,
+                ground_speed_cap=vmax) is None):
+        return None
+    legs, targets = [], []
+    if max(horizontal, error) > _scalar(envelope.entry_error_m):
+        return None
+    # The pinned lowering contains level MC repositions and a guided home
+    # landing. Reuse the current descent budget only if the commanded
+    # touchdown-entry altitude, with the same tolerance, cannot exceed it.
+    for step in nominal.steps[:-1]:
+        command = step.command
+        if (command is None or command.kind != "mc_reposition" or command.mode != "MC"
+                or command.speed_mps != MC_RETURN_SPEED_MPS or command.target_ned is None):
+            return None
+        n, e, d = command.target_ned
+        targets.append((home[0] + n, home[1] + e, home[2] - d))
+    if (len(targets) != 2 - nominal.index or targets[-1][:2] != home[:2]
+            or any(t[2] != targets[-1][2] for t in targets) or nominal.steps[-1].primitive != "vtol_land"
+            or nominal.steps[-1].command is not None
+            or abs(entry[2] - targets[0][2]) + vertical > bound.legs[0].padding_alt_m
+            or targets[-1][2] > entry[2]):
+        return None
+    result = mc_continue_resources(entry, targets, error=error, vmax=vmax, envelope=envelope)
+    if result is None:
+        return None
+    resources, phases = result
+    template_leg, template_land = bound.legs
+    for start, end, (capture, cruise) in zip((entry, *targets), targets, phases):
+        legs.append(SweptLeg("mc", start, end, template_leg.padding_ne_m + 2,
+                             template_leg.padding_alt_m, capture + cruise,
+                             max(envelope.capture_power_w, envelope.cruise_power_w)))
+    legs.append(SweptLeg("landing", targets[-1], home, template_land.padding_ne_m + 2,
+                         template_land.padding_alt_m, envelope.touchdown_seconds, envelope.touchdown_power_w))
+    provenance = {
+        **MC_CONTINUE_FLOOR_SOURCE, "frame_id": frame.frame_id, "revision": frame.revision,
+        "suffix_sha256": nominal.suffix_sha256, "phase_readback_sha256": envelope.certification_sha256,
+        "entry_error_m": float(error), "vmax_mps": float(vmax), "targets": targets,
+        "capture_and_cruise_s": phases, "terminal_target": home, "touchdown_s": envelope.touchdown_seconds,
+        "phase_caps_w": [envelope.capture_power_w, envelope.cruise_power_w, envelope.touchdown_power_w],
+    }
+    return live._sweep(decision, frame, legs, bound, pad=live.pad), resources, provenance
+
+
 def ticket_preview(
-    live, frame, request, *, custom_mode, lifecycle, route_owner, native_available, plan_digest
+    live, frame, request, *, custom_mode, lifecycle, route_owner, native_available, plan_digest,
+    nominal_mc=None, mc_retask_unavailable=False,
 ):
     captured = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
     if captured is None or live.visible_provider is None:
@@ -415,6 +495,14 @@ def ticket_preview(
                  else key[-1] in (plan_digest, computed))
         ):
             installed_sha = computed
+    compact = (_mc_installed_progress(nominal_mc, frame, key, plan_digest,
+                                    cadence=request.get("trigger") == "cadence")
+               if (mc_battery and mc_slot and lifecycle is None and mode == AUTO_LOITER
+                   and scope.capability.profile_id in MC_BATTERY_FAULT_PCT
+                   and scope.capability.profile_id != MC_BATTERY_PROFILE_ID) else None)
+    if compact is not None:
+        installed_sha = nominal_mc.suffix_sha256
+    continue_provenance = None
     native_rtl = live.native_returns.get(index if mc_battery else last_corridor_slot)
     landing_ceiling = (-inf if native_rtl is None else
                        native_rtl.entry[-1] if mc_battery else native_rtl.legs[-2].end[2])
@@ -428,7 +516,17 @@ def ticket_preview(
         sweep = None
         primitive = None
         executable = False
-        if action == "continue" and installed_sha is not None:
+        mc_continue = None
+        if action == "continue" and compact is not None:
+            result = _mc_continue_sweep(live, decision, use_frame, scope, readback, constants, nominal_mc,
+                                        native_rtl, (horizontal, vertical), speed)
+            if result is not None:
+                sweep, resources, continue_provenance = result
+                mc_continue = resources, canonical_sha256(continue_provenance), tuple(continue_provenance["targets"])
+                executable = True
+                primitive = PrimitivePreview("none; execute installed MC suffix", "AUTO.LOITER",
+                                             live.pad.point, ("active dispatch", "guided landing"))
+        elif action == "continue" and installed_sha is not None:
             executable = True
             if terminal:
                 bound = live.native_landings.get(len(live.corridor.legs) + 2)
@@ -563,6 +661,7 @@ def ticket_preview(
                 executable=executable,
                 scope=scope,
                 readback=readback,
+                mc_continue=mc_continue,
             )
             if sweep is not None
             else None
@@ -588,13 +687,31 @@ def ticket_preview(
         else:
             gaps.append((action, "phase_entry_installation_or_native_envelope_unproven"))
     native_route_sha = None
-    if (mc_battery and mc_slot and paths and frame.installed_plan_sha256 is None
+    if (compact is None and mc_battery and mc_slot and paths and frame.installed_plan_sha256 is None
             and key[-1] == plan_digest and _digest(plan_digest)):
         native_route_sha = canonical_sha256({"compiled_plan_sha256": plan_digest,
             "steps": [asdict(step) for step in live._mc_visible_steps[index + 1:]],
         })
+    flags = 0
+    if compact is not None:
+        if nominal_mc.waypoint_completed is True:
+            flags |= 4
+        # No scoped retask compiler/installer is present for this sealed MC runner.
+        if mc_retask_unavailable:
+            flags |= 16
+        # The native adapter dispatches only home RTL and local AUTO.LAND. A
+        # local landing cannot be executable outside the surveyed home disk.
+        executable_paths = {path.action for path in paths if path.j[-1] & JMask.ACTION_EXECUTABLE}
+        outside_pad = (dist(start[:2], live.pad.point[:2]) > live.pad.radius_m
+                       + max(horizontal, _scalar(constants.distance_error_m)))
+        if (not request["hold_refs"] and "return" in executable_paths
+                and (outside_pad or "land-now" in executable_paths)):
+            flags |= 32
+    if not any(path.action == "continue" for path in paths):
+        continue_provenance = None
     result = RecoveryPreview(key, installed_sha, clock, tuple(paths), tuple(gaps), alternates,
-                             native_route_sha256=native_route_sha)
+                             native_route_sha256=native_route_sha, compact_progress=compact,
+                             verified_flags=flags, continue_provenance=continue_provenance)
     if live._visible_dynamics_sha256 is None:
         if mc_battery:
             flight = (cutoff_preview(capture, captured.battery_proof, mode=frame.vtol_state)

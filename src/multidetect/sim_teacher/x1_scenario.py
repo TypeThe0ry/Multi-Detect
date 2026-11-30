@@ -540,6 +540,12 @@ class CollectorScenario:
         self._retask_entry_mode = None
         self._visible_retask_readback = False
         self._observed_detection_ms = None
+        if getattr(motion_evidence, "mc_battery", False) and motion_evidence.visible_provider is not None:
+            from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_PROFILE_ID
+
+            self._visible_nominal_mc = motion_evidence._visible_capability.profile_id != MC_BATTERY_PROFILE_ID
+        else:
+            self._visible_nominal_mc = False
         if getattr(motion_evidence, "retask_bounds", None) is not None:
             motion_evidence.stage_retask = self.retask.stage
             motion_evidence.installed_at = self.retask.installed_at
@@ -739,6 +745,8 @@ class CollectorScenario:
             if getattr(self.motion_evidence, "retask_bounds", None) is not None:
                 extra["replace_remaining"] = self.retask.replace_remaining
             self.decision = self.make_decision(self.gimbal, record, episode_id, self.target_peer, **extra)
+            if self._visible_nominal_mc:
+                self.retask.install_nominal_mc(self.decision.revision, self.decision.plan_digest, self.cadence_steps)
 
     def prepare(self):
         self.transport.prepare(self.faults)
@@ -830,6 +838,7 @@ class CollectorScenario:
         self.worker.check()
 
     def tick(self, index, gimbal, *, lifecycle=None, step_boundary=False, retask_gimbal_ready=False,
+             active_mc_command=None,
              _boundary_waits=3):
         from multidetect.autonomy.x1_contingency_executor import RuntimeFrame
         from multidetect.autonomy.x1_contingency_state import VTOL_STATES
@@ -962,6 +971,10 @@ class CollectorScenario:
                         global_row = self._fresh_sample("GLOBAL_POSITION_INT", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
                                                         state=state, now_ns=now_ns)
                         admitted = replace(admitted, position_ne_amsl=self._motion_position(global_row))
+                    nominal = None
+                    if (self._visible_nominal_mc and lifecycle is None and owner is None
+                            and active_mc_command is not None):
+                        nominal = self.retask.nominal_mc_progress(admitted, index, active_mc_command)
                     return motion.preview_visible_ticket(
                         admitted, request,
                         custom_mode=mode_readback.get("custom_mode") if (
@@ -969,7 +982,8 @@ class CollectorScenario:
                             and mode_vtol.get("landed_state") == 2) else None,
                         lifecycle=lifecycle,
                         route_owner=owner, native_available=self.native is not None,
-                        plan_digest=self.decision.plan_digest)
+                        plan_digest=self.decision.plan_digest, nominal_mc=nominal,
+                        mc_retask_unavailable=(scoped_retask is None and self.motion_evidence.retask_bounds is None))
 
                 extra["visible_ticket"] = visible_ticket
                 if scoped_retask is not None:
@@ -1351,6 +1365,8 @@ class CollectorScenario:
         try:
             self.worker.close(completed=completed)
         finally:
+            if self._visible_nominal_mc:
+                self.retask.clear_nominal_mc()
             provider = getattr(self.motion_evidence, "visible_provider", None)
             if isinstance(provider, SitlVisibleProvider):
                 provider.close()

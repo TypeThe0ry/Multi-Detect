@@ -389,6 +389,9 @@ class DecisionTick:
                 flight_ledger = path_ledger.pop("flight")
                 if path_ledger.get("native_route_sha256") is None:
                     path_ledger.pop("native_route_sha256", None)
+                if preview.compact_progress is None:
+                    for name in ("compact_progress", "continue_provenance", "verified_flags"):
+                        path_ledger.pop(name)
                 recovery = preview.recovery()
                 self.record({"message_type": "scenario_visible_pr2b", "basis": "ASSUMED_SIM",
                              "scope": "SITL-only", "producer_id": PRODUCER_ID, "confidence": "T+D",
@@ -522,6 +525,9 @@ class DecisionTick:
         budget = self.executor.package.document['budget']
         if preview is not None:
             fragments.update(preview.recovery())
+            flags |= preview.verified_flags
+            if preview.compact_progress is not None and 'mission_progress' not in request:
+                fragments['s'] = preview.compact_progress
             if preview.installed_suffix_sha256 is not None:
                 flags |= 1
                 # On an event, the legacy digest identifies the base plan, not the suffix.
@@ -558,7 +564,7 @@ class DecisionTick:
         if (not flags & 1 and request.get('trigger') != 'cadence'
                 and (preview is None or preview.native_route_sha256 is None)):
             request = {**request, 'remaining_plan_sha256': None}
-        if flags & 1 and 'mission_progress' not in request and progress is not None:
+        if flags & 1 and 's' not in fragments and 'mission_progress' not in request and progress is not None:
             phases = ('takeoff', 'transition', 'cruise', 'hold', 'approach')
             stage, phase = progress.get('step_index'), progress.get('phase')
             if type(stage) is int and 0 <= stage <= 63 and phase in phases:
@@ -587,6 +593,9 @@ class DecisionTick:
         if 'l' in fragments:
             fragments['l'] = [row[:3] + qualify(row[3:], energy_reserve=q[0], time_reserve=0)
                               for row in fragments['l']]
+        if (preview is not None and preview.compact_progress is not None
+                and not any(row[-1] & JMask.ACTION_EXECUTABLE for row in fragments.get('l', ()))):
+            fragments['f'] &= ~32
         for k in {'n', 'r'} & fragments.keys():
             fragments[k] = fragments[k][:1] + qualify(fragments[k][1:],
                 energy_reserve=q[0] if k == 'r' else 0, time_reserve=q[1] if k == 'r' else 0)

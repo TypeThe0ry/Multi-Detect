@@ -179,7 +179,7 @@ def snapshot(scene, *, offset=0, near=True, voltage=16.15, fault=False, omit=(),
     return frame, rows, state, boot
 
 
-def render(scene, frame):
+def render(scene, frame, **context):
     _, live, _, loop, _ = scene
     request = loop.executor.open_request(
         dict(
@@ -203,6 +203,7 @@ def render(scene, frame):
         route_owner=None,
         native_available=True,
         plan_digest=loop.plan_digest,
+        **context,
     )
     req = loop._render_visible_ticket(request, frame, proof, preview)
     recovered = parse_x1_request(render_x1_request(task="survey", base_request=req).user_content)[
@@ -1156,3 +1157,114 @@ def test_truth_poll_failure_trace(scene, monkeypatch, outcome, exit_code, kind):
         assert poll["stdout"]["sha256"] == sha256(b"partial\n").hexdigest()
     assert not end["thread"]["alive"] and end["thread"]["exited_us"] >= end["thread"]["started_us"]
     json.dumps(records, allow_nan=False)
+
+
+@pytest.mark.parametrize('inputs', ['x1-mission-first-mc-battery-return-40-v1'], indirect=True)
+def test_mc_continue_same_frame_producer(scene):
+    from test_x1_truth_probe import flight_sample
+
+    scenario, live, provider, loop, _ = scene
+    provider._mc_bounds_readback = None
+    original_producer = copy(provider.producer)
+    transit = live.builder.home_arrival[2]
+    opts = dict(fault=True, voltage=14.4 + 1.8 * provider.fault_pct / 100, edits={
+        'GLOBAL_POSITION_INT': {'lat': 420178800, 'alt': round(transit * 1000),
+                                'relative_alt': round(transit * 1000) - 318641},
+        'LOCAL_POSITION_NED': {'vx': 1.0},
+    })
+    frame, *_ = snapshot(scene, **opts)
+    pos = frame.mission_first_inputs.visible_proof.capture.scope.position
+    params = provider.parameters
+    binding = (provider.identity, params.generation, params.parameter_sha256, params.generation)
+    text = '\n'.join(flight_sample(pos.source_us + i * 20_000, pos.fix_ne_m[0] + i * 0.02,
+                                   y=pos.fix_ne_m[1], z=318.23 - transit - 0.206, vx=1.0).replace('#1', f'#{i + 3}')
+                     for i in range(-2, 2))
+    provider._truth_samples = adapter.live_listener_batch(text, pos.received_us - 100_000,
+                                                          pos.received_us, binding, px4_pid='100', count=4)
+    provider.producer = original_producer
+    provider.sample = None
+    live._visible_clock_stamp = live._visible_battery_producer = None
+    frame, *_ = snapshot(scene, **opts)
+    slot = scenario.retask
+    slot.install_nominal_mc(loop.revision, loop.plan_digest, scenario.cadence_steps)
+    command = scenario.cadence_steps[1].command
+    assert slot.nominal_mc_progress(frame, 0, None) is None
+    assert slot.nominal_mc_progress(frame, 0, replace(command)) is None
+    assert slot.nominal_mc_progress(replace(frame, revision=2), 0, command) is None
+    future_command = scenario.cadence_steps[2].command
+    future_command.metadata['test'] = 'changed suffix after install'
+    assert slot.nominal_mc_progress(frame, 0, command) is None
+    del future_command.metadata['test']
+    nominal = slot.nominal_mc_progress(frame, 0, command)
+    req, _, preview = render(scene, frame, nominal_mc=nominal, mc_retask_unavailable=True)
+    rec = req['recovery']
+    assert req['remaining_plan_sha256'] == nominal.suffix_sha256
+    assert rec['s'] == [1, 2] and rec['f'] == 51
+    assert rec['l'] == [[0, 293, 684, 0, 52.5, 13, 152, 15]]
+    assert rec['c'][0] > 0 and rec['c'][0] < rec['c'][1]
+    assert rec['c'][2] > 0 and rec['c'][2] < rec['c'][3]
+    assert select_v2(req).key == (Action.CONTINUE, None)
+    assert preview.continue_provenance['basis'] == 'ASSUMED_SIM'
+    assert preview.continue_provenance['min_cruise_w'] == 532
+    print('CPU_320M_PRODUCER', rec)
+    key = preview.request_key
+    from multidetect.sim_teacher.x1_visible_paths import _mc_installed_progress
+    for bad in (replace(nominal, suffix_sha256='b' * 64), replace(nominal, revision=2),
+                replace(nominal, frame_id=1), replace(nominal, steps=nominal.steps[1:])):
+        assert _mc_installed_progress(bad, frame, key, loop.plan_digest, cadence=False) is None
+    assert _mc_installed_progress(nominal, frame, (*key[:-1], 'b' * 64), loop.plan_digest,
+                                  cadence=False) is None
+    kwargs = dict(custom_mode=0x03040000, lifecycle=None, route_owner=None, native_available=True,
+                  plan_digest=loop.plan_digest, nominal_mc=nominal, mc_retask_unavailable=True)
+    assert live.preview_visible_ticket(frame, {**req, 'hold_refs': ['alt:1']}, **kwargs).verified_flags == 16
+    assert live.preview_visible_ticket(frame, req, **{**kwargs, 'mc_retask_unavailable': False}).verified_flags == 32
+    assert live.preview_visible_ticket(frame, req, **{**kwargs, 'route_owner': 'native'}).compact_progress is None
+    altered = live.preview_visible_ticket(frame, {**req, 'remaining_plan_sha256': 'b' * 64}, **kwargs)
+    assert altered.compact_progress is None and 'c' not in altered.recovery()
+    assert select_v2({**req, 'recovery': {k: v for k, v in rec.items() if k != 'c'}}).key is None
+    frame_at_home_leg = replace(frame, active_motion_index=1)
+    home_command = scenario.cadence_steps[2].command
+    assert not slot.nominal_mc_progress(frame_at_home_leg, 1, home_command).waypoint_completed
+    slot.note_nominal_mc_waypoint(command)
+    assert slot.nominal_mc_progress(frame_at_home_leg, 1, home_command).waypoint_completed
+
+    # Only the battery sample is varied in this CPU sweep. The packaged wire
+    # tests below separately exercise the c lower/upper inequality boundaries.
+    for floor in (1, 2, 10, 25, 55, 70, 75, 76, 85, 95, 100):
+        battery = stress_ticket(floor, 320)['recovery']['b']
+        draft = {**req, 'recovery': {**rec, 'b': battery}}
+        result = select_v2(draft)
+        expected = None if battery[1] < rec['c'][0] else (Action.CONTINUE, None)
+        assert result.key == expected
+        print('CPU_320M_SWEEP', floor, battery, result.key or 'HOLD')
+
+
+@pytest.mark.parametrize('c,expected', [
+    ([80, 95, 150, 250, 7], (Action.RETURN, 0)),
+    ([40, 60, 30, 140, 15], (Action.CONTINUE, None)),
+    ([70, 76, 40, 150, 15], (Action.CONTINUE, None)),
+    ([72.4, 90, 40, 150, 15], (Action.CONTINUE, None)),
+    (None, None),
+])
+def test_mc_continue_s40a_oracle_intervals(c, expected):
+    req = stress_ticket(76, 320, flags=51)
+    req['remaining_plan_sha256'] = 'c' * 64
+    req['recovery'].update(b=[72.2, 72.4], l=[[0, 293, 684, 0, 52.5, 13, 152, 15]],
+                           p=[875, 875], s=[1, 2])
+    if c is not None:
+        req['recovery']['c'] = c
+    assert select_v2(req).key == expected
+
+
+def test_mc_continue_chords_and_upper_rounded_outward():
+    from multidetect.sim_teacher.x1_mc_stress import mc_continue_resources
+
+    envelope = SimpleNamespace(capture_radius_m=25, cruise_min_progress_mps=5,
+                               capture_seconds=5, touchdown_seconds=73,
+                               capture_power_w=1329, cruise_power_w=1240, touchdown_power_w=1249)
+    travel, phases = mc_continue_resources((0, 0), [(320, 0), (0, 0)], error=Fraction(41, 2),
+                                         vmax=Fraction(21), envelope=envelope)
+    assert phases == [(10, 83), (10, 83)]
+    assert travel == (3.8, 89.9, 26, 259)
+    assert mc_continue_resources((0, 0), [(1, 0)], error=21, vmax=21, envelope=envelope) is None
+    assert mc_continue_resources((0, 0), [(1, 0)], error=0, vmax=0, envelope=envelope) is None
