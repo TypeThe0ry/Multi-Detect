@@ -368,3 +368,46 @@ def test_hard_age_boundary_is_inclusive_and_independent(sample):
     assert (
         truth.collect_position_truth(**{**kwargs, "current": _capture(cur.frame, time - 1)}) is None
     )
+
+
+@pytest.mark.parametrize(
+    "defect, expected_reason",
+    [(None, None), ("motion", "mc_truth_motion_inconsistent"),
+     ("backwards", "mc_truth_hrt_not_increasing"), ("stalled", "mc_truth_hrt_not_increasing"),
+     ("stale", "mc_truth_stale"), ("reference", "mc_truth_reference_or_reset_mismatch"),
+     ("join", "mc_position_truth_join_invalid"), ("boot", "mc_truth_scope_mismatch"),
+     ("hardware", "mc_truth_scope_mismatch")],
+)
+def test_probe_listener_to_live_pair(sample, defect, expected_reason):
+    from test_x1_truth_probe import flight_sample
+
+    dem = replace(sample["dem"], origin_latitude_deg=42.015, origin_longitude_deg=-93.71,
+                  origin_elevation_m=318.23, elevations_m=((318.23, 318.23), (318.23, 318.23)))
+    position, path = sample["position"], sample["path"]
+    frame = replace(position.frame, hrt_us=95_890_000, received_us=2_000_000)
+    if defect == "stale":
+        frame = replace(frame, received_us=frame.received_us + 500_000)
+    if defect == "hardware":
+        frame = replace(frame, identity=replace(frame.identity, transport="serial"))
+    position = replace(position, frame=frame, source_us=95_870_000 if defect != "join" else 95_825_000,
+                       received_us=frame.received_us - 5_000, fix_ne_m=(124., 0.1))
+    path = replace(path, frame=frame, source_us=position.source_us, received_us=position.received_us,
+                   point_ne_amsl=(*position.fix_ne_m, 403.0))
+    binding = (frame.identity, frame.parameter_generation, frame.parameter_sha256, frame.fault_generation)
+    alt = 338.63864 if defect == "reference" else 318.63864
+    old = truth.LiveTruthSample.read(flight_sample(95_536_000, 120.79459, ref_alt=alt),
+                                    1_550_000, 1_650_000, binding, px4_pid="100")
+    hrt = {"backwards": 95_535_000, "stalled": 95_536_000}.get(defect, 95_876_000)
+    new = truth.LiveTruthSample.read(flight_sample(hrt, 143.24488 if defect == "motion" else 123.24488,
+                                                  y=0.08366, z=-84.50869, ref_alt=alt),
+                                    1_890_000, 1_990_000, binding,
+                                    px4_pid="200" if defect == "boot" else "100")
+    evidence, reason = truth.live_position_truth(position, path, old, new, dem=dem, seed=91000)
+    assert reason == expected_reason
+    if reason is not None:
+        assert evidence is None
+    else:
+        assert evidence.pair.publisher_status == "sim_publisher_unflagged"
+        assert evidence.pair.truth_source_sha256 == canonical_sha256(evidence.manifest)
+        assert evidence.pair.observation is position and evidence.truth_ne_amsl[2] == pytest.approx(403.14733)
+        assert 1.0 < evidence.residual_m < 3.0

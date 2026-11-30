@@ -507,7 +507,10 @@ class DecisionTick:
         if not facts["f"] & 2:
             omissions["f_control"] = codes("f", "position", "paths",
                                            fallback="no_executable_path" if preview is not None else blocked)
+        truth = proof.capture.scope.position_truth if proof is not None else None
         return {"omissions": omissions, "producer_gaps": reasons,
+                "position_truth_status": truth.publisher_status if truth is not None else None,
+                "position_truth_sha256": truth.truth_source_sha256 if truth is not None else None,
                 "distance_error_m": proof.constants.distance_error_m if proof is not None else None,
                 "battery_reason": proof.battery_proof.reason if proof is not None else None}
 

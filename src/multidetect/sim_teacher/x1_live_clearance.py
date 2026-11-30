@@ -488,8 +488,8 @@ class LiveContinueEvidence:
         if scope.position is not None and (point is None or global_boot_ms is None
                 or scope.position.source_us // 1000 != global_boot_ms
                 or scope.position.fix_ne_m != point[:2]):
-            scope = replace(scope, position=None)
-            capture = replace(capture, scope=scope,
+            scope = replace(scope, position=None, position_truth=None)
+            capture = replace(capture, scope=scope, position_truth_manifest=None,
                               gaps=(*capture.gaps, ("position", "collector_position_binding_mismatch")))
         constants = derive_visible_package_constants(self.builder.package, self.builder.profile, self.corridor, scope)
         if constants.basis != BASIS:
