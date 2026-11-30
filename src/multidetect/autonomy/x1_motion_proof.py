@@ -864,7 +864,8 @@ class X1MotionProofBuilder:
 
     def build(self, decision: Decision, frame: RuntimeFrame, sweep: ExecutionSweep | None,
               *, retask_anchors=None, installed_continue=False, native_fw_rtl=False,
-              preview_terminal=False, preview_turn_error_m=0.0, preview_contact_radius_m=None) -> MotionProof:
+              preview_terminal=False, preview_turn_error_m=0.0, preview_contact_radius_m=None,
+              preview_mc_targets=None) -> MotionProof:
         closed = MotionProof(
             frame.frame_id, decision.digest, geofence_clear=False, obstacle_margin_m=None,
             terrain_margin_m=None, required_energy_wh=None, available_energy_wh=None,
@@ -906,6 +907,14 @@ class X1MotionProofBuilder:
                          "back_transition": {("transition", "mc", "landing")},
                          "mc": {("mc", "landing"), ("landing",)}}
                 if decision.action != "continue" or phases not in legal.get(frame.vtol_state, ()):
+                    return closed
+            elif preview_mc_targets is not None:
+                home = (*self.home_ne, self.home_z)
+                if (not self._mc_battery or decision.action != "continue" or frame.vtol_state != "mc"
+                        or frame.active_motion_index not in (0, 1) or sweep.landing_pad is None
+                        or tuple(leg.end for leg in legs[:-1]) != preview_mc_targets
+                        or tuple(leg.phase for leg in legs) != ("mc",) * (2 - frame.active_motion_index) + ("landing",)
+                        or legs[-1].start[:2] != self.home_ne or legs[-1].end != home):
                     return closed
             elif preview_terminal:
                 home = (*self.home_ne, self.home_z)

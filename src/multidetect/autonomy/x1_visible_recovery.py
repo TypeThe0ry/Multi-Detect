@@ -306,6 +306,9 @@ class RecoveryPreview:
     flight: FlightPreview | None = None
     # Binding for a native preview is not a verified continue envelope.
     native_route_sha256: str | None = None
+    compact_progress: tuple[int, int] | None = None
+    verified_flags: int = 0
+    continue_provenance: dict | None = None
 
     def recovery(self):
         paths = {path.action: path for path in self.paths}

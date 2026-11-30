@@ -116,3 +116,28 @@ trainable = label_is_trainable(label, live_admission)         # A，真实独立
 LAND_NOW」由 selector 的完整证据测试覆盖；把它变为可见黄金向量，需要先在公开
 协议中提供可验证的紧急条件及可执行着陆证明，并相应审查环境证据契约。不能用
 隐藏侧车补造样本，也不能把碰撞/着陆证明设为默认真值来使这个向量通过。
+
+### Scoped MC continuation (`ASSUMED_SIM`, wire v2)
+
+The opt-in MC battery variants can supply `s` and install bit 0 when the
+collector's sealed nominal route slot agrees with the active accepted
+reposition command, cursor, frame and revision. The event's base-plan digest
+is then replaced by the slot's exact remaining suffix digest. Having the same
+hash without the slot and command acknowledgement does not establish installation.
+
+`c` uses the mandatory waypoint chords (including the connector home), expanded
+or contracted for position and waypoint-acceptance errors. The lower bound only
+charges forward flight at the scoped speed cap and a positive 532 W assumed
+minimum. That value is the rounded-down median-parameter replay sample minimum
+(532.94 W; P5 = 715.36 W), with MC hover used explicitly as a proxy for MC
+translation. It is not a measured aircraft or universal controller minimum.
+The upper bound reuses the still-air PR152 phase caps, charges both captures
+per motion leg, and includes touchdown. An ineligible entry or missing phase
+proof leaves `c` absent. Replay statistics, phase times/caps, and the suffix
+and entry bindings are recorded outside the model-facing wire.
+
+A settled mandatory waypoint can set bit 2; the nominal AUTO.LOITER
+reposition is not installed auto-recovery (bit 3 stays clear). The sealed
+runner can confirm an empty retask set and the home-only recovery menu when
+its corresponding dispatch and contact gates are conclusive. Neither the v1
+renderer nor the default 17% MC profile uses this continuation producer.

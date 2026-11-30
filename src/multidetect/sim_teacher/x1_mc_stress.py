@@ -6,8 +6,9 @@ from math import ceil, hypot, isfinite
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
 from multidetect.autonomy.x1_mission_first import Quality
+from multidetect.autonomy.x1_visible_battery import _scalar
 from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID
-from multidetect.autonomy.x1_visible_calibration import _digest, position_truth_residual
+from multidetect.autonomy.x1_visible_calibration import _digest, chord_upper_m, position_truth_residual
 from multidetect.autonomy.x1_visible_flight import FlightPreview
 from multidetect.autonomy.x1_visible_recovery import (
     MCImmediateDescentEnvelope,
@@ -349,3 +350,61 @@ def cutoff_preview(capture, proof, *, mode):
         source_us=raw.source_us,
         received_us=raw.received_us,
     )
+
+
+# Recomputed from the median replay behind STATS_SHA256. Use the sample minimum
+# rounded down. P5 would exclude the lowest tail and is not a lower bound.
+# Translation has no separate replay class. Applying this hover minimum to MC
+# forward motion is an explicit still-air SITL assumption, as is the reuse of
+# the PR152 phase envelopes for capture, cruise, settling and touchdown.
+MC_CONTINUE_FLOOR_W = 532
+MC_CONTINUE_FLOOR_SOURCE = {
+    "basis": "ASSUMED_SIM",
+    "stats_sha256": STATS_SHA256,
+    "floor_replay_sha256": "951d70b54e5c1190c90b6f0cb0ca6f9d2e6e2be980793d9a42c0e21ae31bc70b",
+    "replay": "split_replay.median.result.phases.mc_hover.bus_power_w",
+    "n": 14053,
+    "p5_w": 715.3607199550596,
+    "min_w": 532.9408176571767,
+    "min_hover_w": MC_CONTINUE_FLOOR_W,
+    "min_cruise_w": MC_CONTINUE_FLOOR_W,
+    "cruise_source": "ASSUMED_SIM still-air hover proxy",
+}
+
+
+def mc_continue_resources(entry, waypoints, *, error, vmax, envelope):
+    """Bound mandatory chords and budget capture, translation and touchdown."""
+    try:
+        if not waypoints or vmax <= 0 or error < 0:
+            return None
+        capture, capture_m, progress, touchdown, capture_w, cruise_w, touchdown_w = map(_scalar, (
+            envelope.capture_seconds, envelope.capture_radius_m, envelope.cruise_min_progress_mps,
+            envelope.touchdown_seconds, envelope.capture_power_w, envelope.cruise_power_w,
+            envelope.touchdown_power_w,
+        ))
+        if not (capture > 0 and capture_m > 0 and 0 < progress <= vmax and touchdown > 0
+                and min(capture_w, cruise_w) >= MC_CONTINUE_FLOOR_W and touchdown_w > 0):
+            return None
+        # Bound estimate/arrival mismatch at each waypoint. NAV_ACC_RAD=2 m
+        # also covers the collector's 1.5 m settled-position gate.
+        acceptance = error + 2
+        lower = Fraction(0)
+        phases = []
+        for i, (start, end) in enumerate(zip((entry, *waypoints), waypoints)):
+            upper_chord = chord_upper_m(tuple(map(_scalar, start[:2])), tuple(map(_scalar, end[:2])))
+            uncertainty = (error if i == 0 else acceptance) + acceptance
+            lower += max(0, upper_chord - Fraction(1, 1000) - uncertainty)
+            # Charge a full capture at each end and its possible extra chord.
+            cruise = ceil((upper_chord + uncertainty + 2 * capture_m) / progress)
+            phases.append((ceil(2 * capture), cruise))
+        seconds_lo = lower / vmax
+        wh_lo = seconds_lo * MC_CONTINUE_FLOOR_W / 3600
+        seconds_hi = sum(sum(p) for p in phases) + ceil(touchdown)
+        wh_hi = (sum(c * capture_w + t * cruise_w for c, t in phases) + ceil(touchdown) * touchdown_w) / 3600
+        time = quantize(seconds_lo, seconds_hi)
+        energy = quantize(wh_lo, wh_hi, scale=10, max_units=9999)
+        if time is None or energy is None or energy[0] <= 0:
+            return None
+        return (*energy, *time), phases
+    except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+        return None
