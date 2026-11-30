@@ -916,7 +916,7 @@ def _restore_env(name, previous):
         os.environ[name] = previous
 
 
-def fly(args, collector_plan, steps, mission, record):
+def fly(args, collector_plan, steps, mission, record, *, mc_hover_observer=None):
     from scripts import collect_sim_teacher_episodes as collector
     from scripts.realworld import collection_guard, x1_gpu, x1_resume
     from scripts.realworld.x1_lock import LOCK, demo_flight_lock
@@ -931,7 +931,12 @@ def fly(args, collector_plan, steps, mission, record):
         assumed = mission.get("assumed_sim")
         fw_rtl = (assumed or {}).get("fw_rtl")
         requested_image = fw_rtl.image_id if fw_rtl is not None else IMAGE
+        if mc_hover_observer is not None:
+            # The diagnostic must launch by immutable ID, not by mutable tag.
+            requested_image = collector_plan.image
         image_id = x1_resume.image_check(requested_image)
+        if mc_hover_observer is not None and image_id != requested_image:
+            raise ValueError("MC hover probe image mismatch")
         if assumed is not None and image_id != (fw_rtl.image_id if fw_rtl is not None else assumed["image_id"]):
             raise ValueError("ASSUMED_SIM immutable SITL image mismatch")
         x1_resume.flight_gate((args.slot,))
@@ -970,6 +975,8 @@ def fly(args, collector_plan, steps, mission, record):
                     return collector.run_episode(plan, Path(plan.truth), 0, land_after_route=True,
                                                  policy_override=MissionPolicy(steps, args.gimbal_pitch_deg,
                                                                                nominal_mc=mission.get("nominal_mc", False)),
+                                                 **({"mc_hover_observer": mc_hover_observer}
+                                                    if mc_hover_observer is not None else {}),
                                                  **({"x1_scenario": scenario} if scenario is not None else {}))
 
 
