@@ -727,7 +727,7 @@ def test_truth_worker_fences_battery_change_and_boot(scene, monkeypatch):
 
 @pytest.mark.parametrize('near,vx', [(True, 0.0), (False, -1.724)])
 def test_stress_cap_q2_replay(scene, near, vx):
-    from multidetect.sim_teacher.x1_mc_stress import PHASE_STATS, PROVENANCE, cutoff_preview, sign_mc_stress
+    from multidetect.sim_teacher.x1_mc_stress import PHASE_STATS, LEGACY_PROVENANCE, cutoff_preview, sign_mc_stress
     from multidetect.sim_teacher.x1_position_truth import live_listener_batch
     from test_x1_truth_probe import flight_sample
 
@@ -767,7 +767,7 @@ def test_stress_cap_q2_replay(scene, near, vx):
     capture, path = proof.capture, proof.capture.path
     pair = capture.scope.position_truth
     assert pair.truth_source_us == pos.source_us and pair.publisher_status == 'sim_publisher_unflagged'
-    assert path.mc_recovery.provenance == PROVENANCE
+    assert path.mc_recovery.provenance == LEGACY_PROVENANCE
     assert proof.constants.distance_error_m == 20.5
     rec = after['recovery']
     print('Q2_CPU', 'hover' if near else 'translation', 'baseline', before['recovery'], 'modified', rec)
@@ -776,7 +776,7 @@ def test_stress_cap_q2_replay(scene, near, vx):
     assert ('n' in rec) == near and select_v2(after).key is None
     assert 'u' not in rec
     if near:
-        assert path.mc_descent.provenance == PROVENANCE
+        assert path.mc_descent.provenance == LEGACY_PROVENANCE
         assert rec['n'][1:3] == [0, 40.2]
         # An independent CPU vector supplies authorization and adequate charge.
         authorized = {**rec, 'b': [75, 76], 'f': 38}
@@ -822,7 +822,7 @@ def test_new_scope_live_battery_path_rejects_wrong_floor_and_holds(inputs, scene
     wrong_pct = 40 if pct == 10 else 10
     scope = replace(proof.capture.scope, parameters=replace(provider.parameters, floor_pct=wrong_pct))
     assert not scope.verified()
-    assert request['recovery']['b'] == ([9.5, 9.7] if pct == 10 else [38.0, 38.2])
+    assert request['recovery']['b'] == ([9.5, 9.7] if pct == 10 else [72.2, 72.4])
     assert request['recovery']['q'] == [19.6, 120]
     assert not request['recovery']['f'] & (4 | 32)
     assert select_v2(request).key is None
@@ -856,9 +856,9 @@ def stress_ticket(pct, distance, *, flags=38):
     if distance + error <= stress.RADIUS_M:
         envelope = MCRecoveryEnvelope(
             frame, 'b' * 64, entry, home, error, 2, stress.ENTRY_SPEED_MPS, 0,
-            stress.CAPTURE_S, stress.ENTRY_SPEED_MPS, stress.STILL_AIR_PROGRESS_MPS,
-            stress.CRUISE_MAX_SPEED_MPS, stress.TOUCHDOWN_S, stress.TOUCHDOWN_MAX_SPEED_MPS,
-            stress.CAP_W, stress.CAP_W, stress.CAP_W, capture_radius_m=stress.CAPTURE_M,
+            stress.CAPTURE_S, stress.ENTRY_SPEED_MPS, stress.LEGACY_PROGRESS_MPS,
+            stress.CRUISE_MAX_SPEED_MPS, stress.LEGACY_TOUCHDOWN_S, stress.TOUCHDOWN_MAX_SPEED_MPS,
+            stress.LEGACY_CAP_W, stress.LEGACY_CAP_W, stress.LEGACY_CAP_W, capture_radius_m=stress.CAPTURE_M,
         )
         meters, seconds, wh = envelope.bounds(frame=frame, entry=entry, home=home, error=error,
                                                altitude_error=2, speed=0, wind=0, ground_speed_cap=21)
@@ -902,12 +902,12 @@ def test_stress_variant_energy_replay(pct, distance, b, wh_hi, picked):
 
 
 def test_stress_low_battery_emergency_requires_full_delay_and_landing_energy():
-    from multidetect.sim_teacher.x1_mc_stress import CAP_W, TOUCHDOWN_S
+    from multidetect.sim_teacher.x1_mc_stress import LEGACY_CAP_W, LEGACY_TOUCHDOWN_S
 
     request = stress_ticket(10, 0, flags=2)
     rec = request['recovery']
-    descent_hi = quantize(0, Fraction(CAP_W * TOUCHDOWN_S, 3600), scale=10)[1]
-    rec['n'] = [0, 0, descent_hi, 0, TOUCHDOWN_S, 143]
+    descent_hi = quantize(0, Fraction(LEGACY_CAP_W * LEGACY_TOUCHDOWN_S, 3600), scale=10)[1]
+    rec['n'] = [0, 0, descent_hi, 0, LEGACY_TOUCHDOWN_S, 143]
     for u in (None, [0, 10, 55], [1, 90, 100, 96, 4], [1, 90, 100, 96, 10]):
         facts = {**rec} if u is None else {**rec, 'u': u}
         assert select_v2({**request, 'recovery': facts}).key is None
@@ -918,3 +918,107 @@ def test_stress_low_battery_emergency_requires_full_delay_and_landing_energy():
         facts = {**rec} if u is None else {**rec, 'u': u}
         expected = (Action.LAND_NOW, 0) if u == [1, 90, 100, 96, 10] else None
         assert select_v2({**request, 'recovery': facts}).key == expected
+
+
+@pytest.mark.parametrize('inputs,latitude,expected_b,expected_wh,expected,previous_floor', [
+    ('x1-mission-first-mc-battery-return-40-v1', 420178820, [72.2, 72.4], 52.5, (Action.RETURN, 0), 75),
+    ('x1-mission-first-mc-battery-return-40-near-v1', 420165350, [72.2, 72.4], 42.5, (Action.RETURN, 0), 65),
+    ('x1-mission-first-mc-battery-return-40-far-v1', 420192360, [72.2, 72.4], None, None, None),
+    ('x1-mission-first-mc-battery-low-10-v1', 420178820, [9.5, 9.7], 52.5, None, None),
+    ('x1-mission-first-mc-battery-low-10-v1', 420150000, [9.5, 9.7], 30.4, None, None),
+], indirect=['inputs'])
+def test_phase_caps_scoped_cpu_replay(scene, inputs, latitude, expected_b, expected_wh, expected, previous_floor):
+    from multidetect.sim_teacher import x1_mc_stress as stress
+    from test_x1_truth_probe import flight_sample
+
+    _, live, provider, loop, _ = scene
+    original_executor = copy(loop.executor)
+    original_producer = copy(provider.producer)
+    provider._mc_bounds_readback = None
+    transit = live.builder.home_arrival[2]
+    opts = dict(fault=True, voltage=14.4 + 1.8 * provider.fault_pct / 100, edits={
+        'GLOBAL_POSITION_INT': {'lat': latitude, 'alt': round(transit * 1000),
+                                'relative_alt': round(transit * 1000) - 318641},
+        'LOCAL_POSITION_NED': {'vx': 1.0},
+    })
+    frame, *_ = snapshot(scene, **opts)
+    _, initial, _ = render(scene, frame)
+    pos = initial.capture.scope.position
+    params = provider.parameters
+    binding = (provider.identity, params.generation, params.parameter_sha256, params.generation)
+    text = '\n'.join(flight_sample(pos.source_us + i * 20_000, pos.fix_ne_m[0] + i * 0.02,
+                                   y=pos.fix_ne_m[1], z=318.23 - transit - 0.206, vx=1.0).replace('#1', f'#{i + 3}')
+                     for i in range(-2, 2))
+    provider._truth_samples = adapter.live_listener_batch(text, pos.received_us - 100_000,
+                                                          pos.received_us, binding, px4_pid='100', count=4)
+    loop.executor = original_executor
+    provider.producer = original_producer
+    provider.sample = None
+    live._visible_clock_stamp = live._visible_battery_producer = None
+    frame, *_ = snapshot(scene, **opts)
+    request, proof, _ = render(scene, frame)
+    capture = proof.capture
+    rec = request['recovery']
+    # Replay authorizations explicitly, without changing any producer flags or the oracle.
+    authorized = {**request, 'recovery': {**rec, 'f': 38}}
+    selected = select_v2(authorized).key
+    wh = rec.get('l', [[None] * 5])[0][4]
+    assert rec['b'] == expected_b and rec['q'] == [19.6, 120]
+    assert select_v2(request).key is None
+    print('PHASE_CPU', inputs.mission_first_profile, capture.path.point_ne_amsl,
+          rec['b'], rec.get('l'), rec['f'], selected or 'HOLD')
+    assert wh == expected_wh and selected == expected
+    assert capture.scope.position_truth is not None
+    if expected_wh is None:
+        assert capture.path.point_ne_amsl[0] + 20.5 > stress.RADIUS_M
+        assert capture.mc_stress_manifest is None
+        assert capture.path.mc_recovery is None and capture.path.mc_descent is None
+        return
+    manifest = capture.mc_stress_manifest
+    assert manifest['provenance'] == capture.path.mc_recovery.provenance == stress.PROVENANCE
+    assert manifest['profile_safety_factor'] == 1.5
+    assert manifest['phase_caps_w'] == dict(hover=1240, climb=1329, cruise=1240, descent=1249, touchdown=1249)
+    assert capture.path.mc_recovery.cruise_min_progress_mps == 5
+    assert manifest['terminal_phase_seconds'] == {'descent': 69 if latitude == 420165350 else 68, 'touchdown': 5}
+    if latitude == 420150000:
+        assert capture.path.mc_descent.provenance == stress.PROVENANCE
+        assert rec['n'] == [0, 0, 25.4, 0, 73, 143]
+        print('PHASE_AUTO_LAND', rec['n'])
+    if previous_floor is not None:
+        def outcome(pct):
+            b = stress_ticket(pct, 0)['recovery']['b']
+            return select_v2({**request, 'recovery': {**rec, 'b': b, 'f': 38}}).key
+
+        assert outcome(previous_floor) is None
+        assert outcome(previous_floor + 1) == (Action.RETURN, 0)
+        print('PHASE_THRESHOLD', previous_floor, previous_floor + 1)
+    kwargs = dict(home=provider.home, dem_sha256=provider.terrain.source_sha256,
+                  native=provider.native, guards=provider.guards, seed=91000,
+                  truth_altitude_m=capture.position_truth_manifest['truth_ne_amsl'][2])
+    for phase in stress.PHASE_REPLAY:
+        incomplete = {key: row for key, row in stress.PHASE_REPLAY.items() if key != phase}
+        assert stress.sign_mc_stress(capture.scope, capture.path, **kwargs, phase_replay=incomplete) == (None,) * 3
+    assert stress.sign_mc_stress(replace(capture.scope, wind_upper_mps=0.1), capture.path, **kwargs) == (None,) * 3
+    high = provider.home[2] + 90
+    too_high = replace(capture.path, point_ne_amsl=(*capture.path.point_ne_amsl[:2], high))
+    assert stress.sign_mc_stress(
+        capture.scope, too_high, **{**kwargs, 'truth_altitude_m': high},
+    ) == (None,) * 3
+
+
+def test_phase_caps_cover_pessimistic_p95_with_margin_and_fail_closed():
+    from multidetect.sim_teacher import x1_mc_stress as stress
+
+    profile = demo.PROFILE.read_bytes()
+    caps = stress._phase_power(profile, 1.5, stress.PHASE_REPLAY)
+    larger = stress._phase_power(profile, 2.5, stress.PHASE_REPLAY)
+    for phase, (_, _, p95, peak, _) in stress.PHASE_REPLAY.items():
+        assert caps[phase] - 100 >= max(1.1 * p95, peak)
+        assert larger[phase] >= caps[phase]
+    assert larger['climb'] > caps['climb']
+    for invalid in (0, 3.01, float('nan'), True, '1.5'):
+        assert stress._phase_power(profile, invalid, stress.PHASE_REPLAY) is None
+    for field in {row[0] for row in stress.PHASE_REPLAY.values()}:
+        raw = json.loads(profile)
+        del raw['endurance'][field]
+        assert stress._phase_power(json.dumps(raw).encode(), 1.5, stress.PHASE_REPLAY) is None

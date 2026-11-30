@@ -10,7 +10,7 @@
     "profile_sha256": "5e9609a9f32c216b204185d1ef56fdb59af3056eb76a28b85ad8306c3c80997c",
     "base_mission_sha256": "c49213012ab9739c316e820f8e9055935a4713ae77a68829eaa7eac0f1884b06",
     "scenarios": {
-      "mc-battery-drop-return-40-near": "4b4e922b3435174b028f109d0b856559d18e3701d70bbd985ebf59cb2a3b92a9"
+      "mc-battery-drop-return-40-near": "11a51f8705101c4714c35fef8645adde202a2cd9f9af6103be02fa9eea1b856c"
     }
   },
   "dem_error_m": {
@@ -37,14 +37,14 @@
       "nominal_floor_pct": 50,
       "nominal_soc_error_pct": 4,
       "fault_drain_s": 1,
-      "fault_floor_pct": 40,
+      "fault_floor_pct": 76,
       "fault_soc_error_pct": 54,
       "max_sample_age_ms": 500,
       "max_voltage_v": 16.2,
       "consumption_error_wh": 95.04
     },
     "basis": "ASSUMED_SIM",
-    "justification": "1800 s/50% 或故障 1 s/40%，500 ms 内分别向上计 1/50 百分点再留 3/4 点滤波量化余量；上限 4×4.05 V，意外出现计量值时扣满 95.04 Wh。"
+    "justification": "1800 s/50% 或故障 1 s/76%，500 ms 内分别向上计 1/50 百分点再留 3/4 点滤波量化余量；上限 4×4.05 V，意外出现计量值时扣满 95.04 Wh。"
   },
   "suffixes": {},
   "px4_native_parameters": {
@@ -60,6 +60,9 @@
       "FW_AIRSPD_MIN": 12,
       "FW_AIRSPD_TRIM": 15,
       "FW_AIRSPD_MAX": 18,
+      "MPC_LAND_ALT1": 10.0,
+      "MPC_LAND_ALT3": 1.0,
+      "MPC_LAND_CRWL": 0.3,
       "RTL_RETURN_ALT": 73
     },
     "basis": "ASSUMED_SIM",
@@ -74,8 +77,8 @@
             344,
             -24,
             24,
-            392.404,
-            412.404
+            392.9694,
+            412.9694
           ],
           "max_entry_speed_mps": 12,
           "legs": [
@@ -84,7 +87,7 @@
               "end": [
                 0.0,
                 0.0,
-                402.404
+                402.9694
               ],
               "padding_ne_m": 30,
               "padding_alt_m": 12,
@@ -115,7 +118,7 @@
           "failure_revalidation_enforced": false
         },
         "basis": "ASSUMED_SIM",
-        "justification": "沿用 Iowa MC 保守的 130 s 返航与 85 s 下降预算；仅在同帧参数、位置、风界和扫掠均通过时可用。"
+        "justification": "SITL 静态扫掠沿用 130 s 返航和 85 s 下降。能量与时长由同帧分相 envelope 独立计算。"
       }
     },
     "land-now": {
@@ -135,7 +138,7 @@
           }
         },
         "basis": "ASSUMED_SIM",
-        "justification": "AUTO.LAND 原地下降，仅在 home 着陆圆内且留 5 m 跟踪余量时可用；1.5/0.7 m/s 下降 84 m 留 85 s，机型最高功率。"
+        "justification": "AUTO.LAND 仅在 home 着陆圆内可用，沿用 5 m 跟踪余量与 85 s 静态扫掠。同帧分相 envelope 独立计算下降与触地的能量和时长。"
       }
     }
   },
@@ -147,13 +150,16 @@
     "site_profile_sha256": "430d661c488f94589f355e12696c14013e5bcf307323311554242b3c8ba38f4f",
     "seed": 91000,
     "package_sha256": "7c2304ab418484cc660c6a7ed150a0377dec3a96b19c32627bdebbf15d83e037",
-    "schedule_sha256": "af8fb13cacae4f4b25c9cac7db7c9346ef175cf8c680cfd98ce908dc5ab3c18a",
+    "schedule_sha256": "a99ff31d96c7772c8ed86e58fb343528338d7817be41efcdbe7c3a5a5a8a8af7",
     "px4_profile": "pinned",
     "home_ne_amsl_m": [
       0.0,
       0.0,
       318.23
     ]
+  },
+  "mc_phase_caps": {
+    "profile_safety_factor": 1.5
   },
   "mission_first": {
     "basis": "ASSUMED_SIM",

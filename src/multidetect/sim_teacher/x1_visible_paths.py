@@ -26,7 +26,7 @@ from multidetect.autonomy.x1_visible_recovery import (
     quantize,
 )
 
-from .x1_mc_stress import cutoff_preview
+from .x1_mc_stress import PROVENANCE as MC_PHASE_CAPS_PROVENANCE, cutoff_preview
 from .x1_native_handoff import AUTO_LAND, AUTO_LOITER, px4_mode
 
 # This collector streams the host's compiled route in PX4 OFFBOARD, not AUTO.MISSION.
@@ -267,7 +267,14 @@ def _bound_path(
               and descent.entry_ne_amsl == frame.position_ne_amsl and _digest(descent.source_sha256)):
             try:
                 peak = _scalar(descent.pack_power_upper_w)
-                if peak > 0 and (descent.max_seconds is None or seconds <= _scalar(descent.max_seconds)):
+                if (peak > 0 and descent.provenance == MC_PHASE_CAPS_PROVENANCE
+                        and descent.max_seconds is not None and 0 < _scalar(descent.max_seconds) <= seconds):
+                    # Geometry was checked over the longer template sweep.
+                    seconds = _scalar(descent.max_seconds)
+                    required_wh = peak * seconds / 3600
+                    bounds_sha256 = descent.source_sha256
+                elif (peak > 0 and descent.provenance != MC_PHASE_CAPS_PROVENANCE
+                      and (descent.max_seconds is None or seconds <= _scalar(descent.max_seconds))):
                     required_wh = peak * seconds / 3600
                     bounds_sha256 = descent.source_sha256
             except ValueError:

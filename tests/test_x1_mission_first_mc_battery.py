@@ -138,6 +138,8 @@ def test_actual_demo_reaches_mock_collector_with_sealed_event_scope(inputs, monk
         assert scenario.motion_evidence.suffixes == {}
         assert set(scenario.motion_evidence.native_returns) == {0, 1}
         assert set(scenario.motion_evidence.native_landings) == {0, 1}
+        for bound in scenario.motion_evidence.native_returns.values():
+            assert bound.legs[0].end == pytest.approx(scenario.motion_evidence.builder.home_arrival)
         executed.append(True)
         raise RuntimeError(finish)
 
@@ -334,3 +336,21 @@ def test_variant_fault_floor_readback_is_profile_scoped():
                     readback.model(fault_pct=expected)
             else:
                 assert float(readback.model(fault_pct=expected)[1]) == actual / 100
+
+
+def test_phase_factor_requires_a_matching_template_pin(tmp_path, monkeypatch):
+    profile = A.MC_BATTERY_CASE_PROFILES['mc-battery-drop-return-40']
+    scope = A.MC_BATTERY_SCOPES[profile]
+    raw = A.generate_mission_first_mc_battery(mode='sim', world=A.WORLD, image=A.IMAGE,
+                                              profile_path=demo.PROFILE, profile_id=profile,
+                                              phase_safety_factor=2.5)
+    path = tmp_path / 'custom-phase-caps.json'
+    data = (json.dumps(raw, ensure_ascii=False, indent=2) + '\n').encode()
+    path.write_bytes(data)
+    assert raw['mc_phase_caps'] == {'profile_safety_factor': 2.5}
+    with pytest.raises(ValueError, match='SHA-256 mismatch'):
+        demo.verified_assumed_mc_battery(path, mission_first_profile=profile)
+    monkeypatch.setattr(A, 'MC_BATTERY_SCOPES', {
+        **A.MC_BATTERY_SCOPES, profile: replace(scope, template_sha256=sha256(data).hexdigest()),
+    })
+    demo.verified_assumed_mc_battery(path, mission_first_profile=profile)

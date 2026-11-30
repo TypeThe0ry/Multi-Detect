@@ -60,6 +60,9 @@
       "FW_AIRSPD_MIN": 12,
       "FW_AIRSPD_TRIM": 15,
       "FW_AIRSPD_MAX": 18,
+      "MPC_LAND_ALT1": 10.0,
+      "MPC_LAND_ALT3": 1.0,
+      "MPC_LAND_CRWL": 0.3,
       "RTL_RETURN_ALT": 73
     },
     "basis": "ASSUMED_SIM",
@@ -115,7 +118,7 @@
           "failure_revalidation_enforced": false
         },
         "basis": "ASSUMED_SIM",
-        "justification": "沿用 Iowa MC 保守的 130 s 返航与 85 s 下降预算；仅在同帧参数、位置、风界和扫掠均通过时可用。"
+        "justification": "SITL 静态扫掠沿用 130 s 返航和 85 s 下降。能量与时长由同帧分相 envelope 独立计算。"
       }
     },
     "land-now": {
@@ -135,7 +138,7 @@
           }
         },
         "basis": "ASSUMED_SIM",
-        "justification": "AUTO.LAND 原地下降，仅在 home 着陆圆内且留 5 m 跟踪余量时可用；1.5/0.7 m/s 下降 84 m 留 85 s，机型最高功率。"
+        "justification": "AUTO.LAND 仅在 home 着陆圆内可用，沿用 5 m 跟踪余量与 85 s 静态扫掠。同帧分相 envelope 独立计算下降与触地的能量和时长。"
       }
     }
   },
@@ -154,6 +157,9 @@
       0.0,
       318.23
     ]
+  },
+  "mc_phase_caps": {
+    "profile_safety_factor": 1.5
   },
   "mission_first": {
     "basis": "ASSUMED_SIM",

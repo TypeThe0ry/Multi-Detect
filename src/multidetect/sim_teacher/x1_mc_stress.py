@@ -6,7 +6,7 @@ from math import ceil, hypot, isfinite
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
 from multidetect.autonomy.x1_mission_first import Quality
-from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT
+from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID
 from multidetect.autonomy.x1_visible_calibration import _digest, position_truth_residual
 from multidetect.autonomy.x1_visible_flight import FlightPreview
 from multidetect.autonomy.x1_visible_recovery import (
@@ -17,20 +17,21 @@ from multidetect.autonomy.x1_visible_recovery import (
 
 from .x1_native_handoff import AUTO_LOITER
 
-PROVENANCE = "ASSUMED_SIM_STRESS_CAP"
+LEGACY_PROVENANCE = "ASSUMED_SIM_STRESS_CAP"
+PROVENANCE = "ASSUMED_SIM_PHASE_CAPS"
 STATS_SHA256 = "f1592cf12bef6f453252ad4ecaf80f8201c6054fac2fc817d201fe25e5f4c13f"
 # Maximum motor demand, rounded upward (not P95), and sample count from the
 # pessimistic-demand reference replay in RESULT-motor-assumed.json.
 PHASE_STATS = (("hover", 1139.928, 14053), ("climb", 1228.954, 21318), ("descent", 1148.843, 32634))
 AVIONICS_W = 100
 MARGIN = Fraction(5, 4)
-CAP_W = 1700
+LEGACY_CAP_W = 1700
 RADIUS_M = 344
 CAPTURE_S = 5
 CAPTURE_M = 25
-STILL_AIR_PROGRESS_MPS = 4
+LEGACY_PROGRESS_MPS = 4
 CRUISE_MAX_SPEED_MPS = 7
-TOUCHDOWN_S = 85
+LEGACY_TOUCHDOWN_S = 85
 TOUCHDOWN_MAX_SPEED_MPS = 2
 ENTRY_SPEED_MPS = 5
 LAND_ENTRY_SPEED_MPS = 2
@@ -48,22 +49,73 @@ def _power_ok(stats):
         and type(w) in (int, float)
         and isfinite(w)
         and w > 0
-        and ceil(MARGIN * (Fraction(str(w)) + AVIONICS_W) / 100) * 100 <= CAP_W
+        and ceil(MARGIN * (Fraction(str(w)) + AVIONICS_W) / 100) * 100 <= LEGACY_CAP_W
         for _, w, n in stats
     )
 
 
+
+# Pessimistic demand reference at 20 mΩ, not the rejected 60 mΩ solve.
+# Each tuple is (profile field, replay phase, P95 W, peak W, sample count).
+# The archived classifier has no dedicated MC translation or touchdown class.
+PHASE_REPLAY = {
+    "hover": ("hover_power_w", "mc_hover", 935.8514814846549, 1139.9274051372383, 14053),
+    "climb": ("climb_power_w", "mc_climb", 870.4105976187994, 1228.9538541951092, 21318),
+    "cruise": ("cruise_power_w", "mc_hover", 935.8514814846549, 1139.9274051372383, 14053),
+    "descent": ("descent_power_w", "mc_descent", 866.2596732869137, 1148.8424118563166, 32634),
+    "touchdown": ("hover_power_w", "mc_descent", 866.2596732869137, 1148.8424118563166, 32634),
+}
+P95_MARGIN = Fraction(11, 10)
+TOUCHDOWN_SETTLE_S = 5
+MAX_ENTRY_AGL_M = 90
+HOME_DATUM_ERROR_M = 1
+
+
+def _phase_power(profile_bytes, factor, replay):
+    if (type(factor) not in (int, float) or not 1 <= factor <= 3
+            or replay != PHASE_REPLAY):
+        return None
+    try:
+        endurance = strict_json_loads(profile_bytes, name="MC phase profile")["endurance"]
+        caps = {}
+        for phase, (field, _, p95, peak, _) in replay.items():
+            watts = endurance[field]
+            if type(watts) not in (int, float) or not isfinite(watts) or watts <= 0:
+                return None
+            caps[phase] = ceil(max(Fraction(str(watts)) * Fraction(str(factor)),
+                                   Fraction(str(p95)) * P95_MARGIN, Fraction(str(peak))) + AVIONICS_W)
+        return caps
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return None
+
+
+def _landing_phases(entry_agl_hi, native):
+    # Only the still-air controller model admits these descent rates. Use the
+    # slower rate across the full blend region, and charge crawl even if no
+    # range reading is available to trigger it. Include contact/settle time.
+    height = Fraction(str(entry_agl_hi))
+    slow_height = min(height, Fraction(str(native["MPC_LAND_ALT1"])))
+    crawl_height = min(slow_height, Fraction(str(native["MPC_LAND_ALT3"])))
+    descent = (height - slow_height) / Fraction(str(native["MPC_Z_V_AUTO_DN"]))
+    descent += (slow_height - crawl_height) / Fraction(str(native["MPC_LAND_SPEED"]))
+    descent += crawl_height / Fraction(str(native["MPC_LAND_CRWL"]))
+    return {"descent": ceil(descent), "touchdown": TOUCHDOWN_SETTLE_S}
+
+
 def sign_mc_stress(
-    scope, path, *, home, dem_sha256, native, guards, truth_altitude_m, seed, stats=PHASE_STATS
+    scope, path, *, home, dem_sha256, native, guards, truth_altitude_m, seed, stats=PHASE_STATS, phase_replay=None
 ):
     """Return independent RTL / AUTO.LAND assumptions bound to this entry."""
     cap, frame = scope.capability, scope.frame
     obs, truth = scope.position, scope.position_truth
+    # Keep the archived/default 17% scope on its original envelope.
+    legacy = cap.profile_id == MC_BATTERY_PROFILE_ID
     if (
         cap.profile_id not in MC_BATTERY_FAULT_PCT
         or not scope.verified()
         or seed != 91000
         or dem_sha256 != cap.dem_sha256
+        or type(scope.wind_upper_mps) not in (int, float)
         or scope.wind_upper_mps != 0
         or path.frame != frame
         or truth is None
@@ -79,7 +131,7 @@ def sign_mc_stress(
         or native.get("RTL_TYPE") != 0
         or native.get("RTL_LAND_DELAY") != 0
         or path.px4_mode != AUTO_LOITER
-        or not _power_ok(stats)
+        or (legacy and not _power_ok(stats))
     ):
         return None, None, None
     template = strict_json_loads(scope.template_bytes, name="MC stress template")
@@ -114,11 +166,48 @@ def sign_mc_stress(
         or not 0 <= path.ground_speed_upper_mps <= ENTRY_SPEED_MPS
         or hypot(entry[0] - home[0], entry[1] - home[1]) + entry_error > RADIUS_M
         or not 0 < entry[2] - path.altitude_error_m - home[2]
-        or entry[2] + path.altitude_error_m - home[2] > 90
+        or entry[2] + path.altitude_error_m - home[2] > MAX_ENTRY_AGL_M
     ):
         return None, None, None
+    progress = LEGACY_PROGRESS_MPS if legacy else native["MPC_XY_CRUISE"]
+    provenance = LEGACY_PROVENANCE if legacy else PROVENANCE
+    if legacy:
+        capture_w = cruise_w = terminal_w = LEGACY_CAP_W
+        terminal_s = LEGACY_TOUCHDOWN_S
+        power_manifest = {"phase_stats": stats, "max_avionics_w": AVIONICS_W,
+                          "margin": float(MARGIN), "cap_w": LEGACY_CAP_W}
+    else:
+        config = template.get("mc_phase_caps", {})
+        if (not isinstance(config, dict) or set(config) != {"profile_safety_factor"}
+                or any(native.get(key) != value for key, value in {
+                    "MPC_Z_V_AUTO_DN": 1.5, "MPC_LAND_SPEED": 0.7, "MPC_LAND_ALT1": 10.0,
+                    "MPC_LAND_ALT3": 1.0, "MPC_LAND_CRWL": 0.3,
+                }.items())):
+            return None, None, None
+        factor = config["profile_safety_factor"]
+        replay = PHASE_REPLAY if phase_replay is None else phase_replay
+        caps = _phase_power(scope.profile_bytes, factor, replay)
+        if caps is None:
+            return None, None, None
+        # HOME_POSITION is admitted with up to 1 m vertical datum error.
+        entry_agl_hi = entry[2] + path.altitude_error_m - home[2] + HOME_DATUM_ERROR_M
+        if entry_agl_hi > MAX_ENTRY_AGL_M:
+            return None, None, None
+        landing = _landing_phases(entry_agl_hi, native)
+        terminal_s = sum(landing.values())
+        # RTL has one terminal slot. Round its time-weighted cap upward so
+        # the energy still covers each independently budgeted terminal phase.
+        terminal_w = ceil(Fraction(sum(caps[p] * t for p, t in landing.items()), terminal_s))
+        capture_w = max(caps["hover"], caps["climb"])
+        cruise_w = caps["cruise"]
+        power_manifest = {
+            "profile_safety_factor": factor, "p95_safety_factor": float(P95_MARGIN),
+            "phase_replay": replay, "phase_caps_w": caps, "max_avionics_w": AVIONICS_W,
+            "entry_agl_upper_m": entry_agl_hi, "terminal_phase_seconds": landing,
+            "terminal_equivalent_cap_w": terminal_w, "cap_w": max(caps.values()),
+        }
     common = manifest = {
-        "provenance": PROVENANCE,
+        "provenance": provenance,
         "frame": asdict(frame),
         "scope_sha256": cap.scope_sha256,
         "template_sha256": cap.template_sha256,
@@ -140,10 +229,7 @@ def sign_mc_stress(
         "entry_altitude_error_m": path.altitude_error_m,
         "entry_speed_upper_mps": path.ground_speed_upper_mps,
         "stats_sha256": STATS_SHA256,
-        "phase_stats": stats,
-        "max_avionics_w": AVIONICS_W,
-        "margin": float(MARGIN),
-        "cap_w": CAP_W,
+        **power_manifest,
     }
     rtl = descent = None
     if (
@@ -157,8 +243,8 @@ def sign_mc_stress(
             action="return",
             phases={
                 "capture": [CAPTURE_S, ENTRY_SPEED_MPS, CAPTURE_M],
-                "cruise": [STILL_AIR_PROGRESS_MPS, CRUISE_MAX_SPEED_MPS],
-                "touchdown": [TOUCHDOWN_S, TOUCHDOWN_MAX_SPEED_MPS],
+                "cruise": [progress, CRUISE_MAX_SPEED_MPS],
+                "touchdown": [terminal_s, TOUCHDOWN_MAX_SPEED_MPS],
             },
         )
         rtl = MCRecoveryEnvelope(
@@ -169,17 +255,17 @@ def sign_mc_stress(
             entry_error,
             path.altitude_error_m,
             ENTRY_SPEED_MPS,
-            0,
+            0 if legacy else scope.wind_upper_mps,
             CAPTURE_S,
             ENTRY_SPEED_MPS,
-            STILL_AIR_PROGRESS_MPS,
+            progress,
             CRUISE_MAX_SPEED_MPS,
-            TOUCHDOWN_S,
+            terminal_s,
             TOUCHDOWN_MAX_SPEED_MPS,
-            CAP_W,
-            CAP_W,
-            CAP_W,
-            provenance=PROVENANCE,
+            capture_w,
+            cruise_w,
+            terminal_w,
+            provenance=provenance,
             capture_radius_m=CAPTURE_M,
         )
         manifest = dict(manifest, rtl=rtl_manifest["phases"], rtl_sha256=rtl.certification_sha256)
@@ -188,15 +274,15 @@ def sign_mc_stress(
         and path.ground_speed_upper_mps <= LAND_ENTRY_SPEED_MPS
     ):
         # The native sweep independently checks the site, pad disk and clearance.
-        land_phases = {"entry": LAND_ENTRY_SPEED_MPS, "full_sweep_seconds": TOUCHDOWN_S}
+        land_phases = {"entry": LAND_ENTRY_SPEED_MPS, "full_sweep_seconds": terminal_s}
         descent_manifest = {**common, "action": "land-now", "phases": land_phases}
         descent = MCImmediateDescentEnvelope(
             frame,
             canonical_sha256(descent_manifest),
             entry,
-            CAP_W,
-            provenance=PROVENANCE,
-            max_seconds=TOUCHDOWN_S,
+            LEGACY_CAP_W if legacy else max(caps["descent"], caps["touchdown"]),
+            provenance=provenance,
+            max_seconds=terminal_s,
         )
         manifest = dict(manifest, land_now=land_phases, land_now_sha256=descent.source_sha256)
     return rtl, descent, manifest if rtl is not None or descent is not None else None
@@ -223,7 +309,10 @@ def cutoff_preview(capture, proof, *, mode):
     # reading. Same energy normalization as the existing battery proof.
     cutoff_wh = Fraction("95.04") * cutoff_soc
     lo, hi = (max(Fraction(0), Fraction(str(w)) - cutoff_wh) for w in b)
-    span = quantize(3600 * lo / CAP_W, 3600 * hi / CONTROLLED_POWER_MIN_W)
+    max_w = manifest.get("cap_w")
+    if type(max_w) is not int or max_w <= 0:
+        return FlightPreview("mc_virtual_cutoff_power_unproven")
+    span = quantize(3600 * lo / max_w, 3600 * hi / CONTROLLED_POWER_MIN_W)
     if span is None or span[0] == 0:
         return FlightPreview("mc_virtual_cutoff_positive_window_unproven")
     contract = dict(
@@ -232,7 +321,7 @@ def cutoff_preview(capture, proof, *, mode):
         scope=manifest,
         cutoff_soc=str(cutoff_soc),
         min_w=CONTROLLED_POWER_MIN_W,
-        max_w=CAP_W,
+        max_w=max_w,
     )
     return FlightPreview(
         "mc_assumed_sim_virtual_cutoff",

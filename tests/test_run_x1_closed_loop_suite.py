@@ -778,7 +778,9 @@ def test_battery_variant_explicit_v2_worker(case_id, tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         suite.parse_args(['--case', case_id])
     args, (case,) = suite.parse_args(['--list-cases', '--wire-v2', '--case', case_id])
-    assert case.opt_in and case.expected == ('hold',)
+    assert case.opt_in
+    expected = 'return' if case_id.endswith(('return-40', 'return-40-near')) else 'hold'
+    assert case.expected == (expected,)
     monkeypatch.setattr(suite, 'local_json', lambda *_, **__: {'choices': [{'message': {'content': '{}'}}]})
     calls = []
     monkeypatch.setattr(demo, 'main', lambda argv, **_: calls.append(argv) or 0)

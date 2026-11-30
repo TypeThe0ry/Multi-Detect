@@ -9,8 +9,9 @@ from . import x1_mission_first as mf
 _MISSION_FIRST_SEAL = object()
 _ISSUED = WeakValueDictionary()
 MC_BATTERY_PROFILE_ID = "x1-mission-first-mc-battery-v1"
-_MC_BATTERY_VARIANTS = (("return-40", 40), ("low-10", 10),
-                        ("return-40-near", 40), ("return-40-far", 40))
+# The historical case/profile identifiers remain stable across floor changes.
+_MC_BATTERY_VARIANTS = (("return-40", 76), ("low-10", 10),
+                        ("return-40-near", 76), ("return-40-far", 76))
 MC_BATTERY_CASE_PROFILES = MappingProxyType({
     "mc-battery-drop": MC_BATTERY_PROFILE_ID,
     **{f"mc-battery-drop-{name}": f"x1-mission-first-mc-battery-{name}-v1"

@@ -452,16 +452,19 @@ def _mc_battery_template(raw, data, *, mode, world, image, mission_first_profile
     scope = assumptions.MC_BATTERY_SCOPES.get(mission_first_profile)
     if scope is None:
         raise ValueError(MC_BATTERY_BINDING_ERROR + ": named profile required")
-    expected = assumptions.generate_mission_first_mc_battery(
-        mode=mode, world=world, image=image, profile_path=PROFILE, profile_id=mission_first_profile,
-    )
     if not isinstance(raw, dict):
         raise ValueError(MC_BATTERY_BINDING_ERROR + ": expected a JSON object")
     assumptions.mission_first_policy_section(raw, profile_id=mission_first_profile)
-    if (set(raw) != set(expected)
-            or hashlib.sha256(data).hexdigest() != scope.template_sha256
-            or canonical_sha256(raw) != canonical_sha256(expected)):
-        raise ValueError(MC_BATTERY_BINDING_ERROR + ": keys or full template SHA-256 mismatch")
+    if hashlib.sha256(data).hexdigest() != scope.template_sha256:
+        raise ValueError(MC_BATTERY_BINDING_ERROR + ": full template SHA-256 mismatch")
+    phase_caps = raw.get("mc_phase_caps", {})
+    factor = phase_caps.get("profile_safety_factor") if isinstance(phase_caps, dict) else None
+    expected = assumptions.generate_mission_first_mc_battery(
+        mode=mode, world=world, image=image, profile_path=PROFILE, profile_id=mission_first_profile,
+        phase_safety_factor=factor,
+    )
+    if set(raw) != set(expected) or canonical_sha256(raw) != canonical_sha256(expected):
+        raise ValueError(MC_BATTERY_BINDING_ERROR + ": template fields mismatch")
 
 
 def verified_assumed_mc_battery(path, *, mission_first_profile):

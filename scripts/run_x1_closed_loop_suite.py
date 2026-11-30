@@ -99,6 +99,7 @@ WIRE_V2_DEFAULT_CASES = ('mc-battery-drop', 'corridor-dogleg')
 MC_BATTERY_VARIANT_CASES = tuple(case for case in assumptions.MC_BATTERY_CASE_PROFILES
                                 if case != 'mc-battery-drop')
 WIRE_V2_CASES = (*WIRE_V2_DEFAULT_CASES, *MC_BATTERY_VARIANT_CASES)
+_MC_BATTERY_RETURN_CASES = frozenset({"mc-battery-drop-return-40", "mc-battery-drop-return-40-near"})
 
 
 CASES = (
@@ -135,7 +136,8 @@ CASES = (
          sentence=CORRIDOR_DOGLEG_SENTENCE, assumed=True, assumed_bounds=CORRIDOR_BOUNDS,
          mission_package=CORRIDOR_DOGLEG_PACKAGE, opt_in=True,
          gate_checks=("unnecessary_actions",)),
-    *(Case(case_id, "mc", ("hold",), 0, 1, 300, 900, "battery_drop",
+    *(Case(case_id, "mc", ("return",) if case_id in _MC_BATTERY_RETURN_CASES else ("hold",),
+           0, 1, 300, 900, "battery_drop",
            assumptions.MC_BATTERY_SCOPES[assumptions.MC_BATTERY_CASE_PROFILES[case_id]].schedule,
            sentence=assumptions.MC_BATTERY_SENTENCE,
            mission_package=assumptions.MC_BATTERY_SCOPES[assumptions.MC_BATTERY_CASE_PROFILES[case_id]].package,
@@ -577,7 +579,7 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
         policy_enabled = getattr(args, "mission_first", False)
         wire_v2 = getattr(args, 'decision_wire_v2', False)
         mc_battery = wire_v2 and case.id in assumptions.MC_BATTERY_CASE_PROFILES
-        hold_variant = mc_battery and case.id in MC_BATTERY_VARIANT_CASES
+        hold_variant = mc_battery and case.expected == ("hold",)
         wire_report = None
         event_path = attempt / "flight/mission-first-events.jsonl"
         events, event_errors = None, []
