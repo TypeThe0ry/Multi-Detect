@@ -639,6 +639,7 @@ def test_mission_first_ast_allowlist():
         "src/multidetect/autonomy/x1_motion_proof.py",
         "src/multidetect/sim_teacher/x1_live_clearance.py",
         "src/multidetect/sim_teacher/x1_visible_paths.py",
+        "src/multidetect/sim_teacher/x1_mc_stress.py",  # scoped MC evidence only
         "src/multidetect/sim_teacher/x1_visible_retask.py",  # scoped retask preview producer
         "src/multidetect/sim_teacher/x1_scenario.py",
     }

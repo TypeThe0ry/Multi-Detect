@@ -180,6 +180,8 @@ class MCRecoveryEnvelope:
     cruise_power_w: float
     touchdown_power_w: float
     basis: str = BASIS
+    provenance: str | None = None
+    capture_radius_m: float | None = None
 
     def bounds(self, *, frame, entry, home, error, altitude_error, speed, wind, ground_speed_cap):
         if (self.basis != BASIS or self.frame != frame or not _digest(self.certification_sha256)
@@ -203,6 +205,8 @@ class MCRecoveryEnvelope:
             if not (v <= capture_speed <= ground_speed_cap and 0 <= landing_speed <= ground_speed_cap):
                 return None
             capture_m = capture * capture_speed
+            if self.capture_radius_m is not None and not 0 <= capture_m <= _scalar(self.capture_radius_m):
+                return None
             chord = chord_upper_m(tuple(map(_scalar, entry[:2])), tuple(map(_scalar, home[:2])))
             # The admitted HOME_POSITION binding permits 1 m of horizontal datum error.
             cruise_s = (chord + error + 1 + capture_m) / (progress - w)
@@ -222,6 +226,8 @@ class MCImmediateDescentEnvelope:
     entry_ne_amsl: tuple[float, float, float]
     pack_power_upper_w: float
     basis: str = BASIS
+    provenance: str | None = None
+    max_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

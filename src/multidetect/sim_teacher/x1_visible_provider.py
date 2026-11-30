@@ -46,8 +46,12 @@ from multidetect.autonomy.x1_visible_recovery import (
 )
 
 from .streams import MavlinkReader
+from .x1_mc_stress import sign_mc_stress
 from .x1_native_handoff import px4_mode
-from .x1_position_truth import TOPIC, LiveTruthSample, live_position_truth
+from .x1_position_truth import TOPIC, live_listener_batch, live_position_truth
+
+_TRUTH_BURST = 4  # ~60 ms at the pinned probe's 51 Hz, one bounded exec per burst.
+_TRUTH_HISTORY = 32
 
 _PX4 = "/opt/px4-gazebo/bin/px4"
 # Archived executable (includes the GZ bridge), independently pinned to this image.
@@ -390,7 +394,7 @@ class SitlVisibleProvider:
             with self.lock:
                 params = self.parameters
             if params is None:
-                self.stop.wait(0.18)
+                self.stop.wait(0.04)
                 continue
             binding = (self.identity, params.generation, params.parameter_sha256, params.generation)
             try:
@@ -400,29 +404,35 @@ class SitlVisibleProvider:
                     return
                 pid = before_pid
                 begin = time.monotonic_ns() // 1000
-                text = command(_PX4 + "-listener", TOPIC, "-i", "0", "-n", "1")
+                text = command(_PX4 + "-listener", TOPIC, "-i", "0", "-n", str(_TRUTH_BURST))
                 end = time.monotonic_ns() // 1000
                 if px4_pid() != pid:
                     self._clear_truth("mc_truth_boot_changed")
                     return
-                reading = LiveTruthSample.read(text, begin, end, binding, px4_pid=pid)
+                readings = live_listener_batch(text, begin, end, binding, px4_pid=pid, count=_TRUTH_BURST)
             except _READ_ERRORS as exc:
                 code = str(exc)
                 self._clear_truth(code if code in {"mc_truth_invalid_fields", "mc_truth_stale"}
                                   else "mc_truth_listener_unavailable")
             else:
-                hrt = reading.row["timestamp"], reading.row["timestamp_sample"]
-                if last_hrt is not None and any(a < b for a, b in zip(hrt, last_hrt, strict=True)):
-                    self._clear_truth("mc_truth_hrt_not_increasing")
-                    return  # A backward HRT invalidates this run's truth stream.
+                fresh = []
+                for reading in readings:
+                    hrt = reading.row["timestamp"], reading.row["timestamp_sample"]
+                    if last_hrt is not None:
+                        if any(a < b for a, b in zip(hrt, last_hrt, strict=True)):
+                            self._clear_truth("mc_truth_hrt_not_increasing")
+                            return  # A backward HRT invalidates this run's truth stream.
+                        if hrt == last_hrt:
+                            continue  # The first notification may repeat the prior publication.
+                    fresh.append(reading)
+                    last_hrt = hrt
                 with self.lock:
                     if self.parameters is not params:
                         self._truth_samples, self._truth_gap = (), "mc_truth_scope_mismatch"
                     else:
-                        self._truth_samples = (*self._truth_samples[-1:], reading)
+                        self._truth_samples = (*self._truth_samples, *fresh)[-_TRUTH_HISTORY:]
                         self._truth_gap = "mc_truth_insufficient_samples"
-                last_hrt = hrt
-            self.stop.wait(0.18)
+            self.stop.wait(0.01)
 
     def _clear_truth(self, reason):
         with self.lock:
@@ -434,9 +444,19 @@ class SitlVisibleProvider:
             return None, "mc_truth_scope_mismatch"
         with self.lock:
             samples, gap = self._truth_samples, self._truth_gap
-        if len(samples) != 2:
+        if len(samples) < 2:
             return None, gap
-        return live_position_truth(position, path, *samples, dem=self.terrain, seed=self._truth_seed)
+        pairs = sorted(zip(samples[:-1], samples[1:], strict=True),
+                       key=lambda pair: abs(pair[1].row["timestamp_sample"] - position.source_us))
+        best_gap = None
+        for previous, current in pairs:
+            evidence, reason = live_position_truth(
+                position, path, previous, current, dem=self.terrain, seed=self._truth_seed,
+            )
+            if evidence is not None:
+                return evidence, None
+            best_gap = best_gap or reason
+        return None, best_gap
 
     def _store_battery(self, params, hrt, before, after, voltage):
         with self.lock:
@@ -487,8 +507,9 @@ class SitlVisibleProvider:
             position, path, position_gaps = self._position(state, now_ns, stamp, point, hb, resets)
         gaps = list(position_gaps)
         live_truth = None
+        stress = None
+        envelope = descent = None
         if self.mc_battery and path is not None:
-            envelope = descent = None
             if self._mc_bounds_readback is not None:
                 # Existing trusted power/readback port. The live listener never uses it.
                 truth = None
@@ -518,10 +539,6 @@ class SitlVisibleProvider:
                     gaps.append(("position_truth", truth_gap))
             else:
                 gaps.append(("position_truth", "mc_bounds_readback_unwired"))
-            if type(envelope) is not MCRecoveryEnvelope:
-                gaps.append(("mc_recovery", "mc_phase_envelope_missing"))
-            if type(descent) is not MCImmediateDescentEnvelope:
-                gaps.append(("mc_descent", "mc_descent_power_missing"))
         scope = VerifiedSITLScope(
             self.cap,
             self.template,
@@ -535,6 +552,25 @@ class SitlVisibleProvider:
             position,
             live_truth.pair if live_truth is not None else None,
         )
+        ext, _ = _mav(state, "EXTENDED_SYS_STATE", self.peer, now_ns, max_age_us=1_500_000)
+        if (live_truth is not None and live_truth.residual_m <= position.fix_and_sync_bound_m
+                and ext and ext.get("vtol_state") == 3 and ext.get("landed_state") == 2
+                and hb and type(hb.get("base_mode")) is int and hb["base_mode"] & 128):
+            path = replace(path, position_truth_sha256=live_truth.pair.truth_source_sha256)
+            envelope, descent, stress = sign_mc_stress(
+                scope, path, home=self.home, dem_sha256=self.terrain.source_sha256,
+                native=self.native, guards=self.guards, seed=self._truth_seed,
+                truth_altitude_m=live_truth.truth_ne_amsl[2],
+            )
+            path = replace(path, mc_recovery=envelope, mc_descent=descent,
+                           position_truth_sha256=path.position_truth_sha256 if stress else None)
+        if self.mc_battery and path is not None:
+            if live_truth is not None and live_truth.residual_m > position.fix_and_sync_bound_m:
+                gaps.append(("position_truth", "mc_position_truth_residual_exceeds_bound"))
+            if type(envelope) is not MCRecoveryEnvelope:
+                gaps.append(("mc_recovery", "mc_phase_envelope_missing"))
+            if type(descent) is not MCImmediateDescentEnvelope:
+                gaps.append(("mc_descent", "mc_descent_power_missing"))
         clock = None
         if (
             hb is not None
@@ -562,13 +598,12 @@ class SitlVisibleProvider:
                 ClockRule.NONE,
                 tuple((action, ClockRule.NONE) for action in _MENU),
             )
-        # No propulsion-cutoff/terminal loss readback in this pin. PR2c must not
-        # infer u from low charge, or from the Gazebo motor power upper bound.
         if clock is None:
             gaps.append(("h", "heartbeat_unavailable" if hb is None else "watchdog_unverified"))
         return VisibleFrameCapture(scope, battery, clock=clock, path=path,
                                    gaps=tuple(gaps), position_truth_manifest=(
-                                       live_truth.manifest if live_truth is not None else None)), self.producer
+                                       live_truth.manifest if live_truth is not None else None),
+                                   mc_stress_manifest=stress), self.producer
 
     def _battery(self, state, now_ns, stamp, hb, sample):
         mode = hb.get("base_mode") if hb else None

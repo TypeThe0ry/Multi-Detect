@@ -26,6 +26,7 @@ from multidetect.autonomy.x1_visible_recovery import (
     quantize,
 )
 
+from .x1_mc_stress import cutoff_preview
 from .x1_native_handoff import AUTO_LAND, AUTO_LOITER, px4_mode
 
 # This collector streams the host's compiled route in PX4 OFFBOARD, not AUTO.MISSION.
@@ -266,11 +267,14 @@ def _bound_path(
               and descent.entry_ne_amsl == frame.position_ne_amsl and _digest(descent.source_sha256)):
             try:
                 peak = _scalar(descent.pack_power_upper_w)
-                if peak > 0:
+                if peak > 0 and (descent.max_seconds is None or seconds <= _scalar(descent.max_seconds)):
                     required_wh = peak * seconds / 3600
                     bounds_sha256 = descent.source_sha256
             except ValueError:
                 pass
+        if (decision.action == "land-now" and scope is not None and scope.position_truth is not None
+                and bounds_sha256 is None):
+            mask &= ~JMask.IMMEDIATE
     time = quantize(displacement / vmax, seconds)
     energy = (None, None) if required_wh is None else quantize(0, required_wh, scale=10, max_units=9999)
     distance = quantize(displacement, d_hi) if decision.action == "return" else None
@@ -569,7 +573,7 @@ def ticket_preview(
                 gaps.append((action, "native_dispatch_gate_or_clearance_unproven"))
             if action == "land-now" and not (proof.j[-1] & JMask.IMMEDIATE):
                 gaps.append((action, "immediate_contact_or_clearance_unproven"))
-            elif mc_battery and action == "land-now" and proof.bounds_sha256 is None:
+            if mc_battery and action == "land-now" and proof.bounds_sha256 is None:
                 gaps.append((action, "mc_descent_power_missing" if readback.mc_descent is None
                              else "mc_descent_power_does_not_cover_entry"))
         elif mc_battery and action == "land-now" and not _digest(readback.position_truth_sha256):
@@ -586,7 +590,10 @@ def ticket_preview(
                              native_route_sha256=native_route_sha)
     if live._visible_dynamics_sha256 is None:
         if mc_battery:
-            return replace(result, flight=FlightPreview("no_registered_propulsion_cutoff_or_loss_envelope"))
+            flight = (cutoff_preview(capture, captured.battery_proof, mode=frame.vtol_state)
+                      if not terminal and captured.clock_continuous
+                      else FlightPreview("noncurrent_control_or_clock"))
+            return replace(result, flight=flight)
         return result
     if terminal or not captured.clock_continuous:
         return replace(result, flight=FlightPreview("noncurrent_control_or_clock"))
