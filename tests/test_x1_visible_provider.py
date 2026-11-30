@@ -2,9 +2,13 @@
 """CPU vectors using the real sealed MC demo entry, no SITL or model process."""
 
 import json
+import os
 from copy import copy
 from dataclasses import replace
 from fractions import Fraction
+import subprocess
+from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -54,7 +58,7 @@ def scene(inputs, monkeypatch):
         monkeypatch.setattr(
             adapter,
             "Thread",
-            lambda **_: SimpleNamespace(start=lambda: None, join=lambda **_: None),
+            lambda **_: SimpleNamespace(start=lambda: None, join=lambda **_: None, is_alive=lambda: False),
         )
         params = {
             **adapter._BATTERY_PINS,
@@ -676,6 +680,9 @@ def test_live_truth_on_off_preserves_control(scene, monkeypatch, fix_lat, expect
     assert proof.constants.distance_error_m >= 20.5
     gaps = loop._visible_evidence_gaps(on[1], on[0], proof, on[3])
     assert gaps["position_truth_sha256"] == pair.truth_source_sha256
+    assert gaps["position_truth_poll"]["join"]["candidates"][0]["reason"] is None
+    assert gaps["position_truth_poll"]["join"]["candidates"][0]["sample_minus_estimate_us"] == 0
+    assert bool(gaps["mc_phase_inputs"]["provider_rejections"]) is not expected_floor
     assert (("mc_recovery", "mc_phase_envelope_missing") in gaps["producer_gaps"]) is not expected_floor
     assert (("mc_descent", "mc_descent_power_missing") in gaps["producer_gaps"]) is not expected_floor
 
@@ -696,33 +703,50 @@ def test_truth_worker_fences_battery_change_and_boot(scene, monkeypatch):
     # Only the truth worker gets these reader calls. The first generation is in flight
     # when the simulated battery write occurs; it cannot seed a new-generation pair.
     calls = []
-    pids = iter(("100", "100", "100", "100", "100", "100", "200"))
-    monkeypatch.setattr(adapter.subprocess, "check_output",
-                        lambda *_, **__: f"PID COMMAND\n{next(pids)} px4\n")
-    clock = iter((1500, 1600, 1780, 1880, 2120, 2220))
+    records = []
+    provider._truth_record = records.append
+    clock = iter((1400, 1500, 1600, 1780, 1880, 2120, 2220, 2230))
     monkeypatch.setattr(adapter.time, "monotonic_ns", lambda: next(clock) * 1_000_000)
     monkeypatch.setattr(provider.stop, "wait", lambda _: None)
     def burst(hrt, x):
         return "\n".join(flight_sample(hrt + i * 20_000, x + i * 0.144).replace("#1", f"#{i + 1}")
                          for i in range(adapter._TRUTH_BURST))
 
-    def command(*args):
-        calls.append(args)
+    def run(argv, **kwargs):
+        calls.append(argv)
+        assert kwargs == {"capture_output": True, "timeout": 4, "check": False}
         if len(calls) == 1:
             with scenario.transport.visible_battery_change():
                 params.update(SIM_BAT_DRAIN=1, SIM_BAT_MIN_PCT=17)
                 assert provider.parameters is None
-            return burst(95_196_000, 118.34430)
+            return subprocess.CompletedProcess(argv, 0, burst(95_196_000, 118.34430).encode()
+                                               + b"\nX1-PX4-BOOT 100:10\n", b"")
         if len(calls) == 2:
             assert provider._truth_samples == ()
-            return burst(95_536_000, 120.79459)
+            return subprocess.CompletedProcess(argv, 0, burst(95_536_000, 120.79459).encode()
+                                               + b"\nX1-PX4-BOOT 100:10\n", b"")
         assert len(provider._truth_samples) == adapter._TRUTH_BURST
         assert provider._truth_samples[0].frame_binding[1] == 1
-        return burst(95_876_000, 123.24488)
+        return subprocess.CompletedProcess(argv, 75, b"\nX1-PX4-BOOT-CHANGED\n", b"")
 
-    provider._poll_truth("fake-docker", "fake-container", command)
-    assert calls == [(adapter._PX4 + "-listener", adapter.TOPIC, "-i", "0", "-n", str(adapter._TRUTH_BURST))] * 3
+    monkeypatch.setattr(adapter.subprocess, "run", run)
+    provider._poll_truth("fake-docker", "fake-container")
+    assert len(calls) == 3
+    for argv in calls:
+        assert argv[:5] == ["fake-docker", "exec", "fake-container", "/bin/sh", "-c"]
+        assert argv[-6:] == [adapter._PX4 + "-listener", adapter.TOPIC, "-i", "0", "-n", str(adapter._TRUTH_BURST)]
     assert provider._truth_samples == () and provider._truth_gap == "mc_truth_boot_changed"
+    start, first, second, third, end = records
+    assert start["event"] == "started" and end["event"] == "exited"
+    assert first["gap"] == "mc_truth_scope_mismatch" and first["cache_count"] == 0
+    assert second["parsed"] and second["cache_count"] == 4 and second["elapsed_us"] == 100_000
+    assert second["samples"][0]["sample_hrt_us"] == 95_536_000
+    raw = burst(95_536_000, 120.79459).encode()
+    assert second["stdout"] == {"bytes": len(raw), "sha256": sha256(raw).hexdigest(),
+                                 "prefix_hex": raw[:adapter._TRUTH_PREFIX_BYTES].hex()}
+    assert third["exit_code"] == 75 and not third["parsed"] and third["gap"] == "mc_truth_boot_changed"
+    assert end["thread"]["started_us"] == 1_400_000 and end["thread"]["exited_us"] == 2_230_000
+
 
 
 @pytest.mark.parametrize('near,vx', [(True, 0.0), (False, -1.724)])
@@ -970,6 +994,7 @@ def test_phase_caps_scoped_cpu_replay(scene, inputs, latitude, expected_b, expec
     assert wh == expected_wh and selected == expected
     assert capture.scope.position_truth is not None
     if expected_wh is None:
+        assert capture.diagnostics["mc_phase_inputs"]["entry_rejections"] == ["entry_radius_exceeded"]
         assert capture.path.point_ne_amsl[0] + 20.5 > stress.RADIUS_M
         assert capture.mc_stress_manifest is None
         assert capture.path.mc_recovery is None and capture.path.mc_descent is None
@@ -1022,3 +1047,112 @@ def test_phase_caps_cover_pessimistic_p95_with_margin_and_fail_closed():
         raw = json.loads(profile)
         del raw['endurance'][field]
         assert stress._phase_power(json.dumps(raw).encode(), 1.5, stress.PHASE_REPLAY) is None
+
+
+def test_real_listener_replay_rejects_old_cache_and_joins_current_cache(scene):
+    from multidetect.sim_teacher.x1_position_truth import LiveTruthSample
+
+    payload = json.loads((Path(__file__).parent / "fixtures/x1_truth_probe1_listener.json").read_text())
+    _, _, provider, _, _ = scene
+    provider._mc_bounds_readback = None
+    frame, *_ = snapshot(scene)
+    capture = frame.mission_first_inputs.visible_proof.capture
+    params = provider.parameters
+    binding = (provider.identity, params.generation, params.parameter_sha256, params.generation)
+    samples = tuple(LiveTruthSample.read(
+        c["stdout"], c["host_begin_monotonic_ns"] // 1000, c["host_end_monotonic_ns"] // 1000,
+        binding, px4_pid="100:10",
+    ) for c in payload["samples"])
+    # Fix the decision between listener completion and the trailing host-side
+    # `docker top` result. Only availability changes. The estimate uses the
+    # same time_boot_ms conversion as the provider. Probe #3 is from a different
+    # capture than the old decision logs, so this is a CPU scheduling replay.
+    publication_slack_us = 2_000
+    assert publication_slack_us < payload["docker_top_elapsed_us"]
+    decision_us = samples[2].host_end_us + publication_slack_us
+    estimate_us = adapter._time_us({"time_boot_ms": 96256}, "time_boot_ms", 1000)
+    stamp = replace(capture.scope.frame, hrt_us=estimate_us, received_us=decision_us)
+    position = replace(capture.scope.position, frame=stamp, source_us=estimate_us,
+                       received_us=decision_us - 8000, fix_ne_m=(125.9, 0.1))
+    path = replace(capture.path, frame=stamp, source_us=position.source_us, received_us=position.received_us,
+                   point_ne_amsl=(*position.fix_ne_m, 403.0))
+    provider._truth_samples = samples[:2]
+    old = {}
+    assert provider.mc_bounds_readback(position, path, diagnostics=old) == (None, "mc_position_truth_join_invalid")
+    assert old["candidates"][0]["clock_rejections"] == ["truth_estimate_hrt_delta_exceeded"]
+    assert old["candidates"][0]["sample_minus_estimate_us"] == -380_000
+    provider._truth_samples = samples
+    new = {}
+    evidence, reason = provider.mc_bounds_readback(position, path, diagnostics=new)
+    assert reason is None and evidence.pair.publisher_status == "sim_publisher_unflagged"
+    assert new["candidates"][0]["sample_minus_estimate_us"] == 0
+    assert evidence.residual_m < position.fix_and_sync_bound_m
+
+
+def test_guarded_listener_exec_verifies_px4_process(tmp_path):
+    import shutil
+    import sys
+    from time import sleep
+
+    px4 = tmp_path / "px4"
+    shutil.copyfile(sys.executable, px4)
+    px4.chmod(0o700)
+    with subprocess.Popen([str(px4), "-c", "from time import sleep; sleep(10)"],
+                          env={**os.environ, "PYTHONHOME": sys.base_prefix}) as process:
+        try:
+            for _ in range(20):
+                try:
+                    if Path(f"/proc/{process.pid}/exe").readlink() == px4:
+                        break
+                except FileNotFoundError:
+                    pass
+                sleep(0.01)
+            else:
+                pytest.fail("stand-in PX4 process did not start")
+            cmd = ["/bin/sh", "-c", adapter._TRUTH_EXEC, "x1-truth", str(px4)]
+            result = subprocess.run([*cmd, "printf", "listener\n"], capture_output=True, check=True, timeout=3)
+            match = adapter._TRUTH_BOOT.search(result.stdout)
+            assert match is not None and match[1].decode() == (
+                f"{process.pid}:" + Path(f"/proc/{process.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+            )
+            assert result.stdout[:match.start()] == b"listener\n"
+            fail = subprocess.run([*cmd, "/bin/sh", "-c", "exit 23"], capture_output=True, timeout=3)
+            assert fail.returncode == 23 and adapter._TRUTH_BOOT.search(fail.stdout)
+            boot_change = subprocess.run([*cmd, "kill", str(process.pid)], capture_output=True, timeout=3)
+            assert boot_change.returncode == 75 and boot_change.stdout.endswith(adapter._TRUTH_BOOT_CHANGED)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+
+
+@pytest.mark.parametrize("outcome,exit_code,kind", [
+    ("permission_denied", 126, None),
+    ("bad_text", 0, "ValueError"),
+    ("timeout", None, "TimeoutExpired"),
+])
+def test_truth_poll_failure_trace(scene, monkeypatch, outcome, exit_code, kind):
+    _, _, provider, _, _ = scene
+    records = []
+    provider._truth_record = records.append
+
+    def run(argv, **kwargs):
+        provider.stop.set()
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"partial\n")
+        if outcome == "bad_text":
+            return subprocess.CompletedProcess(argv, exit_code, b"partial\n\nX1-PX4-BOOT 100:10\n", b"")
+        return subprocess.CompletedProcess(argv, exit_code, b"", b"permission denied\n")
+
+    monkeypatch.setattr(adapter.subprocess, "run", run)
+    provider._poll_truth("fake-docker", "fake-container")
+    _, poll, end = records
+    assert poll["exit_code"] == exit_code and not poll["parsed"] and poll["cache_count"] == 0
+    assert poll["gap"] == ("mc_truth_invalid_fields" if outcome == "bad_text" else
+                           "mc_truth_listener_unavailable")
+    assert (poll["exception"] or {}).get("type") == kind
+    if outcome == "permission_denied":
+        assert bytes.fromhex(poll["stderr"]["prefix_hex"]) == b"permission denied\n"
+    else:
+        assert poll["stdout"]["sha256"] == sha256(b"partial\n").hexdigest()
+    assert not end["thread"]["alive"] and end["thread"]["exited_us"] >= end["thread"]["started_us"]
+    json.dumps(records, allow_nan=False)

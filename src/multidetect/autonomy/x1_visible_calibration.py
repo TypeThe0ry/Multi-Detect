@@ -524,6 +524,7 @@ class VisibleFrameCapture:
     gaps: tuple[tuple[str, str], ...] = ()
     position_truth_manifest: dict | None = None
     mc_stress_manifest: dict | None = None
+    diagnostics: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)

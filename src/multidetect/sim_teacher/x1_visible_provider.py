@@ -14,7 +14,7 @@ import subprocess
 import time
 from contextlib import contextmanager
 from dataclasses import replace
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from pathlib import Path, PurePosixPath
 from threading import Event, Lock, Thread
 
@@ -52,6 +52,7 @@ from .x1_position_truth import TOPIC, live_listener_batch, live_position_truth
 
 _TRUTH_BURST = 4  # ~60 ms at the pinned probe's 51 Hz, one bounded exec per burst.
 _TRUTH_HISTORY = 32
+_TRUTH_PREFIX_BYTES = 256
 
 _PX4 = "/opt/px4-gazebo/bin/px4"
 # Archived executable (includes the GZ bridge), independently pinned to this image.
@@ -85,6 +86,49 @@ _MENU = (
     "return",
 )
 _READ_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError)
+
+# Bind each finite burst to the same PX4 PID and kernel start tick on both
+# sides of the read. Two separate host `docker top` calls delayed publication
+# of an otherwise in-window sample. Use the immutable inspected container ID
+# and keep both guards inside the listener's own exec transaction.
+_TRUTH_EXEC = r"""
+px4=$1
+shift
+identity() {
+    found=
+    for proc in /proc/[0-9]*; do
+        IFS= read -r comm 2>/dev/null < "$proc/comm" || continue
+        [ "$comm" = px4 ] || continue
+        [ "$(readlink "$proc/exe")" = "$px4" ] || continue
+        [ -z "$found" ] || return 1
+        IFS= read -r stat < "$proc/stat" || return 1
+        pid=${proc##*/}
+        set -- ${stat##*) }
+        [ "$#" -ge 20 ] || return 1
+        found=$pid:${20}
+    done
+    [ -n "$found" ] && printf '%s\n' "$found"
+}
+before=$(identity) || { printf 'x1-truth: pid unavailable\n' >&2; exit 74; }
+"$@"
+status=$?
+after=$(identity) || after=
+if [ "$before" != "$after" ]; then
+    printf '\nX1-PX4-BOOT-CHANGED\n'
+    exit 75
+fi
+printf '\nX1-PX4-BOOT %s\n' "$before"
+exit "$status"
+"""
+_TRUTH_BOOT = re.compile(rb"\nX1-PX4-BOOT ([0-9]+:[0-9]+)\n\Z")
+_TRUTH_BOOT_CHANGED = b"\nX1-PX4-BOOT-CHANGED\n"
+
+
+def _truth_summary(data):
+    data = data or b""
+    return {"bytes": len(data), "sha256": sha256(data).hexdigest(),
+            "prefix_hex": data[:_TRUTH_PREFIX_BYTES].hex()}
+
 
 
 def _sha(path):
@@ -179,7 +223,7 @@ class SitlVisibleProvider:
     """One instance and one monotonic battery producer per owned collection run."""
 
     def __init__(self, capability, template_bytes, profile_bytes, *, terrain, revision, home, pad,
-                 mc_bounds_readback=None, truth_seed=None):
+                 mc_bounds_readback=None, truth_seed=None, truth_diagnostics=False):
         if not is_issued(capability):
             raise ValueError("visible provider requires issued SITL mission-first policy")
         self.cap = capability
@@ -197,6 +241,12 @@ class SitlVisibleProvider:
         self._truth_thread = None
         self._truth_samples = ()
         self._truth_gap = "mc_position_truth_missing"
+        self._truth_record = None
+        self._truth_diagnostics = truth_diagnostics
+        self._truth_started_us = self._truth_exited_us = None
+        self._truth_exception = self._truth_trace_error = None
+        self._truth_sequence = 0
+        self._truth_container_id = None
         self.native = strict_json_loads(template_bytes, name="visible template")[
             "px4_native_parameters"
         ]["value"]
@@ -226,6 +276,7 @@ class SitlVisibleProvider:
     ):
         """Acquire static bindings once, before arming. A refusal does not abort SITL."""
         self.watchdog, self._watchdog_margin_s = watchdog, watchdog_margin_s
+        self._truth_record = record if self._truth_diagnostics else None
         try:
             identity, model_sha = _inspect(docker, container, world, self.cap, peer, command)
             if (
@@ -264,12 +315,16 @@ class SitlVisibleProvider:
             )
             self.thread.start()
             if self._truth_seed is not None:
+                self._truth_container_id = identity.boot.split("/", 1)[0]
                 self._truth_thread = Thread(
-                    target=self._poll_truth, args=(docker, identity.boot.split("/", 1)[0], command),
+                    target=self._poll_truth, args=(docker, self._truth_container_id),
                     name="x1-visible-truth", daemon=True,
                 )
                 self._truth_thread.start()
         except _READ_ERRORS as exc:
+            if self._truth_seed is not None:
+                self._truth_exception = self._exception_details(exc)
+                self._trace_truth("prepare_failed")
             record(
                 {
                     "message_type": "scenario_visible_provider",
@@ -381,16 +436,44 @@ class SitlVisibleProvider:
                     pass
             self.stop.wait(0.08)
 
-    def _poll_truth(self, docker, container_id, command):
-        # Separate worker: a slow listener cannot delay battery/reset reads or control.
-        def px4_pid():
-            text = subprocess.check_output(
-                [docker, "top", container_id, "-eo", "pid,comm"], text=True, timeout=1
-            )
-            (pid,) = re.findall(r"(?m)^\s*(\d+)\s+(?:\S*/)?px4\s*$", text)
-            return pid
+    def _truth_thread_state(self):
+        return {"started_us": self._truth_started_us, "exited_us": self._truth_exited_us,
+                "alive": (self._truth_thread is not None and self._truth_exited_us is None
+                          and self._truth_thread.is_alive()),
+                "exception": self._truth_exception, "trace_error": self._truth_trace_error,
+                "container_id": self._truth_container_id}
 
-        pid = None
+    @staticmethod
+    def _exception_details(exc):
+        return {"type": type(exc).__name__, "message": str(exc)[:256]}
+
+    def _trace_truth(self, event, **details):
+        if self._truth_record is None:
+            return
+        try:
+            self._truth_record({"message_type": "scenario_visible_truth_poll", "event": event,
+                                "thread": self._truth_thread_state(), **details})
+        except Exception as exc:
+            # Trace failures cannot change samples, gates or flight execution.
+            self._truth_trace_error = self._exception_details(exc)
+
+    def _poll_truth(self, docker, container_id):
+        self._truth_started_us = time.monotonic_ns() // 1000
+        self._trace_truth("started")
+        try:
+            self._run_truth_poll(docker, container_id)
+        except Exception as exc:
+            self._truth_exception = self._exception_details(exc)
+            self._clear_truth("mc_truth_listener_unavailable")
+        finally:
+            self._truth_exited_us = time.monotonic_ns() // 1000
+            self._trace_truth("exited", gap=self._truth_gap)
+
+    def _run_truth_poll(self, docker, container_id):
+        # Separate worker: a slow listener cannot delay battery/reset reads or control.
+        listener = (_PX4 + "-listener", TOPIC, "-i", "0", "-n", str(_TRUTH_BURST))
+        argv = [docker, "exec", container_id, "/bin/sh", "-c", _TRUTH_EXEC, "x1-truth", _PX4, *listener]
+        boot = None
         last_hrt = None
         while not self.stop.is_set():
             with self.lock:
@@ -399,62 +482,114 @@ class SitlVisibleProvider:
                 self.stop.wait(0.04)
                 continue
             binding = (self.identity, params.generation, params.parameter_sha256, params.generation)
+            result = exc_info = reason = None
+            out = err = b""
+            parsed = False
+            readings = ()
+            fatal = False
+            begin = time.monotonic_ns() // 1000
             try:
-                before_pid = px4_pid()
-                if pid is not None and before_pid != pid:
-                    self._clear_truth("mc_truth_boot_changed")
-                    return
-                pid = before_pid
-                begin = time.monotonic_ns() // 1000
-                text = command(_PX4 + "-listener", TOPIC, "-i", "0", "-n", str(_TRUTH_BURST))
+                result = subprocess.run(argv, capture_output=True, timeout=4, check=False)
                 end = time.monotonic_ns() // 1000
-                if px4_pid() != pid:
-                    self._clear_truth("mc_truth_boot_changed")
-                    return
-                readings = live_listener_batch(text, begin, end, binding, px4_pid=pid, count=_TRUTH_BURST)
+                out, err = result.stdout, result.stderr
+                tag = _TRUTH_BOOT.search(out)
+                if tag is not None:
+                    out = out[:tag.start()]
+                    observed_boot = tag[1].decode("ascii")
+                    if boot is not None and boot != observed_boot:
+                        reason, fatal = "mc_truth_boot_changed", True
+                    boot = observed_boot
+                elif out.endswith(_TRUTH_BOOT_CHANGED):
+                    out = out[:-len(_TRUTH_BOOT_CHANGED)]
+                    reason, fatal = "mc_truth_boot_changed", True
+                if reason is None:
+                    if tag is None or result.returncode:
+                        reason = "mc_truth_listener_unavailable"
+                    else:
+                        # Keep ASCII parser strict, and hash the unchanged raw bytes in trace.
+                        readings = live_listener_batch(out.decode("utf-8"), begin, end, binding,
+                                                       px4_pid=boot, count=_TRUTH_BURST)
+                        parsed = True
             except _READ_ERRORS as exc:
+                end = time.monotonic_ns() // 1000
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    out, err = exc.stdout, exc.stderr
+                exc_info = self._exception_details(exc)
                 code = str(exc)
-                self._clear_truth(code if code in {"mc_truth_invalid_fields", "mc_truth_stale"}
-                                  else "mc_truth_listener_unavailable")
-            else:
-                fresh = []
+                reason = (code if code in {"mc_truth_invalid_fields", "mc_truth_stale"}
+                          else "mc_truth_invalid_fields" if result is not None
+                          else "mc_truth_listener_unavailable")
+            fresh = []
+            if parsed:
                 for reading in readings:
                     hrt = reading.row["timestamp"], reading.row["timestamp_sample"]
                     if last_hrt is not None:
                         if any(a < b for a, b in zip(hrt, last_hrt, strict=True)):
-                            self._clear_truth("mc_truth_hrt_not_increasing")
-                            return  # A backward HRT invalidates this run's truth stream.
+                            reason, fatal = "mc_truth_hrt_not_increasing", True
+                            break
                         if hrt == last_hrt:
                             continue  # The first notification may repeat the prior publication.
                     fresh.append(reading)
                     last_hrt = hrt
-                with self.lock:
-                    if self.parameters is not params:
-                        self._truth_samples, self._truth_gap = (), "mc_truth_scope_mismatch"
-                    else:
-                        self._truth_samples = (*self._truth_samples, *fresh)[-_TRUTH_HISTORY:]
-                        self._truth_gap = "mc_truth_insufficient_samples"
+            with self.lock:
+                if self.parameters is not params and reason is None:
+                    reason = "mc_truth_scope_mismatch"
+                if reason is None:
+                    self._truth_samples = (*self._truth_samples, *fresh)[-_TRUTH_HISTORY:]
+                    self._truth_gap = "mc_truth_insufficient_samples"
+                else:
+                    self._truth_samples, self._truth_gap = (), reason
+                if self._truth_diagnostics:
+                    self._truth_sequence += 1
+                sequence = self._truth_sequence
+                cache_count = len(self._truth_samples)
+            if self._truth_diagnostics:
+                self._trace_truth("poll", sequence=sequence, listener=list(listener), boot=boot,
+                                  generation=params.generation, begin_us=begin, end_us=end,
+                                  elapsed_us=end - begin, exit_code=result.returncode if result else None,
+                                  stdout=_truth_summary(out), stderr=_truth_summary(err), parsed=parsed,
+                                  samples=[{"hrt_us": r.row["timestamp"],
+                                            "sample_hrt_us": r.row["timestamp_sample"],
+                                            "raw_sha256": r.sha256} for r in readings],
+                                  cache_count=cache_count, gap=reason, exception=exc_info)
+            if fatal:
+                return
             self.stop.wait(0.01)
 
     def _clear_truth(self, reason):
         with self.lock:
             self._truth_samples, self._truth_gap = (), reason
 
-    def mc_bounds_readback(self, position, path):
+    def mc_bounds_readback(self, position, path, *, diagnostics=None):
         """Join the latest cached samples to this frame; no I/O or power certification."""
+        with self.lock:
+            samples, gap, sequence = self._truth_samples, self._truth_gap, self._truth_sequence
+        if diagnostics is not None:
+            diagnostics.update(estimate_hrt_us=position.source_us, frame_hrt_us=position.frame.hrt_us,
+                               estimate_received_us=position.received_us, frame_received_us=position.frame.received_us,
+                               estimate_clock="GLOBAL_POSITION_INT.time_boot_ms × 1000", cache_count=len(samples),
+                               cache_gap=gap, poll_sequence=sequence, candidates=[])
         if self.terrain.source_sha256 != self.cap.dem_sha256:
             return None, "mc_truth_scope_mismatch"
-        with self.lock:
-            samples, gap = self._truth_samples, self._truth_gap
         if len(samples) < 2:
             return None, gap
         pairs = sorted(zip(samples[:-1], samples[1:], strict=True),
                        key=lambda pair: abs(pair[1].row["timestamp_sample"] - position.source_us))
         best_gap = None
         for previous, current in pairs:
-            evidence, reason = live_position_truth(
-                position, path, previous, current, dem=self.terrain, seed=self._truth_seed,
-            )
+            candidate = None if diagnostics is None else {
+                "truth_raw_sha256": current.sha256,
+                "truth_sample_hrt_us": current.row["timestamp_sample"],
+                "truth_publish_hrt_us": current.row["timestamp"],
+                "sample_minus_estimate_us": current.row["timestamp_sample"] - position.source_us,
+                "frame_minus_publish_us": position.frame.hrt_us - current.row["timestamp"],
+                "frame_minus_truth_end_us": position.frame.received_us - current.host_end_us,
+                "frame_minus_truth_oldest_us": position.frame.received_us - current.oldest_host_us,
+            }
+            evidence, reason = live_position_truth(position, path, previous, current, dem=self.terrain,
+                                                   seed=self._truth_seed, diagnostics=candidate)
+            if candidate is not None:
+                diagnostics["candidates"].append({**candidate, "reason": reason})
             if evidence is not None:
                 return evidence, None
             best_gap = best_gap or reason
@@ -511,6 +646,9 @@ class SitlVisibleProvider:
         live_truth = None
         stress = None
         envelope = descent = None
+        diagnose = self._truth_diagnostics and self.mc_battery
+        truth_join = {} if diagnose else None
+        phase_inputs = {} if diagnose else None
         if self.mc_battery and path is not None:
             if self._mc_bounds_readback is not None:
                 # Existing trusted power/readback port. The live listener never uses it.
@@ -534,7 +672,7 @@ class SitlVisibleProvider:
                                    mc_descent=descent if type(descent) is MCImmediateDescentEnvelope else None)
             elif self._truth_seed is not None:
                 try:
-                    live_truth, truth_gap = self.mc_bounds_readback(position, path)
+                    live_truth, truth_gap = self.mc_bounds_readback(position, path, diagnostics=truth_join)
                 except _READ_ERRORS:
                     truth_gap = "mc_bounds_readback_failed"
                 if live_truth is None:
@@ -555,14 +693,27 @@ class SitlVisibleProvider:
             live_truth.pair if live_truth is not None else None,
         )
         ext, _ = _mav(state, "EXTENDED_SYS_STATE", self.peer, now_ns, max_age_us=1_500_000)
-        if (live_truth is not None and live_truth.residual_m <= position.fix_and_sync_bound_m
-                and ext and ext.get("vtol_state") == 3 and ext.get("landed_state") == 2
-                and hb and type(hb.get("base_mode")) is int and hb["base_mode"] & 128):
+        residual_ok = live_truth is not None and live_truth.residual_m <= position.fix_and_sync_bound_m
+        airborne_mc = bool(ext and ext.get("vtol_state") == 3 and ext.get("landed_state") == 2)
+        armed = bool(hb and type(hb.get("base_mode")) is int and hb["base_mode"] & 128)
+        if phase_inputs is not None:
+            phase_inputs.update({"provider_rejections": [reason for blocked, reason in (
+                (path is None, "position_or_path_readback_missing"),
+                (scope.position_truth is None, "joined_position_truth_missing"),
+                (live_truth is not None and not residual_ok, "position_truth_residual_exceeds_bound"),
+                (not airborne_mc, "extended_sys_state_airborne_mc_unverified"),
+                (not armed, "heartbeat_armed_unverified"),
+            ) if blocked], "residual_m": live_truth.residual_m if live_truth is not None else None,
+                "residual_limit_m": position.fix_and_sync_bound_m if position is not None else None,
+                "vtol_state": ext.get("vtol_state") if ext else None,
+                "landed_state": ext.get("landed_state") if ext else None,
+                "base_mode": hb.get("base_mode") if hb else None})
+        if residual_ok and airborne_mc and armed:
             path = replace(path, position_truth_sha256=live_truth.pair.truth_source_sha256)
             envelope, descent, stress = sign_mc_stress(
                 scope, path, home=self.home, dem_sha256=self.terrain.source_sha256,
                 native=self.native, guards=self.guards, seed=self._truth_seed,
-                truth_altitude_m=live_truth.truth_ne_amsl[2],
+                truth_altitude_m=live_truth.truth_ne_amsl[2], diagnostics=phase_inputs,
             )
             path = replace(path, mc_recovery=envelope, mc_descent=descent,
                            position_truth_sha256=path.position_truth_sha256 if stress else None)
@@ -602,10 +753,16 @@ class SitlVisibleProvider:
             )
         if clock is None:
             gaps.append(("h", "heartbeat_unavailable" if hb is None else "watchdog_unverified"))
+        diagnostics = None
+        if diagnose:
+            diagnostics = {"position_truth_poll": {"thread": self._truth_thread_state(),
+                                                   "join": truth_join,
+                                                   "gap": next((r for g, r in gaps if g == "position_truth"), None)},
+                           "mc_phase_inputs": phase_inputs}
         return VisibleFrameCapture(scope, battery, clock=clock, path=path,
                                    gaps=tuple(gaps), position_truth_manifest=(
                                        live_truth.manifest if live_truth is not None else None),
-                                   mc_stress_manifest=stress), self.producer
+                                   mc_stress_manifest=stress, diagnostics=diagnostics), self.producer
 
     def _battery(self, state, now_ns, stamp, hb, sample):
         mode = hb.get("base_mode") if hb else None

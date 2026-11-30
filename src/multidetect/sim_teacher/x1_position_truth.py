@@ -542,7 +542,7 @@ def collect_position_truth(
         return None
 
 
-def live_position_truth(position, path, previous, current, *, dem, seed):
+def live_position_truth(position, path, previous, current, *, dem, seed, diagnostics=None):
     """Join the latest background pair to an unchanged estimate and path."""
     frame = position.frame
     identity = frame.identity
@@ -577,10 +577,17 @@ def live_position_truth(position, path, previous, current, *, dem, seed):
     if reason is not None:
         return None, reason
     row = current.row
-    if (frame.age(source_us=position.source_us, received_us=position.received_us,
-                  timebase=position.timebase) is None
-            or not -JOIN_US <= frame.hrt_us - row["timestamp"] <= MAX_AGE_US
-            or abs(row["timestamp_sample"] - position.source_us) > JOIN_US):
+    estimate_current = frame.age(source_us=position.source_us, received_us=position.received_us,
+                                 timebase=position.timebase) is not None
+    publish_current = -JOIN_US <= frame.hrt_us - row["timestamp"] <= MAX_AGE_US
+    sample_aligned = abs(row["timestamp_sample"] - position.source_us) <= JOIN_US
+    if not (estimate_current and publish_current and sample_aligned):
+        if diagnostics is not None:
+            diagnostics["clock_rejections"] = [reason for ok, reason in (
+                (estimate_current, "estimate_outside_frame_age"),
+                (publish_current, "truth_publication_outside_frame_hrt"),
+                (sample_aligned, "truth_estimate_hrt_delta_exceeded"),
+            ) if not ok]
         return None, "mc_position_truth_join_invalid"
     point = ned_to_dem(dem, tuple(row[k] for k in ("x", "y", "z")), ref_lat=row["ref_lat"],
                        ref_lon=row["ref_lon"], ref_alt=row["ref_alt"], altitude_datum="AMSL")
@@ -603,6 +610,8 @@ def live_position_truth(position, path, previous, current, *, dem, seed):
                              "mc", seed, row["timestamp_sample"], canonical_sha256(manifest), status)
     residual = _chord_residual(pair)
     if residual is None:
+        if diagnostics is not None:
+            diagnostics["clock_rejections"] = ["truth_pair_residual_unverifiable"]
         return None, "mc_position_truth_join_invalid"
     return TruthEvidence(pair, residual, point, manifest), None
 
@@ -610,7 +619,7 @@ def live_position_truth(position, path, previous, current, *, dem, seed):
 def _live_sample_manifest(sample):
     return {"raw_sha256": sample.sha256, "fields": sample.row,
             "host_begin_us": sample.host_begin_us, "received_us": sample.host_end_us,
-            "oldest_host_us": sample.oldest_host_us, "px4_host_pid": sample.px4_pid}
+            "oldest_host_us": sample.oldest_host_us, "px4_process_identity": sample.px4_pid}
 
 
 def position_truth_residual(

@@ -103,71 +103,81 @@ def _landing_phases(entry_agl_hi, native):
 
 
 def sign_mc_stress(
-    scope, path, *, home, dem_sha256, native, guards, truth_altitude_m, seed, stats=PHASE_STATS, phase_replay=None
+    scope, path, *, home, dem_sha256, native, guards, truth_altitude_m, seed, stats=PHASE_STATS,
+    phase_replay=None, diagnostics=None,
 ):
     """Return independent RTL / AUTO.LAND assumptions bound to this entry."""
     cap, frame = scope.capability, scope.frame
     obs, truth = scope.position, scope.position_truth
     # Keep the archived/default 17% scope on its original envelope.
     legacy = cap.profile_id == MC_BATTERY_PROFILE_ID
-    if (
-        cap.profile_id not in MC_BATTERY_FAULT_PCT
-        or not scope.verified()
-        or seed != 91000
-        or dem_sha256 != cap.dem_sha256
-        or type(scope.wind_upper_mps) not in (int, float)
-        or scope.wind_upper_mps != 0
-        or path.frame != frame
-        or truth is None
-        or obs != truth.observation
-        or obs is None
-        or obs.fix_ne_m != path.point_ne_amsl[:2]
-        or (obs.source_us, obs.received_us, obs.timebase)
-        != (path.source_us, path.received_us, path.timebase)
-        or path.position_truth_sha256 != truth.truth_source_sha256
-        or not _digest(path.source_sha256)
-        or dict(path.native_parameters) != native
-        or native.get("MPC_XY_CRUISE") != 5
-        or native.get("RTL_TYPE") != 0
-        or native.get("RTL_LAND_DELAY") != 0
-        or path.px4_mode != AUTO_LOITER
-        or (legacy and not _power_ok(stats))
-    ):
+    def rejected(stage, checks):
+        failures = [name for name, passed in checks if not passed]
+        if diagnostics is not None and failures:
+            diagnostics[stage] = failures
+        return bool(failures)
+
+    if rejected("scope_rejections", (
+        ("mc_battery_profile_unregistered", cap.profile_id in MC_BATTERY_FAULT_PCT),
+        ("verified_sitl_readback_missing", scope.verified()),
+        ("seed_mismatch", seed == 91000),
+        ("dem_binding_mismatch", dem_sha256 == cap.dem_sha256),
+        ("still_air_unverified", type(scope.wind_upper_mps) in (int, float) and scope.wind_upper_mps == 0),
+        ("same_frame_path_missing", path.frame == frame),
+        ("same_frame_truth_missing", obs is not None and truth is not None and obs == truth.observation),
+        ("estimate_path_position_mismatch", obs is not None and obs.fix_ne_m == path.point_ne_amsl[:2]),
+        ("estimate_path_clock_mismatch", obs is not None and (obs.source_us, obs.received_us, obs.timebase)
+         == (path.source_us, path.received_us, path.timebase)),
+        ("path_truth_digest_mismatch", truth is not None
+         and path.position_truth_sha256 == truth.truth_source_sha256),
+        ("path_digest_missing", _digest(path.source_sha256)),
+        ("effective_native_parameters_mismatch", dict(path.native_parameters) == native),
+        ("native_rtl_parameters_unsupported",
+         native.get("MPC_XY_CRUISE") == 5 and native.get("RTL_TYPE") == 0 and native.get("RTL_LAND_DELAY") == 0),
+        ("auto_loiter_unverified", path.px4_mode == AUTO_LOITER),
+        ("legacy_power_stats_invalid", not legacy or _power_ok(stats)),
+    )):
         return None, None, None
     template = strict_json_loads(scope.template_bytes, name="MC stress template")
     parameters = scope.parameters
-    if (
-        native != template["px4_native_parameters"]["value"]
-        or tuple(template["mc_battery"]["home_ne_amsl_m"]) != home
-        or canonical_sha256(
+    residual = position_truth_residual(truth)
+    if rejected("binding_rejections", (
+        ("native_template_mismatch", native == template["px4_native_parameters"]["value"]),
+        ("home_template_datum_mismatch", tuple(template["mc_battery"]["home_ne_amsl_m"]) == home),
+        ("parameter_digest_mismatch", canonical_sha256(
             {**guards, "SIM_BAT_DRAIN": parameters.drain_s, "SIM_BAT_MIN_PCT": parameters.floor_pct}
-        )
-        != frame.parameter_sha256
-        or (residual := position_truth_residual(truth)) is None
-        or residual > obs.fix_and_sync_bound_m
-    ):
+        ) == frame.parameter_sha256),
+        ("truth_residual_outside_bound", residual is not None and residual <= obs.fix_and_sync_bound_m),
+    )):
         return None, None, None
     entry = path.point_ne_amsl
-    # Allow the same 20.5 m maximum entry error admitted by PR150.
+    # This stress-cap assumption is confined to the fixed PR2a envelope
+    # admitted by PR150.
     entry_error = 20.5
-    if (
-        not all(
-            isfinite(v)
-            for v in (
-                *home,
-                *entry,
-                truth_altitude_m,
-                path.altitude_error_m,
-                path.ground_speed_upper_mps,
-            )
-        )
-        or not 0 <= path.altitude_error_m <= 3
-        or abs(entry[2] - truth_altitude_m) > path.altitude_error_m
-        or not 0 <= path.ground_speed_upper_mps <= ENTRY_SPEED_MPS
-        or hypot(entry[0] - home[0], entry[1] - home[1]) + entry_error > RADIUS_M
-        or not 0 < entry[2] - path.altitude_error_m - home[2]
-        or entry[2] + path.altitude_error_m - home[2] > MAX_ENTRY_AGL_M
-    ):
+    if rejected("entry_rejections", (("entry_measurement_non_finite", all(isfinite(v) for v in (
+        *home, *entry, truth_altitude_m, path.altitude_error_m, path.ground_speed_upper_mps,
+    ))),)):
+        return None, None, None
+    altitude_error = path.altitude_error_m
+    height = entry[2] - home[2]
+    radius = hypot(entry[0] - home[0], entry[1] - home[1]) + entry_error
+    if diagnostics is not None:
+        diagnostics["entry"] = {"ground_speed_upper_mps": path.ground_speed_upper_mps,
+                                "ground_speed_limit_mps": ENTRY_SPEED_MPS,
+                                "radius_upper_m": radius, "radius_limit_m": RADIUS_M,
+                                "altitude_error_m": altitude_error, "altitude_error_limit_m": 3,
+                                "truth_vertical_error_m": abs(entry[2] - truth_altitude_m),
+                                "agl_lower_m": height - altitude_error, "agl_upper_m": height + altitude_error,
+                                "agl_limit_m": MAX_ENTRY_AGL_M}
+    if rejected("entry_rejections", (
+        ("altitude_error_bound_exceeded", 0 <= altitude_error <= 3),
+        ("truth_vertical_error_exceeded", abs(entry[2] - truth_altitude_m) <= altitude_error),
+        ("entry_speed_exceeded", 0 <= path.ground_speed_upper_mps <= ENTRY_SPEED_MPS),
+        ("entry_radius_exceeded", radius <= RADIUS_M),
+        ("positive_entry_agl_unverified", 0 < entry[2] - altitude_error - home[2]),
+        # Keep the exact arithmetic used for admission.
+        ("entry_agl_exceeded", entry[2] + altitude_error - home[2] <= MAX_ENTRY_AGL_M),
+    )):
         return None, None, None
     progress = LEGACY_PROGRESS_MPS if legacy else native["MPC_XY_CRUISE"]
     provenance = LEGACY_PROVENANCE if legacy else PROVENANCE
@@ -178,20 +188,26 @@ def sign_mc_stress(
                           "margin": float(MARGIN), "cap_w": LEGACY_CAP_W}
     else:
         config = template.get("mc_phase_caps", {})
-        if (not isinstance(config, dict) or set(config) != {"profile_safety_factor"}
-                or any(native.get(key) != value for key, value in {
-                    "MPC_Z_V_AUTO_DN": 1.5, "MPC_LAND_SPEED": 0.7, "MPC_LAND_ALT1": 10.0,
-                    "MPC_LAND_ALT3": 1.0, "MPC_LAND_CRWL": 0.3,
-                }.items())):
+        if rejected("phase_rejections", (
+            ("phase_cap_config_missing_or_invalid",
+             isinstance(config, dict) and set(config) == {"profile_safety_factor"}),
+            *((f"native_descent_parameter:{key}", native.get(key) == value) for key, value in {
+                "MPC_Z_V_AUTO_DN": 1.5, "MPC_LAND_SPEED": 0.7, "MPC_LAND_ALT1": 10.0,
+                "MPC_LAND_ALT3": 1.0, "MPC_LAND_CRWL": 0.3,
+            }.items()),
+        )):
             return None, None, None
         factor = config["profile_safety_factor"]
         replay = PHASE_REPLAY if phase_replay is None else phase_replay
         caps = _phase_power(scope.profile_bytes, factor, replay)
-        if caps is None:
+        if rejected("phase_rejections", (("phase_replay_or_profile_power_invalid", caps is not None),)):
             return None, None, None
         # HOME_POSITION is admitted with up to 1 m vertical datum error.
         entry_agl_hi = entry[2] + path.altitude_error_m - home[2] + HOME_DATUM_ERROR_M
-        if entry_agl_hi > MAX_ENTRY_AGL_M:
+        if diagnostics is not None:
+            diagnostics["entry"]["agl_plus_home_datum_upper_m"] = entry_agl_hi
+        if rejected("phase_rejections", (("entry_agl_including_home_datum_exceeded",
+                                          entry_agl_hi <= MAX_ENTRY_AGL_M),)):
             return None, None, None
         landing = _landing_phases(entry_agl_hi, native)
         terminal_s = sum(landing.values())
@@ -232,12 +248,14 @@ def sign_mc_stress(
         **power_manifest,
     }
     rtl = descent = None
-    if (
-        "return" in path.verified_native_actions
-        and path.native_home_ne_amsl == home
+    if not rejected("return_rejections", (
+        ("native_return_readback_missing", "return" in path.verified_native_actions),
+        ("fresh_native_home_missing_or_mismatched", path.native_home_ne_amsl == home),
         # This model has bounded capture but no separate prolonged RTL climb.
-        and entry[2] - path.altitude_error_m >= home[2] + native["RTL_RETURN_ALT"] + 1
-    ):
+        ("native_rtl_entry_below_return_altitude",
+         "return" not in path.verified_native_actions or path.native_home_ne_amsl != home
+         or entry[2] - path.altitude_error_m >= home[2] + native["RTL_RETURN_ALT"] + 1),
+    )):
         rtl_manifest = dict(
             manifest,
             action="return",
@@ -269,10 +287,10 @@ def sign_mc_stress(
             capture_radius_m=CAPTURE_M,
         )
         manifest = dict(manifest, rtl=rtl_manifest["phases"], rtl_sha256=rtl.certification_sha256)
-    if (
-        "land-now" in path.verified_native_actions
-        and path.ground_speed_upper_mps <= LAND_ENTRY_SPEED_MPS
-    ):
+    if not rejected("land_now_rejections", (
+        ("native_land_now_readback_missing", "land-now" in path.verified_native_actions),
+        ("land_now_entry_speed_exceeded", path.ground_speed_upper_mps <= LAND_ENTRY_SPEED_MPS),
+    )):
         # The native sweep independently checks the site, pad disk and clearance.
         land_phases = {"entry": LAND_ENTRY_SPEED_MPS, "full_sweep_seconds": terminal_s}
         descent_manifest = {**common, "action": "land-now", "phases": land_phases}
