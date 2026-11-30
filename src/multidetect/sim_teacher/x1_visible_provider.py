@@ -13,6 +13,7 @@ import re
 import subprocess
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from hashlib import file_digest
 from pathlib import Path, PurePosixPath
 from threading import Event, Lock, Thread
@@ -26,16 +27,21 @@ from multidetect.autonomy.x1_visible_calibration import (
     BatteryReadback,
     FrameStamp,
     PositionObservation,
+    PositionTruthPair,
     RawBatterySample,
     SitlBatteryProducer,
     SitlIdentity,
     VerifiedSITLScope,
     VisibleFrameCapture,
+    assumed_sim_distance_error,
+    position_truth_residual,
 )
 from multidetect.autonomy.x1_visible_recovery import (
     CLOCK_SOURCES,
     ClockReadback,
     ClockRule,
+    MCImmediateDescentEnvelope,
+    MCRecoveryEnvelope,
     PathReadback,
 )
 
@@ -167,7 +173,8 @@ def _time_us(row, name, scale=1):
 class SitlVisibleProvider:
     """One instance and one monotonic battery producer per owned collection run."""
 
-    def __init__(self, capability, template_bytes, profile_bytes, *, terrain, revision, home, pad):
+    def __init__(self, capability, template_bytes, profile_bytes, *, terrain, revision, home, pad,
+                 mc_bounds_readback=None):
         if not is_issued(capability):
             raise ValueError("visible provider requires issued SITL mission-first policy")
         self.cap = capability
@@ -178,6 +185,9 @@ class SitlVisibleProvider:
         self.home = (*home, terrain.sample_local(*home).elevation_m)
         self.pad_error = pad["elevation_error_m"]
         self.mc_battery = capability.profile_id == MC_BATTERY_PROFILE_ID
+        # Optional trusted, nonblocking collector port; never sourced from prompts or a template.
+        # The current pin provides no independent truth/pack-power port by default.
+        self._mc_bounds_readback = mc_bounds_readback
         self.native = strict_json_loads(template_bytes, name="visible template")[
             "px4_native_parameters"
         ]["value"]
@@ -390,6 +400,20 @@ class SitlVisibleProvider:
             hb, _ = _mav(state, "HEARTBEAT", self.peer, now_ns, max_age_us=1_500_000)
             battery = self._battery(state, now_ns, stamp, hb, sample)
             position, path = self._position(state, now_ns, stamp, point, hb, resets)
+        if self.mc_battery and path is not None and self._mc_bounds_readback is not None:
+            try:
+                truth, envelope, descent = self._mc_bounds_readback(position, path)
+            except _READ_ERRORS:
+                truth = envelope = descent = None
+            if type(truth) is PositionTruthPair and truth.observation == position:
+                residual = position_truth_residual(truth)
+                if residual is not None and residual > position.fix_and_sync_bound_m:
+                    position = path = None
+                elif residual is not None and assumed_sim_distance_error(stamp, position) is not None:
+                    position = replace(position, fix_and_sync_bound_m=residual)
+                    path = replace(path, position_truth_sha256=truth.truth_source_sha256,
+                                   mc_recovery=envelope if type(envelope) is MCRecoveryEnvelope else None,
+                                   mc_descent=descent if type(descent) is MCImmediateDescentEnvelope else None)
         scope = VerifiedSITLScope(
             self.cap,
             self.template,

@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from hashlib import sha256
-from math import ceil, dist, floor, hypot, inf
+from math import ceil, dist, floor, inf, isqrt
 from typing import TYPE_CHECKING
 
 from .airframe_profile import AirframeProfile
@@ -530,6 +530,8 @@ class VisibleFrameProof:
             "confidence": "T+D", "assumptions": DISCLAIMER,
             "position_sha256": canonical_sha256(asdict(scope.position)) if scope.position else None,
             "position_source_us": scope.position.source_us if scope.position else None,
+            **({"position_truth_sha256": self.capture.path.position_truth_sha256}
+               if self.capture.path and self.capture.path.position_truth_sha256 else {}),
             "battery_source_us": self.capture.raw_battery.source_us if self.capture.raw_battery else None,
             "battery_received_us": self.capture.raw_battery.received_us if self.capture.raw_battery else None,
             "identity": asdict(scope.readback), "site_bounds_sha256": cap.site_bounds_sha256,
@@ -554,6 +556,38 @@ class PositionTruthPair:
     truth_datum: str
     phase: str
     seed: int
+    truth_source_us: int | None = None  # HRT after clock alignment by the truth collector.
+    truth_source_sha256: str | None = None
+
+
+def position_truth_residual(pair: PositionTruthPair):
+    """Check the join before comparing the estimator with independent truth."""
+    row = pair.observation
+    if (pair.truth_ne_m is None or pair.truth_datum != row.datum
+            or not _digest(pair.truth_source_sha256)
+            or type(pair.truth_source_us) is not int
+            or not 0 <= row.frame.hrt_us - pair.truth_source_us <= MAX_AGE_US
+            or (row.fix_ne_m is not None and pair.fix_ne_m != row.fix_ne_m)):
+        return None
+    try:
+        n, e = map(_scalar, pair.fix_ne_m)
+        tn, te = map(_scalar, pair.truth_ne_m)
+        sync = _scalar(pair.sync_error_m)
+        # Include the bound on motion between the two source timestamps.
+        speed = _scalar(row.speed_upper_mps)
+        if sync < 0 or speed < 0 or abs(pair.truth_source_us - row.source_us) > MAX_AGE_US:
+            return None
+        sync += speed * abs(pair.truth_source_us - row.source_us) / 1_000_000
+        return _round_float(chord_upper_m((n, e), (tn, te)) + sync, inf)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def chord_upper_m(start, target):
+    """Round the horizontal chord up to the next millimetre using exact arithmetic."""
+    square_mm = sum((a - b) ** 2 for a, b in zip(start, target, strict=True)) * 1_000_000
+    mm = isqrt(floor(square_mm))
+    return Fraction(mm + (mm * mm != square_mm), 1000)
 
 
 def validate_position_truth(pairs, *, edge_m=0.1):
@@ -564,19 +598,10 @@ def validate_position_truth(pairs, *, edge_m=0.1):
                                                               violations=0, edge=0, max_residual_m=None))
         group["samples"] += 1
         row = pair.observation
-        if pair.truth_ne_m is None or pair.truth_datum != row.datum:
+        residual = position_truth_residual(pair)
+        if residual is None:
             group["unmatched"] += 1
             continue
-        try:
-            n, e = map(_scalar, pair.fix_ne_m)
-            tn, te = map(_scalar, pair.truth_ne_m)
-            sync = _scalar(pair.sync_error_m)
-            if sync < 0:
-                raise ValueError("negative sync bound")
-        except (TypeError, ValueError):
-            group["unmatched"] += 1
-            continue
-        residual = hypot(float(n - tn), float(e - te)) + float(sync)
         group["max_residual_m"] = max(group["max_residual_m"] or 0, residual)
         if assumed_sim_distance_error(row.frame, row) is None:
             group["rejected"] += 1

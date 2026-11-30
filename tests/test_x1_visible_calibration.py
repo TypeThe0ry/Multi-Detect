@@ -165,10 +165,13 @@ def test_position_gate(c1, change):
 
 def test_offline_truth_validation_reports_miss_edge_and_violation(c1):
     scope = c1[3]
-    pair = PositionTruthPair(scope.position, (8, 0), (0, 0), 0, scope.position.datum, "fw", 42)
-    report = validate_position_truth([pair, replace(pair, fix_ne_m=(9, 0)), replace(pair, truth_ne_m=None),
-                                      replace(pair, observation=replace(pair.observation, reset=True))])
-    assert report[(42, "fw")] == dict(samples=4, rejected=1, unmatched=1, violations=1, edge=1, max_residual_m=9.)
+    pair = PositionTruthPair(scope.position, (0, 0), (8, 0), 0, scope.position.datum, "fw", 42,
+                             truth_source_us=scope.position.source_us, truth_source_sha256="a" * 64)
+    report = validate_position_truth([pair, replace(pair, truth_ne_m=(9, 0)), replace(pair, truth_ne_m=None),
+                                      replace(pair, observation=replace(pair.observation, reset=True)),
+                                      replace(pair, truth_datum="NED/ellipsoid"),
+                                      replace(pair, truth_source_us=0)])
+    assert report[(42, "fw")] == dict(samples=6, rejected=1, unmatched=3, violations=1, edge=1, max_residual_m=9.)
 
 
 def test_same_battery_on_live_and_visible_c1_request(c1):

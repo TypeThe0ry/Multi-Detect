@@ -978,17 +978,29 @@ def _mc_visible_gaps(markers):
     """Report actual outbound facts, not potential fields or a static gap placeholder."""
     from multidetect.autonomy.x1_visible_evidence import select_v2
 
-    request = next((row["request"] for row in reversed(markers)
-                    if row.get("message_type") == "scenario_decision_request"
-                    and row.get("request", {}).get("wire_v") == 2), None)
-    if request is None:
+    ticket = next(((i, row["request"]) for i, row in reversed(list(enumerate(markers)))
+                   if row.get("message_type") == "scenario_decision_request"
+                   and row.get("request", {}).get("wire_v") == 2), None)
+    if ticket is None:
         return {"reason": "no_same_frame_visible_ticket", "distance_error_m": None,
                 "battery_interval_wh": None, "recovery_paths": None, "pad_contact": None}
+    i, request = ticket
     if select_v2(request).key is not None:
         return None  # Flight/actuation checks still independently gate the report.
     facts = request["recovery"]
-    pr2a = next((row for row in reversed(markers) if row.get("message_type") == "scenario_visible_pr2a"
-                 and (row.get("request_key") or [None])[0] == request["request_id"]), {})
+    state = request["state"]
+    key = [request["request_id"], request["event_id"], state["mission_id"], state["revision"]]
+    digest = request["remaining_plan_sha256"]
+    before = markers[:i]
+    # PR2b binds the source key to the projected digest. Do not join on ID alone.
+    path = next((row for row in reversed(before) if row.get("message_type") == "scenario_visible_pr2b"
+                 and list((row.get("request_key") or ())[:4]) == key
+                 and digest is not None and digest in
+                 (row.get("native_route_sha256"), row.get("installed_suffix_sha256"))), {})
+    source_key = list(path["request_key"]) if path else [*key, digest]
+    pr2a = next((row for row in reversed(before) if row.get("message_type") == "scenario_visible_pr2a"
+                 and list(row.get("request_key") or ()) == source_key
+                 and (not path or (row.get("frame") or {}).get("frame_id") == path.get("frame_id"))), {})
     return {"reason": "oracle_abstained", "distance_error_m": pr2a.get("distance_error_m"),
             "battery_interval_wh": facts.get("b"),
             "recovery_paths": {k: facts[k] for k in "cln" if k in facts} or None,
@@ -1003,6 +1015,9 @@ def finish_flight(episode, steps, record):
     nominal_mc = record.get("nominal_mc", False)
     mavlink = _jsonl(episode / "mavlink.jsonl") or _jsonl(episode / "mavlink.jsonl.gz")
     scenario = record.get("contingency_scenario", {})
+    # Retain the outbound evidence even when the independent gate rejects the run.
+    if "visible_evidence_gaps" in scenario:
+        scenario["visible_evidence_gaps"] = _mc_visible_gaps(mavlink)
     event_path = scenario.get("mission_first_events_path")
     if scenario.get("mission_first_profile") is not None:
         from scripts.x1_mission_first_audit import passed as policy_passed
@@ -1108,8 +1123,6 @@ def finish_flight(episode, steps, record):
                 "by_reason": summary["by_reason"],
             }
         record["contingency_scenario"]["markers"] = scenario_rows
-        if "visible_evidence_gaps" in record["contingency_scenario"]:
-            record["contingency_scenario"]["visible_evidence_gaps"] = _mc_visible_gaps(scenario_rows)
     native = _native_outcome(mavlink, markers, positions,
                              names[len(prefix_rows):] if not replacements else (), record)
     return_home = bool(observed.get("mc_return_to_home")) or bool(native and native["return_home"])

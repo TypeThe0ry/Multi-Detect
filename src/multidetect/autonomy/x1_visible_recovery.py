@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from .x1_mission_first import Bounds, HardClock, HardClockStatus, Resources
 from .x1_visible_battery import _scalar
-from .x1_visible_calibration import FrameStamp, _digest
+from .x1_visible_calibration import BASIS, FrameStamp, _digest, chord_upper_m
 
 if TYPE_CHECKING:
     from .x1_motion_proof import SweptLeg
@@ -151,6 +151,80 @@ class JMask(IntFlag):
 
 
 @dataclass(frozen=True, slots=True)
+class MCRecoveryEnvelope:
+    """Trusted collector input for one native RTL, through touchdown (ASSUMED_SIM).
+
+    The certificate must cover the pinned world/controller and the complete
+    inflated entry and swept path: capture/braking, one monotone straight cruise,
+    and terminal descent/touchdown. An in-tube trajectory alone does not bound
+    its length. Cruise speed is along-track progress in still air; subtract the
+    certified wind for minimum progress and add it for total speed. Power caps
+    are pack-side, including avionics, transients and adverse conditions.
+    """
+
+    frame: FrameStamp
+    certification_sha256: str
+    entry_ne_amsl: tuple[float, float, float]
+    home_ne_amsl: tuple[float, float, float]
+    entry_error_m: float
+    altitude_error_m: float
+    entry_speed_mps: float
+    wind_upper_mps: float
+    capture_seconds: float
+    capture_max_path_speed_mps: float
+    cruise_min_progress_mps: float
+    cruise_max_path_speed_mps: float
+    touchdown_seconds: float
+    touchdown_max_path_speed_mps: float
+    capture_power_w: float
+    cruise_power_w: float
+    touchdown_power_w: float
+    basis: str = BASIS
+
+    def bounds(self, *, frame, entry, home, error, altitude_error, speed, wind, ground_speed_cap):
+        if (self.basis != BASIS or self.frame != frame or not _digest(self.certification_sha256)
+                or self.entry_ne_amsl != entry or self.home_ne_amsl != home):
+            return None
+        try:
+            (e, z, v, w, capture, progress, cruise, touchdown, p1, p2, p3) = map(_scalar, (
+                self.entry_error_m, self.altitude_error_m, self.entry_speed_mps,
+                self.wind_upper_mps, self.capture_seconds, self.cruise_min_progress_mps,
+                self.cruise_max_path_speed_mps, self.touchdown_seconds, self.capture_power_w,
+                self.cruise_power_w, self.touchdown_power_w,
+            ))
+            if not (0 <= error <= e and 0 <= altitude_error <= z and 0 <= speed <= v <= ground_speed_cap
+                    and 0 <= _scalar(wind) <= w < progress <= cruise
+                    and cruise + w <= ground_speed_cap and capture > 0 and touchdown > 0
+                    and min(p1, p2, p3) > 0):
+                return None
+            # Charge the capture displacement again as potential extra cruise progress.
+            capture_speed = _scalar(self.capture_max_path_speed_mps)
+            landing_speed = _scalar(self.touchdown_max_path_speed_mps)
+            if not (v <= capture_speed <= ground_speed_cap and 0 <= landing_speed <= ground_speed_cap):
+                return None
+            capture_m = capture * capture_speed
+            chord = chord_upper_m(tuple(map(_scalar, entry[:2])), tuple(map(_scalar, home[:2])))
+            # The admitted HOME_POSITION binding permits 1 m of horizontal datum error.
+            cruise_s = (chord + error + 1 + capture_m) / (progress - w)
+            return (capture_m + cruise_s * (cruise + w) + touchdown * landing_speed,
+                    capture + cruise_s + touchdown,
+                    (p1 * capture + p2 * cruise_s + p3 * touchdown) / 3600)
+        except (TypeError, ValueError):
+            return None
+
+
+@dataclass(frozen=True, slots=True)
+class MCImmediateDescentEnvelope:
+    """Independent pack-side cap covering the full native AUTO.LAND sweep."""
+
+    frame: FrameStamp
+    source_sha256: str
+    entry_ne_amsl: tuple[float, float, float]
+    pack_power_upper_w: float
+    basis: str = BASIS
+
+
+@dataclass(frozen=True, slots=True)
 class PathReadback:
     """One trusted collector snapshot, same boot/parameter/fault generation.
 
@@ -182,6 +256,9 @@ class PathReadback:
     native_home_ne_amsl: tuple[float, float, float] | None = None
     native_parameters: tuple[tuple[str, float], ...] = ()
     verified_native_actions: frozenset[str] = frozenset()
+    mc_recovery: MCRecoveryEnvelope | None = None
+    position_truth_sha256: str | None = None
+    mc_descent: MCImmediateDescentEnvelope | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +277,7 @@ class PathPreview:
     turn_boxes: tuple[tuple[float, ...], ...]
     primitive: PrimitivePreview
     distance_m: tuple[int, int] | None = None
+    bounds_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
