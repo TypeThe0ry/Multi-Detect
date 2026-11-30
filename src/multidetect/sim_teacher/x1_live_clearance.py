@@ -489,7 +489,8 @@ class LiveContinueEvidence:
                 or scope.position.source_us // 1000 != global_boot_ms
                 or scope.position.fix_ne_m != point[:2]):
             scope = replace(scope, position=None)
-            capture = replace(capture, scope=scope)
+            capture = replace(capture, scope=scope,
+                              gaps=(*capture.gaps, ("position", "collector_position_binding_mismatch")))
         constants = derive_visible_package_constants(self.builder.package, self.builder.profile, self.corridor, scope)
         if constants.basis != BASIS:
             return VisibleFrameProof(capture, constants, BatteryProof(Quality.INVALID, "unverified_scope_or_readback"))

@@ -25,6 +25,7 @@ from multidetect.autonomy.x1_contingency_executor import (
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
 from multidetect.autonomy.x1_contingency_state import X1StateBuilder
 from multidetect.autonomy.x1_mission import X1PlanError
+from multidetect.autonomy.x1_mission_first import Quality
 from multidetect.autonomy.x1_perception_tools import TOOL_SCHEMA, ToolProtocolError
 from multidetect.autonomy.x1_request_wire import V2_LEGEND, VisibleTicketFacts, render_x1_request
 from multidetect.autonomy.x1_visible_recovery import JMask
@@ -433,6 +434,10 @@ class DecisionTick:
                     self.last_requested = event_id
                 self.last_submit_ms = now
                 return
+        if self.executor.visible_wire_enabled:
+            evidence_gaps = self._visible_evidence_gaps(request, frame, visible_proof, preview)
+            self._mark("evidence_gaps", request_sha256=canonical_sha256(request),
+                       frame_id=str(frame.frame_id), **evidence_gaps)
         if self.audit is not None:
             if self.executor.visible_wire_enabled:
                 def source_proof(decision, source):
@@ -444,7 +449,7 @@ class DecisionTick:
                 audit = self.executor.preview_visible_admission(request, build_proof=source_proof)
                 _emit_audit(self.audit, kind='wire_v2_source', request_id=request['request_id'],
                             request_sha256=canonical_sha256({k: v for k, v in request.items() if k != 'perception'}),
-                            **audit)
+                            evidence_gaps=evidence_gaps, **audit)
             _emit_audit(self.audit, kind="request_opened", request_id=request["request_id"], request=request)
         if event_due:
             self.last_requested = event_id
@@ -462,6 +467,49 @@ class DecisionTick:
             self.tool_cancel = Event()
             self.future = self.pool.submit(self.tool_runner.run_window, request, self.backend,
                                            request["deadline_ms"], cancelled=self.tool_cancel)
+
+    @staticmethod
+    def _visible_evidence_gaps(request, frame, proof, preview):
+        """Audit the final wire fields alongside their producer-specific gaps."""
+        facts = request["recovery"]
+        captured = proof.capture.gaps if proof is not None else ()
+        paths = preview.gaps if preview is not None else ()
+        reasons = (*captured, *paths)
+
+        def codes(*groups, fallback):
+            return list(dict.fromkeys(code for group, code in reasons if group in groups)) or [fallback]
+
+        motion = getattr(frame, "mission_first_inputs", None)
+        unavailable = ("motion_clock_unverified" if motion is not None and motion.quality is not Quality.VERIFIED
+                       else "visible_capture_unavailable")
+        blocked = unavailable if proof is None else "recovery_preview_unavailable"
+        omissions = {}
+        if "b" not in facts:
+            omissions["b"] = [proof.battery_proof.reason if proof is not None else unavailable]
+        if "h" not in facts:
+            clock_reason = preview.clock.reason if preview is not None else blocked
+            omissions["h"] = list(dict.fromkeys([clock_reason, *codes("h", fallback=clock_reason)]))
+        for field, action in (("c", "continue"), ("l", "return"), ("n", "land-now")):
+            if field not in facts:
+                groups = ("position", "paths", action)
+                if field in {"l", "n"}:
+                    groups += ("position_truth", "mc_recovery" if field == "l" else "mc_descent")
+                omissions[field] = codes(*groups, fallback="path_not_produced" if preview is not None else blocked)
+        if "u" not in facts:
+            omissions["u"] = [preview.flight.reason if preview is not None and preview.flight is not None
+                              else "flight_loss_proof_unavailable"]
+        if "p" not in facts:
+            omissions["p"] = ["plan_clock_unverified"]
+        if "r" not in facts:
+            omissions["r"] = ["no_bound_retask_offer"]
+        if "s" not in facts:
+            omissions["s"] = ["no_compact_installed_suffix_progress"]
+        if not facts["f"] & 2:
+            omissions["f_control"] = codes("f", "position", "paths",
+                                           fallback="no_executable_path" if preview is not None else blocked)
+        return {"omissions": omissions, "producer_gaps": reasons,
+                "distance_error_m": proof.constants.distance_error_m if proof is not None else None,
+                "battery_reason": proof.battery_proof.reason if proof is not None else None}
 
     def _render_visible_ticket(self, request, frame, proof, preview, progress=None):
         """Integrate producer fragments without filling producer gaps with guesses."""

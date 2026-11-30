@@ -330,19 +330,19 @@ def ticket_preview(
     # PR145 streams native MC waypoint reposition in AUTO.LOITER. In this
     # scope it is not a collector-issued contingency hold (owner must be free).
     reposition_mode = mode == _OFFBOARD or (live.mc_battery and mode == AUTO_LOITER)
-    control = (
-        same_frame
-        and route_owner is None
-        and request["native_owner"] is None
-        and frame.armed_in_air is True
-        and frame.position_ok is True
-        and frame.px4_failsafe is False
-        and not frame.native_hold_active
-        and (
-            (lifecycle is None and reposition_mode)
-            or (lifecycle == "approach" and mode == AUTO_LAND)
-        )
+    control_gates = (
+        (same_frame, "control_scope_or_frame_unverified"),
+        (route_owner is None, "route_writer_claimed"),
+        (request["native_owner"] is None, "native_owner_claimed"),
+        (frame.armed_in_air is True, "armed_in_air_unverified"),
+        (frame.position_ok is True, "control_position_unverified"),
+        (frame.px4_failsafe is False, "failsafe_active_or_unknown"),
+        (not frame.native_hold_active, "native_hold_active"),
+        ((lifecycle is None and reposition_mode) or (lifecycle == "approach" and mode == AUTO_LAND),
+         "mode_or_lifecycle_unverified"),
     )
+    control = all(ok for ok, _ in control_gates)
+    gaps.extend(("f", reason) for ok, reason in control_gates if not ok)
     # Additional advertised motion/hold candidates cannot be assumed exempt.
     # The runtime auditor must cover the whole offered menu, not just paths PR2b emits.
     menu = frozenset(request["actions"]) | {f"loiter:{ref}" for ref in request["hold_refs"]}
@@ -354,25 +354,19 @@ def ticket_preview(
         control_current=control,
     )
     installed_sha = None
-    if (
-        not control
-        or frame.position_ne_amsl is None
-        or constants.distance_error_m is None
-        or not _survey_matches(live, scope)
-    ):
-        return RecoveryPreview(
-            key,
-            None,
-            clock,
-            (),
-            (("paths", "control_scope_wind_position_or_survey_unverified"),),
-            alternates,
-        )
+    path_gates = (
+        (control, "control_gate_unverified"),
+        (frame.position_ne_amsl is not None, "collector_position_missing"),
+        (constants.distance_error_m is not None, "distance_error_unverified"),
+        (_survey_matches(live, scope), "site_survey_unverified"),
+    )
+    gaps.extend(("paths", reason) for ok, reason in path_gates if not ok)
+    if not all(ok for ok, _ in path_gates):
+        return RecoveryPreview(key, None, clock, (), tuple(gaps), alternates)
     observation = _path_observation(capture, frame, mode)
     if observation is None:
-        return RecoveryPreview(
-            key, None, clock, (), (("paths", "missing_same_frame_path_readback"),), alternates
-        )
+        gaps.append(("paths", "missing_same_frame_path_readback"))
+        return RecoveryPreview(key, None, clock, (), tuple(gaps), alternates)
     readback, horizontal, vertical, speed = observation
     live_wind = live._corridor_wind
     if (
@@ -565,13 +559,19 @@ def ticket_preview(
         if proof is not None:
             paths.append(proof)
             if mc_battery and action == "return" and proof.bounds_sha256 is None:
-                gaps.append((action, "mc_position_truth_or_phase_bounds_unproven"))
+                if not _digest(readback.position_truth_sha256):
+                    gaps.append((action, "mc_position_truth_missing"))
+                elif readback.mc_recovery is None:
+                    gaps.append((action, "mc_phase_envelope_missing"))
+                else:
+                    gaps.append((action, "mc_phase_envelope_does_not_cover_entry"))
             if action == "return" and not (proof.j[-1] & JMask.ACTION_EXECUTABLE):
                 gaps.append((action, "native_dispatch_gate_or_clearance_unproven"))
             if action == "land-now" and not (proof.j[-1] & JMask.IMMEDIATE):
                 gaps.append((action, "immediate_contact_or_clearance_unproven"))
             elif mc_battery and action == "land-now" and proof.bounds_sha256 is None:
-                gaps.append((action, "mc_descent_power_unproven"))
+                gaps.append((action, "mc_descent_power_missing" if readback.mc_descent is None
+                             else "mc_descent_power_does_not_cover_entry"))
         elif mc_battery and action == "land-now" and not _digest(readback.position_truth_sha256):
             gaps.append((action, "mc_contact_position_truth_unproven"))
         else:
