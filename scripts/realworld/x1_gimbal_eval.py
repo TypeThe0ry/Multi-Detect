@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__":
     sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
+from multidetect.camera_mount import _mat_transpose, _mat_vec  # noqa: E402
 from multidetect.sim_teacher.horizon_stabilization import rotation_deg  # noqa: E402
 from multidetect.sim_teacher.target_tracking import (  # noqa: E402
     WorldTarget,
@@ -424,12 +425,13 @@ def hold_phase(rows, target_ref, max_age_ms):
     return tracking_phase(((row, target_ref) for row in rows), max_age_ms)
 
 
-def tracking_phase(samples, max_age_ms):
+def tracking_phase(samples, max_age_ms, *, include_reachable=False):
     counts = dict.fromkeys(TRACK_COUNTS, 0)
-    pointing, roll = [], []
+    pointing, roll, reachable = [], [], []
+    unresolved_reachability = 0
     for row, target_ref in samples:
         counts["active_frames"] += 1
-        visible = None
+        visible, reachability = None, None
         state = mapping(row.get("gimbal_state"))
         if (state.get("source") == "gazebo_joint_state" and state.get("fresh") is True
                 and all(finite_number(row.get(k)) and abs(row[k]) <= max_age_ms
@@ -450,14 +452,32 @@ def tracking_phase(samples, max_age_ms):
                 else:
                     pointing.append(angle)
                     visible = in_view(ray, mapping(row.get("camera_info")))
+                    if include_reachable:
+                        try:
+                            attitude = mapping(row.get("attitude"))
+                            body = rotation_deg({axis: attitude[axis + "_deg"] for axis in ("roll", "pitch", "yaw")})
+                            if target_ref.get("kind") == "direction_ned":
+                                body_ray = _mat_vec(_mat_transpose(body), target_direction(row, target_ref, max_age_ms))
+                            else:
+                                body_ray = target_direction(row, target_ref, max_age_ms, body_rotation=body)
+                            reachability = c11_optical_axis_reachable(body_ray)
+                        except (KeyError, ValueError, TypeError, OverflowError):
+                            pass
+                        else:
+                            if reachability:
+                                reachable.append(angle)
+        unresolved_reachability += reachability is None
         counts[{True: "in_view_frames", False: "out_of_view_frames", None: "unresolved_frames"}[
             visible]] += 1
     summary = tracking_summary(counts, pointing, roll)
+    if include_reachable:
+        summary.update(reachable_pointing_error_deg=stats(reachable),
+                       unresolved_reachability_frames=unresolved_reachability)
     return {**summary, "lock_rate": summary["geometric_in_view_fraction_of_resolved"],
             "lock_rate_bounds": summary["geometric_in_view_fraction_bounds"]}
 
 
-def track_hold(meta, mavlink, events):
+def track_hold(meta, mavlink, events, *, include_reachable=False):
     """Phase metrics for the commanded hold, using explicit clocks and a fixed target."""
     config = mapping(meta.get("horizon_stabilization"))
     step = config.get("eval_track_step")
@@ -499,7 +519,8 @@ def track_hold(meta, mavlink, events):
                   split_sim_stamp_ns=split_ns, ack_split_observed_sim_stamp_ns=split_observed_ns,
                   rejected_ack_rows_without_receive_stamp=unlocated)
     target_ref = mapping(begin.get("target_ref"))
-    report["overall"] = hold_phase(samples.values(), target_ref, max_age_ms)
+    report["overall"] = tracking_phase(((row, target_ref) for row in samples.values()), max_age_ms,
+                                       include_reachable=include_reachable)
     lock = report["overall"]["lock_rate"]
     report["lock_gate"] = {"threshold": X1_TRACK_MIN_LOCK_RATE, "lock_rate": lock,
                            "passed": bool(finite_number(lock) and lock >= X1_TRACK_MIN_LOCK_RATE)}
@@ -675,10 +696,10 @@ def fw_reachable_legs(events, legs, refs, max_age_ms):
     return {**report, "passed": not reasons, "failed_checks": reasons}
 
 
-def read_track_hold(directory, meta, issues):
+def read_track_hold(directory, meta, issues, *, include_reachable=False):
     events = []
     mavlink = ack_evidence(artifact(directory, "mavlink.jsonl"), issues, track_events=events)
-    hold = track_hold(meta, mavlink, events)
+    hold = track_hold(meta, mavlink, events, include_reachable=include_reachable)
     not_ready = [row for row in events if row["message_type"] == TRACK_HOVER_NOT_READY]
     if not_ready:
         hold = hold or {"status": "hover_preaim_not_ready"}
@@ -726,7 +747,7 @@ def flight_metrics(episode, meta, receipt, issues):
     return {**result, "sources": sources}
 
 
-def evaluate_episode(episode, entry, receipts):
+def evaluate_episode(episode, entry, receipts, *, include_reachable=False):
     issues = []
     meta = optional_object(artifact(episode, "episode.json"), issues)
     if not meta:
@@ -764,7 +785,7 @@ def evaluate_episode(episode, entry, receipts):
             issues.append(f"{path}: {exc}")
     else:
         issues.append("video manifest missing")
-    mavlink, hold = read_track_hold(episode, meta, issues)
+    mavlink, hold = read_track_hold(episode, meta, issues, include_reachable=include_reachable)
     row = {"episode_dir": str(episode), "episode_id": meta.get("episode_id", episode.name),
            "episode_status": meta.get("status"), "evidence_label": entry.get("evidence_label"),
            "condition": condition, "scenario_class": scenario_class,

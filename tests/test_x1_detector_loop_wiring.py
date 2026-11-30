@@ -451,3 +451,21 @@ def test_collector_rejects_attachment_before_detector_model_loading(monkeypatch)
             0,
             detector_config=CONFIG,
         )
+
+
+def test_opt_in_census_seals_expected_frame_set_even_without_feedback():
+    rig = Rig(provider=lambda frame: ())
+    recorded = []
+    rig.detector.record_census = recorded.append
+    try:
+        rig.submit()
+        rig.accept()
+        assert not recorded
+    finally:
+        rig.host.close()
+    rig.host.close()  # The transport shutdown hook can also close the loop.
+    row, _ = rig.detector_rows[-1]
+    assert row["readback_status"] == "unavailable"
+    assert recorded == [{"message_type": "collector_x1_detector_census", "frames": [
+        {key: row[key] for key in ("frame_id", "sim_stamp_ns", "captured_ms", "frame_sha256")}
+    ]}]

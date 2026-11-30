@@ -92,8 +92,11 @@ def _tracking_frame(frame, sample):
 class DetectorLoop:
     """The host loop never waits for RGB encoding or inference. Late results are discarded."""
 
-    def __init__(self, config, provider, capture, readback, record, *, clock=monotonic_ms):
+    def __init__(self, config, provider, capture, readback, record, *,
+                 record_census=None, clock=monotonic_ms):
         self.clock = clock
+        self.record_census = record_census
+        self.census = []
         self.capture, self.readback, self.record = capture, readback, record
         self.settings = TrackerSettings(
             frozenset(c.canonical_label for c in config.classes), max_frame_age_ms=FRAME_AGE_MS
@@ -230,6 +233,9 @@ class DetectorLoop:
         if self.row is not None:
             row, estimate = self.row
             self.row = None
+            if self.record_census is not None:
+                self.census.append({key: row[key] for key in
+                                    ("frame_id", "sim_stamp_ns", "captured_ms", "frame_sha256")})
             row["command"] = result
             row["command_sequence"] = sequence
             self.feedback_pending.append((row, estimate, ticket, self.clock() * 1_000_000))
@@ -274,3 +280,6 @@ class DetectorLoop:
 
     def close(self):
         self._flush_feedback(self.clock() * 1_000_000, final=True)
+        if self.record_census is not None:
+            self.record_census({"message_type": "collector_x1_detector_census", "frames": self.census})
+            self.record_census = None
