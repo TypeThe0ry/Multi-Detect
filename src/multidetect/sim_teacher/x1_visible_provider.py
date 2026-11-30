@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from threading import Event, Lock, Thread
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
-from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_PROFILE_ID, is_issued
+from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT, is_issued
 from multidetect.autonomy.x1_visible_calibration import (
     BASIS,
     MAX_AGE_US,
@@ -189,7 +189,8 @@ class SitlVisibleProvider:
         self.revision = revision
         self.home = (*home, terrain.sample_local(*home).elevation_m)
         self.pad_error = pad["elevation_error_m"]
-        self.mc_battery = capability.profile_id == MC_BATTERY_PROFILE_ID
+        self.fault_pct = MC_BATTERY_FAULT_PCT.get(capability.profile_id)
+        self.mc_battery = self.fault_pct is not None
         # Optional trusted, nonblocking collector port; never sourced from prompts or a template.
         self._mc_bounds_readback = mc_bounds_readback
         self._truth_seed = truth_seed if self.mc_battery else None
@@ -248,14 +249,15 @@ class SitlVisibleProvider:
             if any(self.guards[k] != v for k, v in _BATTERY_PINS.items()):
                 raise ValueError("visible battery source or electrical parameters mismatch")
             parameters = self._parameters(get_param)
-            parameters.model()
+            parameters.model(fault_pct=self.fault_pct)
             self.parameters = parameters
             self.identity = identity
             self.model_sha = model_sha
             self.still_air = still_air
             self.peer = peer
             self.producer = SitlBatteryProducer(
-                identity, identity.boot + "/episode-arm", allow_battery_fault=self.mc_battery
+                identity, identity.boot + "/episode-arm", allow_battery_fault=self.mc_battery,
+                fault_pct=self.fault_pct,
             )
             self.thread = Thread(
                 target=self._poll, args=(command,), name="x1-visible-uorb", daemon=True
@@ -319,7 +321,7 @@ class SitlVisibleProvider:
         yield
         try:
             parameters = self._parameters(get_param)
-            parameters.model()
+            parameters.model(fault_pct=self.fault_pct)
         except _READ_ERRORS:
             return
         with self.lock:

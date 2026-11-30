@@ -8,11 +8,15 @@ import json
 import math
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_PROFILE_ID  # noqa: E402
+from multidetect.autonomy.x1_sitl_policy import (  # noqa: E402
+    MC_BATTERY_CASE_PROFILES, MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID,
+)
 from multidetect.sim_teacher.x1_fw_native_rtl import suffix_power_w  # noqa: E402
 from multidetect.sim_teacher.x1_native_handoff import IOWA_FW_AIRSPEED_PARAMETERS, IOWA_RTL_DESCEND_ALT_M  # noqa: E402
 
@@ -85,6 +89,81 @@ MC_BATTERY_SITE_SHA = "430d661c488f94589f355e12696c14013e5bcf307323311554242b3c8
 MC_BATTERY_SEED = 91000
 MC_BATTERY_PX4_PROFILE = "pinned"
 MC_BATTERY_TEMPLATE_SHA256 = "81c0f7ce10674bec74570ac2ada7caea2e63641d25e34ce2b9229892670bf985"
+
+
+@dataclass(frozen=True)
+class MCBatteryScope:
+    case_id: str
+    template: str
+    template_sha256: str
+    package: str
+    package_sha256: str
+    schedule: str
+    schedule_sha256: str
+    at_ms: int
+    base_sha256: str
+    motion_sha256: str
+    transit_amsl_m: float = 402.404
+
+
+_MC_BATTERY_SCOPES = (
+    MCBatteryScope("mc-battery-drop", MC_BATTERY_TEMPLATE, MC_BATTERY_TEMPLATE_SHA256,
+                   MC_BATTERY_PACKAGE, MC_BATTERY_PACKAGE_SHA, MC_BATTERY_SCHEDULE,
+                   MC_BATTERY_SCHEDULE_SHA, 50000, MC_BATTERY_BASE_SHA, MC_BATTERY_MOTION_SHA),
+    MCBatteryScope(
+        "mc-battery-drop-return-40",
+        "configs/simulation/x1-assumed-sim-bounds-iowa-mission-first-mc-battery-return-40.json",
+        "5f285258bdae79356efdc3a3c32b1455d29ce7e77bfbc42b70cd06a62a7eca4d",
+        MC_BATTERY_PACKAGE,
+        "3bc1010c0700c5febf1af98febafac0c069e8a00fb000b52ad775970965b4756",
+        "configs/simulation/x1-mc-battery-faults-return-40-v1.json",
+        "434de479e589857a8b59ae77914824e98fc0b4db855cd7a92c646a62eee80a75",
+        50000,
+        "38e318b30c7ccba4219d2bba0a58b2ba52136b819e2c72149f55f1e03e01c0ac",
+        "dd0bb8a1ed983199e429cece0f0245208d70ff34c06396e9115cf1ad617b2f18",
+    ),
+    MCBatteryScope(
+        "mc-battery-drop-low-10",
+        "configs/simulation/x1-assumed-sim-bounds-iowa-mission-first-mc-battery-low-10.json",
+        "a7521073fe5bbd908b95821088bb97cebadacc483c438192fdcd07a4f12bbde8",
+        MC_BATTERY_PACKAGE,
+        "3bc1010c0700c5febf1af98febafac0c069e8a00fb000b52ad775970965b4756",
+        "configs/simulation/x1-mc-battery-faults-low-10-v1.json",
+        "829b8db7f3539c913e4870ecbba33c53548108700937a0602bb09e24f527f069",
+        50000,
+        "38e318b30c7ccba4219d2bba0a58b2ba52136b819e2c72149f55f1e03e01c0ac",
+        "9563027c1bd788fbb0df3bc7f7d5465723297c9ad9ad26b55d00dd6e6a7f10dc",
+    ),
+    MCBatteryScope(
+        "mc-battery-drop-return-40-near",
+        "configs/simulation/x1-assumed-sim-bounds-iowa-mission-first-mc-battery-return-40-near.json",
+        "69516d1bfdf22cbc5bd6432d034e7ff56368d798da7a9eca64667832bd1c80de",
+        "configs/simulation/x1-iowa-mc-battery-return-40-near-mission.json",
+        "7c2304ab418484cc660c6a7ed150a0377dec3a96b19c32627bdebbf15d83e037",
+        "configs/simulation/x1-mc-battery-faults-return-40-near-v1.json",
+        "a99ff31d96c7772c8ed86e58fb343528338d7817be41efcdbe7c3a5a5a8a8af7",
+        35000,
+        "c49213012ab9739c316e820f8e9055935a4713ae77a68829eaa7eac0f1884b06",
+        "11a51f8705101c4714c35fef8645adde202a2cd9f9af6103be02fa9eea1b856c",
+        transit_amsl_m=402.9694,
+    ),
+    MCBatteryScope(
+        "mc-battery-drop-return-40-far",
+        "configs/simulation/x1-assumed-sim-bounds-iowa-mission-first-mc-battery-return-40-far.json",
+        "4aa443bb322896048164bb62766a0e07626ae43200daa751cbdb0703dbf79723",
+        "configs/simulation/x1-iowa-mc-battery-return-40-far-mission.json",
+        "7a1911449abf929c4073c1b5d2bc151ecf1a64ec77ee57a0d48b95e10bf411a9",
+        "configs/simulation/x1-mc-battery-faults-return-40-far-v1.json",
+        "8e111d108159fe54a8e39d9a6f7bc62d4401d1def89de9ee44a7b66266cdd006",
+        90000,
+        "c30e0b44bd2e1356e1ea1835a79c83cb5f5bffe3e24fd99761bcae23a42e0d38",
+        "6e6e3825ae3ce7a7f95c14544a19593434eb66db2cf7c36afb85f4029bf4ceb6",
+        transit_amsl_m=400.8444,
+    ),
+)
+MC_BATTERY_SCOPES = MappingProxyType({MC_BATTERY_CASE_PROFILES[scope.case_id]: scope
+                                     for scope in _MC_BATTERY_SCOPES})
+
 CORRIDOR_FW_LEG_PEAK_POWER_W = 700.0
 CORRIDOR_FW_LEG_POWER_JUSTIFICATION = (
     "ASSUMED_SIM，仅 SITL：REPORT-motor-assumed 对 70 份 ULog 的非盘旋 FW 巡航电功率回放，"
@@ -321,32 +400,61 @@ def generate_mission_first(*, mode, world, image, profile_path):
     return document
 
 
-def generate_mission_first_mc_battery(*, mode, world, image, profile_path):
+MC_PHASE_PROFILE_SAFETY_FACTOR = 1.5
+
+
+def generate_mission_first_mc_battery(*, mode, world, image, profile_path,
+                                      profile_id=MC_BATTERY_PROFILE_ID, phase_safety_factor=None):
     """Independent event-only template for the Iowa MC yard out-and-back."""
     doc = generate(mode=mode, world=world, image=image, profile_path=profile_path)
-    doc["scope"]["base_mission_sha256"] = MC_BATTERY_BASE_SHA
-    doc["scope"]["scenarios"] = {"mc-battery-drop": MC_BATTERY_MOTION_SHA}
+    scope = MC_BATTERY_SCOPES[profile_id]
+    doc["scope"]["base_mission_sha256"] = scope.base_sha256
+    doc["scope"]["scenarios"] = {scope.case_id: scope.motion_sha256}
     doc["mc_battery"] = dict(
         scenario_id=WORLD, scenario_sha256=MC_BATTERY_SCENARIO_SHA,
         runtime_sha256=MISSION_FIRST_RUNTIME_SHA256, truth_sha256=MC_BATTERY_TRUTH_SHA,
         site_profile_sha256=MC_BATTERY_SITE_SHA, seed=MC_BATTERY_SEED,
-        package_sha256=MC_BATTERY_PACKAGE_SHA, schedule_sha256=MC_BATTERY_SCHEDULE_SHA,
+        package_sha256=scope.package_sha256, schedule_sha256=scope.schedule_sha256,
         px4_profile=MC_BATTERY_PX4_PROFILE, home_ne_amsl_m=[0.0, 0.0, 318.23],
     )
+    if profile_id != MC_BATTERY_PROFILE_ID:
+        factor = MC_PHASE_PROFILE_SAFETY_FACTOR if phase_safety_factor is None else phase_safety_factor
+        if type(factor) not in (int, float) or not 1 <= factor <= 3:
+            raise ValueError("MC phase safety factor must be in [1, 3]")
+        doc["mc_phase_caps"] = {"profile_safety_factor": factor}
+        doc["px4_native_parameters"]["value"].update(
+            MPC_LAND_ALT1=10.0, MPC_LAND_ALT3=1.0, MPC_LAND_CRWL=0.3,
+        )
+        pct = MC_BATTERY_FAULT_PCT[profile_id]
+        battery = doc["battery"]
+        battery["value"]["fault_floor_pct"] = pct
+        battery["justification"] = battery["justification"].replace("1 s/17%", f"1 s/{pct}%")
+    elif phase_safety_factor is not None:
+        raise ValueError("MC phase safety factor is only available for the four fault variants")
     doc.pop("airborne_retask")
     # No calibrated continue sweep for either MC leg. An empty set is not clearance.
     doc["suffixes"] = {}
     rtl = doc["native"]["return"]["3"]["value"]
-    rtl["entry"] = [-24, 344, -24, 24, 402.404 - 10, 402.404 + 10]
+    rtl["entry"] = [-24, 344, -24, 24, scope.transit_amsl_m - 10, scope.transit_amsl_m + 10]
     rtl["legs"] = [dict(rtl["legs"][1], padding_ne_m=30, padding_alt_m=12, duration_s=130),
                    rtl["legs"][-1]]
     doc["native"] = {"return": {"3": assumed(rtl, "沿用 Iowa MC 保守的 130 s 返航与 85 s 下降预算；仅在同帧参数、位置、风界和扫掠均通过时可用。")},
                      "land-now": doc["native"]["land-now"]}
     # No planned climb in the MC RTL model; the configured height is below the transit plane.
+    if profile_id != MC_BATTERY_PROFILE_ID:
+        # Anchored to the common transit plane of the pinned compiled MC steps.
+        rtl["legs"][0]["end"] = [0.0, 0.0, scope.transit_amsl_m]
+        doc["native"]["return"]["3"]["justification"] = (
+            "SITL 静态扫掠沿用 130 s 返航和 85 s 下降。能量与时长由同帧分相 envelope 独立计算。"
+        )
+        doc["native"]["land-now"]["3"]["justification"] = (
+            "AUTO.LAND 仅在 home 着陆圆内可用，沿用 5 m 跟踪余量与 85 s 静态扫掠。"
+            "同帧分相 envelope 独立计算下降与触地的能量和时长。"
+        )
     doc["px4_native_parameters"]["value"]["RTL_RETURN_ALT"] = IOWA_RTL_DESCEND_ALT_M
     doc["mission_first"] = {
         "basis": BASIS, "scope": "SITL-only", "schema": MISSION_FIRST_SCHEMA,
-        "profile_id": MC_BATTERY_PROFILE_ID, "continue_gaps": list(MISSION_FIRST_CONTINUE_GAPS),
+        "profile_id": profile_id, "continue_gaps": list(MISSION_FIRST_CONTINUE_GAPS),
     }
     return doc
 
@@ -371,14 +479,24 @@ def main():
     parser.add_argument("--image", required=True)
     parser.add_argument("--profile", type=Path, default=Path("configs/airframes/delta_tailsitter_gimbal.json"))
     parser.add_argument("--variant", default="iowa",
-                        choices=("iowa", "longrange", "corridor", "mission-first", "mission-first-mc-battery"))
+                        choices=("iowa", "longrange", "corridor", "mission-first", "mission-first-mc-battery",
+                                 *(key for key in MC_BATTERY_SCOPES if key != MC_BATTERY_PROFILE_ID)))
+    parser.add_argument("--mc-phase-safety-factor", type=float)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        build = {"iowa": generate, "longrange": generate_long_range, "corridor": generate_corridor,
+        generators = {"iowa": generate, "longrange": generate_long_range, "corridor": generate_corridor,
                  "mission-first": generate_mission_first,
-                 "mission-first-mc-battery": generate_mission_first_mc_battery}[args.variant]
-        document = build(mode=args.mode, world=args.world, image=args.image, profile_path=args.profile)
+                 "mission-first-mc-battery": generate_mission_first_mc_battery}
+        options = dict(mode=args.mode, world=args.world, image=args.image, profile_path=args.profile)
+        if args.variant in MC_BATTERY_SCOPES:
+            document = generate_mission_first_mc_battery(
+                **options, profile_id=args.variant, phase_safety_factor=args.mc_phase_safety_factor,
+            )
+        else:
+            if args.mc_phase_safety_factor is not None:
+                raise ValueError("MC phase safety factor is only available for the four fault variants")
+            document = generators[args.variant](**options)
     except ValueError as exc:
         parser.error(str(exc))
     args.output.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
