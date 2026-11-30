@@ -7069,7 +7069,15 @@ def run_episode(
     land_after_route: bool = False,
     x1_scenario: Any = None,
     detector_config: Any = None,
+    mc_hover_observer: Any = None,
 ) -> Path:
+    if mc_hover_observer is not None and (
+        plan.attach_container or plan.airframe != "delta_tailsitter_gimbal_cam"
+        or plan.steps_per_episode != 0 or not land_after_route
+        or not getattr(policy_override, "vtol_hover_mission", False)
+        or x1_scenario is not None or detector_config is not None
+    ):
+        raise ValueError("MC hover observer requires an owned, hover-only X1 episode")
     _env_positive_gb("MD_SIM_SERVER_RSS_SOFT_LIMIT_GB")
     if x1_scenario is not None and (plan.airframe != "delta_tailsitter_gimbal_cam"
                                     or plan.attach_container or not land_after_route):
@@ -8891,6 +8899,19 @@ def run_episode(
                                            not video_writer.truncated and not video_writer.capture_errors else None),
                             next_video_sim_ns=next_video_sim_ns,
                         )
+            if mc_hover_observer is not None:
+                def read_hover_clock():
+                    mav_reader.raise_if_failed()
+                    resource_guard.check()
+                    episode_watchdog.check()
+                    flight = _flight_state_snapshot(mav_reader.state)
+                    if flight["vtol_state"] != 3 or flight["landed_state"] != 2:
+                        raise RuntimeError("probe lost in-air MC confirmation")
+                    return _pose_sim_stamp_ns(mav_reader.state)
+
+                recorder.meta["mc_hover_probe"] = mc_hover_observer(
+                    recorder.meta["simulator_container"]["container_id"], read_hover_clock,
+                )
             vehicle_loss_detector = VehicleLossDetector()
             # PX4 releases gimbal manager control once a land primitive starts.
             landing_started = False
