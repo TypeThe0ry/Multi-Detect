@@ -52,6 +52,21 @@ _VALIDITY = ("xy_valid", "z_valid", "v_xy_valid", "v_z_valid")
 _VELOCITY_COUNTERS = ("vxy_reset_counter", "vz_reset_counter")
 _PARSED = _FIELDS | set((*_VALIDITY, *_VELOCITY, *_VELOCITY_COUNTERS))
 _AGE = re.compile(r"(?m)^\s*timestamp: [0-9]+ \(([0-9]+\.[0-9]{6}) seconds ago\)\s*$")
+_NOTIFICATION = re.compile(rf"(?m)^[ \t]*TOPIC: {TOPIC} instance 0 #([0-9]+)[ \t\r]*$")
+
+
+def live_listener_batch(text, begin_us, end_us, binding, *, px4_pid, count):
+    """Decode a finite listener burst, keeping each original notification hash."""
+    headers = list(_NOTIFICATION.finditer(_ANSI.sub(lambda m: " " * len(m[0]), text)))
+    if [int(header[1]) for header in headers] != list(range(1, count + 1)):
+        raise ValueError("mc_truth_invalid_fields")
+    return tuple(
+        LiveTruthSample.read(
+            text[header.start():headers[i + 1].start() if i + 1 < count else len(text)],
+            begin_us, end_us, binding, px4_pid=px4_pid, require_header=False,
+        )
+        for i, header in enumerate(headers)
+    )
 
 
 def parse_listener(text: str, *, require_header: bool = True) -> dict:
@@ -179,8 +194,8 @@ class LiveTruthSample:
     px4_pid: str | None
 
     @classmethod
-    def read(cls, text, begin_us, end_us, binding, *, px4_pid=None):
-        row = parse_listener(text)
+    def read(cls, text, begin_us, end_us, binding, *, px4_pid=None, require_header=True):
+        row = parse_listener(text, require_header=require_header)
         age = listener_age_us(text)
         if (age is None or not fields_valid(row, check_position_flags=False)
                 or not all(_real(row.get(k)) for k in _VELOCITY)):
@@ -548,8 +563,13 @@ def live_position_truth(position, path, previous, current, *, dem, seed):
                                                 ref_lon=dem.origin_longitude_deg,
                                                 ref_alt=dem.origin_elevation_m), SITE_REFERENCE)):
         return None, "mc_truth_scope_mismatch"
-    if (not 0 <= current.host_begin_us - previous.host_end_us <= MAX_AGE_US
-            or not 0 < current.host_end_us - previous.host_end_us <= MAX_AGE_US
+    # A single listener burst assigns all its ordered notifications the same
+    # conservative host interval. Independent bursts may not overlap.
+    same_burst = (previous.host_begin_us, previous.host_end_us) == (
+        current.host_begin_us, current.host_end_us)
+    if ((not same_burst and (
+            not 0 <= current.host_begin_us - previous.host_end_us <= MAX_AGE_US
+            or not 0 < current.host_end_us - previous.host_end_us <= MAX_AGE_US))
             or not 0 <= frame.received_us - current.host_end_us
             or frame.received_us - current.oldest_host_us > MAX_AGE_US):
         return None, "mc_truth_stale"

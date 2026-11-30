@@ -616,7 +616,7 @@ def test_live_truth_on_off_preserves_control(scene, monkeypatch, fix_lat, expect
     from test_x1_truth_probe import flight_sample
 
     _, live, provider, loop, _ = scene
-    provider._mc_bounds_readback = None  # No MC power certificates on either run.
+    provider._mc_bounds_readback = None  # Use the production listener path.
     seed = provider._truth_seed
     assert seed == 91000
     watchdog_calls, dispatched = [], []
@@ -635,7 +635,6 @@ def test_live_truth_on_off_preserves_control(scene, monkeypatch, fix_lat, expect
         req, proof, preview = render(scene, frame)
         wire_text = render_x1_request(task="survey", base_request=req).user_content
         assert select_v2(req).key is None
-        assert req["recovery"]["l"][0][3:5] == [None, None]
         assert "n" not in req["recovery"]
         reply = json.dumps(dict(schema=DECISION_SCHEMA, request_id=req["request_id"],
                                 mission_id=frame.mission_id, revision=frame.revision,
@@ -659,10 +658,14 @@ def test_live_truth_on_off_preserves_control(scene, monkeypatch, fix_lat, expect
     on = run()
     assert off[0].position_ne_amsl == on[0].position_ne_amsl
     assert off[2].capture.scope.position == on[2].capture.scope.position
-    assert off[2].capture.path == on[2].capture.path
+    assert off[2].capture.path == replace(on[2].capture.path, position_truth_sha256=None,
+                                          mc_recovery=None, mc_descent=None)
     assert off[2].capture.clock == on[2].capture.clock
     assert [path.primitive for path in off[3].paths] == [path.primitive for path in on[3].paths]
-    assert off[4:] == on[4:]
+    assert off[5] == on[5]
+    assert (off[4] != on[4]) is expected_floor
+    assert off[1]["recovery"]["l"][0][3:5] == [None, None]
+    assert (on[1]["recovery"]["l"][0][4] is not None) is expected_floor
     assert watchdog_calls[0] == watchdog_calls[1] and dispatched == []
     proof = on[2]
     pair = proof.capture.scope.position_truth
@@ -673,8 +676,8 @@ def test_live_truth_on_off_preserves_control(scene, monkeypatch, fix_lat, expect
     assert proof.constants.distance_error_m >= 20.5
     gaps = loop._visible_evidence_gaps(on[1], on[0], proof, on[3])
     assert gaps["position_truth_sha256"] == pair.truth_source_sha256
-    assert ("mc_recovery", "mc_phase_envelope_missing") in gaps["producer_gaps"]
-    assert ("mc_descent", "mc_descent_power_missing") in gaps["producer_gaps"]
+    assert (("mc_recovery", "mc_phase_envelope_missing") in gaps["producer_gaps"]) is not expected_floor
+    assert (("mc_descent", "mc_descent_power_missing") in gaps["producer_gaps"]) is not expected_floor
 
     provider._truth_samples = tuple(replace(sample, host_end_us=sample.host_end_us - 510_000,
                                             host_begin_us=sample.host_begin_us - 510_000,
@@ -699,20 +702,109 @@ def test_truth_worker_fences_battery_change_and_boot(scene, monkeypatch):
     clock = iter((1500, 1600, 1780, 1880, 2120, 2220))
     monkeypatch.setattr(adapter.time, "monotonic_ns", lambda: next(clock) * 1_000_000)
     monkeypatch.setattr(provider.stop, "wait", lambda _: None)
+    def burst(hrt, x):
+        return "\n".join(flight_sample(hrt + i * 20_000, x + i * 0.144).replace("#1", f"#{i + 1}")
+                         for i in range(adapter._TRUTH_BURST))
+
     def command(*args):
         calls.append(args)
         if len(calls) == 1:
             with scenario.transport.visible_battery_change():
                 params.update(SIM_BAT_DRAIN=1, SIM_BAT_MIN_PCT=17)
                 assert provider.parameters is None
-            return flight_sample(95_196_000, 118.34430)
+            return burst(95_196_000, 118.34430)
         if len(calls) == 2:
             assert provider._truth_samples == ()
-            return flight_sample(95_536_000, 120.79459)
-        assert len(provider._truth_samples) == 1
+            return burst(95_536_000, 120.79459)
+        assert len(provider._truth_samples) == adapter._TRUTH_BURST
         assert provider._truth_samples[0].frame_binding[1] == 1
-        return flight_sample(95_876_000, 123.24488, y=0.08366, z=-84.50869)
+        return burst(95_876_000, 123.24488)
 
     provider._poll_truth("fake-docker", "fake-container", command)
-    assert calls == [(adapter._PX4 + "-listener", adapter.TOPIC, "-i", "0", "-n", "1")] * 3
+    assert calls == [(adapter._PX4 + "-listener", adapter.TOPIC, "-i", "0", "-n", str(adapter._TRUTH_BURST))] * 3
     assert provider._truth_samples == () and provider._truth_gap == "mc_truth_boot_changed"
+
+
+@pytest.mark.parametrize('near,vx', [(True, 0.0), (False, -1.724)])
+def test_stress_cap_q2_replay(scene, near, vx):
+    from multidetect.sim_teacher.x1_mc_stress import PHASE_STATS, PROVENANCE, cutoff_preview, sign_mc_stress
+    from multidetect.sim_teacher.x1_position_truth import live_listener_batch
+    from test_x1_truth_probe import flight_sample
+
+    _, live, provider, loop, _ = scene
+    initial_executor = copy(loop.executor)
+    initial_producer = copy(provider.producer)
+    provider._mc_bounds_readback = None
+    opts = dict(near=near, fault=True, voltage=14.705, edits={
+        'GLOBAL_POSITION_INT': {'lat': 420150000 if near else 420178773,
+                                'alt': 403017, 'relative_alt': 84271},
+        'LOCAL_POSITION_NED': {'vx': vx},
+    })
+    frame, *_ = snapshot(scene, **opts)
+    before, proof, _ = render(scene, frame)
+    assert before['recovery']['b'] == [16.1, 16.3]
+    assert before['recovery']['l'][0][3:5] == [None, None]
+    assert 'n' not in before['recovery'] and select_v2(before).key is None
+    pos = proof.capture.scope.position
+    params = provider.parameters
+    binding = (provider.identity, params.generation, params.parameter_sha256, params.generation)
+    north = pos.fix_ne_m[0]
+    text = '\n'.join(flight_sample(pos.source_us + i * 20_000, north + i * vx * 0.02,
+                                   y=0.0, z=-84.38, vx=vx).replace('#1', f'#{i + 3}')
+                     for i in range(-2, 2))
+    with pytest.raises(ValueError, match='mc_truth_invalid_fields'):
+        live_listener_batch(text.replace('#3', '#2'), pos.received_us - 100_000,
+                            pos.received_us, binding, px4_pid='100', count=4)
+    provider._truth_samples = live_listener_batch(text, pos.received_us - 100_000,
+                                                  pos.received_us, binding, px4_pid='100', count=4)
+    # The best same-frame sample is inside the buffer, not the latest notification.
+    loop.executor = initial_executor
+    provider.producer = initial_producer
+    provider.sample = None
+    live._visible_clock_stamp = live._visible_battery_producer = None
+    frame, *_ = snapshot(scene, **opts)
+    after, proof, preview = render(scene, frame)
+    capture, path = proof.capture, proof.capture.path
+    pair = capture.scope.position_truth
+    assert pair.truth_source_us == pos.source_us and pair.publisher_status == 'sim_publisher_unflagged'
+    assert path.mc_recovery.provenance == PROVENANCE
+    assert proof.constants.distance_error_m == 20.5
+    rec = after['recovery']
+    print('Q2_CPU', 'hover' if near else 'translation', 'baseline', before['recovery'], 'modified', rec)
+    assert rec['b'] == [16.1, 16.3] and rec['l'][0][3] == 0 and rec['l'][0][4] > 16.3
+    assert rec['l'][0][1] == (0 if near else 293)
+    assert ('n' in rec) == near and select_v2(after).key is None
+    assert 'u' not in rec
+    if near:
+        assert path.mc_descent.provenance == PROVENANCE
+        assert rec['n'][1:3] == [0, 40.2]
+        # An independent CPU vector supplies authorization and adequate charge.
+        authorized = {**rec, 'b': [75, 76], 'f': 38}
+        assert select_v2({**after, 'recovery': authorized}).key == (Action.RETURN, 0)
+        print('Q2_CPU_AUTHORIZED_NEAR', authorized, 'return home')
+        emergency = {**rec, 'b': [50, 51], 'u': [1, 90, 100, 96, 10]}
+        assert select_v2({**after, 'recovery': emergency}).key == (Action.LAND_NOW, 0)
+        print('Q2_CPU_AUTHORIZED_LANDING', emergency, 'land now')
+    else:
+        assert select_v2({**after, 'recovery': {**rec, 'f': 38}}).key is None
+    scope = capture.scope
+    kwargs = dict(home=provider.home, dem_sha256=provider.terrain.source_sha256,
+                  native=provider.native, guards=provider.guards, seed=91000,
+                  truth_altitude_m=capture.position_truth_manifest['truth_ne_amsl'][2])
+    assert sign_mc_stress(scope, path, **kwargs)[:2] == (path.mc_recovery, path.mc_descent)
+    assert sign_mc_stress(replace(scope, wind_upper_mps=0.01), path, **kwargs) == (None,) * 3
+    assert sign_mc_stress(scope, replace(path, point_ne_amsl=(344, 0, 403)), **kwargs) == (None,) * 3
+    assert sign_mc_stress(scope, path, **{**kwargs, 'dem_sha256': '0' * 64}) == (None,) * 3
+    assert sign_mc_stress(scope, path, **{**kwargs, 'native': {}}) == (None,) * 3
+    assert sign_mc_stress(scope, path, **{**kwargs, 'guards': {}}) == (None,) * 3
+    image = replace(scope.readback, image_id='sha256:' + 'f' * 64)
+    assert sign_mc_stress(replace(scope, readback=image), path, **kwargs) == (None,) * 3
+    world = replace(scope.readback, world_sha256='f' * 64)
+    assert sign_mc_stress(replace(scope, readback=world), path, **kwargs) == (None,) * 3
+    px4 = replace(scope.readback, px4_revision='f' * 40)
+    assert sign_mc_stress(replace(scope, readback=px4), path, **kwargs) == (None,) * 3
+    assert sign_mc_stress(scope, path, **kwargs, stats=PHASE_STATS[:2]) == (None,) * 3
+    peak = (*PHASE_STATS[:2], ('descent', 1700.01, 32634))
+    assert sign_mc_stress(scope, path, **kwargs, stats=peak) == (None,) * 3
+    assert cutoff_preview(capture, replace(proof.battery_proof, b=(30, 31)), mode='mc').u == (0, 29, 179)
+    assert cutoff_preview(replace(capture, mc_stress_manifest=None), proof.battery_proof, mode='mc').u is None

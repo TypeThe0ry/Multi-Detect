@@ -519,6 +519,7 @@ class VisibleFrameCapture:
     flight: FlightReadback | None = None
     gaps: tuple[tuple[str, str], ...] = ()
     position_truth_manifest: dict | None = None
+    mc_stress_manifest: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -547,6 +548,8 @@ class VisibleFrameProof:
                 "position_truth_residual_m": position_truth_residual(scope.position_truth),
                 "position_truth_manifest": self.capture.position_truth_manifest}
                if scope.position_truth is not None else {}),
+            **({"mc_stress_manifest": self.capture.mc_stress_manifest}
+               if self.capture.mc_stress_manifest is not None else {}),
             "battery_source_us": self.capture.raw_battery.source_us if self.capture.raw_battery else None,
             "battery_received_us": self.capture.raw_battery.received_us if self.capture.raw_battery else None,
             "identity": asdict(scope.readback), "site_bounds_sha256": cap.site_bounds_sha256,
