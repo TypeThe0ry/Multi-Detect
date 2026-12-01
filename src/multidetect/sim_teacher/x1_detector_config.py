@@ -212,13 +212,13 @@ def _classes(value: Any, field: str) -> tuple[DetectorClass, ...]:
 
 def _artifacts(parent: Path, doc: dict[str, Any]) -> dict[DetectorFormat, DetectorArtifact]:
     artifacts: dict[DetectorFormat, DetectorArtifact] = {}
-    if "training" in doc:
+    if doc.get("training") is not None:  # Producers write an explicit null when there is no training record.
         train = _object(doc["training"], "manifest.training")
         if "best_checkpoint" in train or "best_checkpoint_sha256" in train:
             artifacts["pt"] = _artifact(
                 parent, "pt", train.get("best_checkpoint"), train.get("best_checkpoint_sha256")
             )
-    if "export" in doc:
+    if doc.get("export") is not None:
         export = _object(doc["export"], "manifest.export")
         if export.get("artifact_format", "onnx") != "onnx":
             raise DetectorConfigError("export.artifact_format must be onnx")
