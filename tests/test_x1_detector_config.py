@@ -227,3 +227,22 @@ def test_provider_conflict_is_rejected_before_probe(vega_manifest):
     data["provider"] = "CUDAExecutionProvider"
     with pytest.raises(DetectorConfigError, match="disagrees with manifest.provider"):
         _load(path, data, probe=_unexpected_probe)
+
+
+def test_null_training_section_is_treated_as_absent(tmp_path):
+    import json
+
+    weights = tmp_path / "w.onnx"
+    weights.write_bytes(b"onnx-bytes")
+    import hashlib
+
+    doc = {"schema_version": 1, "model_id": "m", "classes": ["person"], "training": None, "archive": None,
+           "export": {"artifact_format": "onnx", "artifact_path": "w.onnx",
+                      "artifact_sha256": hashlib.sha256(b"onnx-bytes").hexdigest()},
+           "provider": "CPUExecutionProvider"}
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps(doc))
+    from multidetect.sim_teacher.x1_detector_config import load_detector_config
+
+    config = load_detector_config(path, artifact_format="onnx", probe_provider=lambda _f, name: name)
+    assert config.artifact.format == "onnx"
