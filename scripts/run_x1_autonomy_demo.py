@@ -248,7 +248,7 @@ def compiled_mission_digest(package, plan):
     return canonical_sha256({"package": package.document, "plan": asdict(plan)})
 
 
-def prepare(package, plan, capabilities, site, *, output, slot, nominal_mc=False):
+def prepare(package, plan, capabilities, site, *, output, slot, nominal_mc=False, mc_long_return=False):
     """Bind the validated mission to the site's DEM and the collector's SIM inputs."""
     corridor = package.assumed_sim_corridor is not None and len(plan.steps) > 5
     if nominal_mc:
@@ -283,7 +283,7 @@ def prepare(package, plan, capabilities, site, *, output, slot, nominal_mc=False
             radius + math.hypot(*center_ne) > site_policy["geofence_radius_m"]):
         raise X1PlanError("SITE_FENCE", "package radius exceeds the site geofence")
     if nominal_mc:
-        steps = build_mc_steps(view, plan, site.terrain, profile, radius)
+        steps = build_mc_steps(view, plan, site.terrain, profile, radius, long_return=mc_long_return)
     elif corridor:
         lowering = corridor_primitives_input(plan, view, capabilities, terrain=site.terrain,
                                              profile=profile, mission_radius_m=radius)
@@ -492,7 +492,7 @@ def _verify_mc_battery_inputs(site, collector_plan, faults, *, schedule_path,
     )
     if (schedule_path is None or schedule_sha256(schedule_path) != scope.schedule_sha256
             or len(faults) != 1 or canonical_sha256(asdict(faults[0])) != canonical_sha256({
-                "at_ms": scope.at_ms, "end_ms": scope.at_ms + 12000, "kind": "battery_drop", "group": "battery",
+                "at_ms": scope.at_ms, "end_ms": scope.at_ms + scope.duration_ms, "kind": "battery_drop", "group": "battery",
                 "values": {"pct": MC_BATTERY_FAULT_PCT[mission_first_profile]},
             })):
         raise ValueError(MC_BATTERY_BINDING_ERROR + ": fault schedule mismatch")
@@ -1346,6 +1346,8 @@ def run(args, *, post, launch=fly):
             plan, caps = compile_mc_plan(package, post, record)
             record["nominal_mc"] = True
             prepare_options["nominal_mc"] = True
+            if mission_first_profile == assumptions.MC_LONG_RETURN_PROFILE:
+                prepare_options["mc_long_return"] = True
         else:
             plan, caps = compile_plan(package, post, record)
         # Intent and package checks above see the unmodified model response.

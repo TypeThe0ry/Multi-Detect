@@ -263,7 +263,7 @@ class SitlScenarioTransport:
     PARAM = "/opt/px4-gazebo/bin/px4-param"
 
     def __init__(self, command, *, wind=None, battery_sample=None, clearance=None, link_lock=None,
-                 recovery_exempt=None):
+                 recovery_exempt=None, battery_cut_until_boot_exit=False):
         self.command = command
         # Returns a reason only while a confirmed native return/land-now owns the vehicle.
         self.recovery_exempt = recovery_exempt
@@ -278,6 +278,7 @@ class SitlScenarioTransport:
         self.terrain_offset = None
         self.battery_prior = None
         self.battery_params = None
+        self.battery_cut_until_boot_exit = battery_cut_until_boot_exit
         self.visible_battery_change = nullcontext
         self.wind_written = False
 
@@ -378,6 +379,9 @@ class SitlScenarioTransport:
             self.wind_written = False
             return result
         if kind == "battery_drop" and self.battery_prior is not None:
+            if self.battery_cut_until_boot_exit:
+                self.battery_prior = None
+                return {"recovery": {"status": "deferred_to_owned_boot_exit"}, "parameters_restored": False}
             with self.visible_battery_change():
                 drain, floor = self.battery_params
                 self._set_param("SIM_BAT_DRAIN", drain)
@@ -724,10 +728,14 @@ class CollectorScenario:
         self.target_peer = (connection.target_system, PX4_AUTOPILOT_COMPONENT_ID if component == 0 else component)
         self.markers = deque()
         wind = wind_baseline(world) if any(f.kind == "wind_step" for f in self.faults) else None
+        from multidetect.autonomy.x1_sitl_policy import MC_LONG_RETURN_PROFILE
+
+        capability = getattr(self.motion_evidence, "_visible_capability", None)
         self.transport = SitlScenarioTransport.in_container(
             docker, container, wind=wind, battery_sample=self.battery_pct,
             clearance=lambda: self.clearance(self.step, self.reader.state.get("LOCAL_POSITION_NED")),
             link_lock=self.heartbeat_lock, recovery_exempt=self._recovery_exempt,
+            battery_cut_until_boot_exit=getattr(capability, "profile_id", None) == MC_LONG_RETURN_PROFILE,
         )
         if self.make_decision is not None:
             from .x1_native_handoff import reader_ack_waiter

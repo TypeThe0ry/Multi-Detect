@@ -847,7 +847,7 @@ def test_new_scope_live_battery_path_rejects_wrong_floor_and_holds(inputs, scene
     wrong_pct = 40 if pct == 10 else 10
     scope = replace(proof.capture.scope, parameters=replace(provider.parameters, floor_pct=wrong_pct))
     assert not scope.verified()
-    assert request['recovery']['b'] == ([9.5, 9.7] if pct == 10 else [72.2, 72.4])
+    assert request['recovery']['b'] == {10: [9.5, 9.7], 57: [54.1, 54.3], 76: [72.2, 72.4]}[pct]
     assert request['recovery']['q'] == [19.6, 120]
     assert not request['recovery']['f'] & (4 | 32)
     assert select_v2(request).key is None
@@ -1159,7 +1159,8 @@ def test_truth_poll_failure_trace(scene, monkeypatch, outcome, exit_code, kind):
     json.dumps(records, allow_nan=False)
 
 
-@pytest.mark.parametrize('inputs', ['x1-mission-first-mc-battery-return-40-v1'], indirect=True)
+@pytest.mark.parametrize('inputs', ['x1-mission-first-mc-battery-return-40-v1',
+                                   demo.assumptions.MC_LONG_RETURN_PROFILE], indirect=True)
 def test_mc_continue_same_frame_producer(scene):
     from test_x1_truth_probe import flight_sample
 
@@ -1167,8 +1168,10 @@ def test_mc_continue_same_frame_producer(scene):
     provider._mc_bounds_readback = None
     original_producer = copy(provider.producer)
     transit = live.builder.home_arrival[2]
+    long_return = provider.cap.profile_id == demo.assumptions.MC_LONG_RETURN_PROFILE
+    entry_lat, entry_lon = (420152251, -937098039) if long_return else (420178800, -937100000)
     opts = dict(fault=True, voltage=14.4 + 1.8 * provider.fault_pct / 100, edits={
-        'GLOBAL_POSITION_INT': {'lat': 420178800, 'alt': round(transit * 1000),
+        'GLOBAL_POSITION_INT': {'lat': entry_lat, 'lon': entry_lon, 'alt': round(transit * 1000),
                                 'relative_alt': round(transit * 1000) - 318641},
         'LOCAL_POSITION_NED': {'vx': 1.0},
     })
@@ -1198,8 +1201,22 @@ def test_mc_continue_same_frame_producer(scene):
     nominal = slot.nominal_mc_progress(frame, 0, command)
     req, _, preview = render(scene, frame, nominal_mc=nominal, mc_retask_unavailable=True)
     rec = req['recovery']
+    if long_return:
+        assert rec['b'] == [54.1, 54.3]
+        assert rec['s'] == [1, 2] and rec['f'] == 51, (rec, preview.gaps, frame.position_ne_amsl)
+        assert rec['c'][::2][:2] == [55.8, 377]
+        assert rec['l'][0][4] <= 32.8
+        assert select_v2(req).key == (Action.RETURN, 0)
+        assert preview.continue_provenance['vmax_mps'] == 6.0
+        cert = preview.continue_provenance['ground_speed_certificate']
+        assert cert['installed_suffix_sha256'] == nominal.suffix_sha256
+        assert cert['scope_sha256'] == provider.cap.scope_sha256
+        assert cert['limits']['setpoint_limit_mps'] == 5.5
+        assert cert['limits']['physics_step_ms'] == 4
+        print('CPU_LONG_RETURN_PROVIDER', json.dumps(rec, sort_keys=True))
+        return
     assert req['remaining_plan_sha256'] == nominal.suffix_sha256
-    assert rec['s'] == [1, 2] and rec['f'] == 51
+    assert rec['s'] == [1, 2] and rec['f'] == 51, (rec, preview.gaps, frame.position_ne_amsl)
     assert rec['l'] == [[0, 293, 684, 0, 52.5, 13, 152, 15]]
     assert rec['c'][0] > 0 and rec['c'][0] < rec['c'][1]
     assert rec['c'][2] > 0 and rec['c'][2] < rec['c'][3]

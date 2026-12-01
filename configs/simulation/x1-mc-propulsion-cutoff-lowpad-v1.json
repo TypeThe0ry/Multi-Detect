@@ -1,0 +1,12 @@
+{
+  "schema": "x1.sitl.propulsion-cutoff.v1",
+  "kind": "propulsion_cutoff",
+  "basis": "ASSUMED_SIM",
+  "seed": 91000,
+  "fault_generation": 1,
+  "trigger": "first_armed_airborne_mc_hold_in_lowpad_box",
+  "motors": [0, 1, 2, 3],
+  "energy_wh": [3.9, 4.0],
+  "earliest_next_land_s": 18,
+  "rearm_before_contact": false
+}

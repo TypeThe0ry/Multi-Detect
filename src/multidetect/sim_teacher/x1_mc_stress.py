@@ -7,7 +7,9 @@ from math import ceil, hypot, isfinite
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
 from multidetect.autonomy.x1_mission_first import Quality
 from multidetect.autonomy.x1_visible_battery import _scalar
-from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID
+from multidetect.autonomy.x1_sitl_policy import (
+    MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID, MC_LONG_RETURN_PROFILE,
+)
 from multidetect.autonomy.x1_visible_calibration import _digest, chord_upper_m, position_truth_residual
 from multidetect.autonomy.x1_visible_flight import FlightPreview
 from multidetect.autonomy.x1_visible_recovery import (
@@ -180,6 +182,17 @@ def sign_mc_stress(
         ("entry_agl_exceeded", entry[2] + altitude_error - home[2] <= MAX_ENTRY_AGL_M),
     )):
         return None, None, None
+    if cap.profile_id == MC_LONG_RETURN_PROFILE:
+        limits = template["mc_continue_speed"]["value"]
+        radius_min, radius_max = limits["entry_radius_m"]
+        height_min, height_max = limits["entry_height_above_home_m"]
+        if rejected("long_return_rejections", (
+            ("fault_generation_or_floor_mismatch",
+             frame.fault_generation == 1 and parameters.floor_pct == MC_BATTERY_FAULT_PCT[cap.profile_id]),
+            ("entry_outside_near_home_band", radius_min <= hypot(entry[0] - home[0], entry[1] - home[1]) <= radius_max),
+            ("entry_outside_transit_height_band", height_min <= height <= height_max),
+        )):
+            return None, None, None
     progress = LEGACY_PROGRESS_MPS if legacy else native["MPC_XY_CRUISE"]
     provenance = LEGACY_PROVENANCE if legacy else PROVENANCE
     if legacy:

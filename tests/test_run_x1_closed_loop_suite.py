@@ -38,7 +38,7 @@ def decision_trace(*, action="continue", receipt="continued", fault=None, mode="
 def test_case_table(monkeypatch):
     # Keep the legacy catalog assertions as a regression for the original cases.
     monkeypatch.setattr(suite, "CASES", tuple(case for case in suite.CASES if case.id != "corridor-dogleg"
-                              and case.id not in suite.MC_BATTERY_VARIANT_CASES))
+                              and case.id not in suite.WIRE_V2_EXPLICIT_CASES))
     args, rows = suite.parse_args(["--list-cases", "--case", "quiet-cadence", "--case", "ramped-wind"])
     assert args.slots == (7, 6, 5)
     assert [r.id for r in rows] == ["ramped-wind", "quiet-cadence"]

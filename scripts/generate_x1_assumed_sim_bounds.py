@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from multidetect.autonomy.x1_sitl_policy import (  # noqa: E402
     MC_BATTERY_CASE_PROFILES, MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID,
+    MC_LONG_RETURN_CASE, MC_LONG_RETURN_PROFILE,
 )
 from multidetect.sim_teacher.x1_fw_native_rtl import suffix_power_w  # noqa: E402
 from multidetect.sim_teacher.x1_native_handoff import IOWA_FW_AIRSPEED_PARAMETERS, IOWA_RTL_DESCEND_ALT_M  # noqa: E402
@@ -104,9 +105,23 @@ class MCBatteryScope:
     base_sha256: str
     motion_sha256: str
     transit_amsl_m: float = 402.404
+    duration_ms: int = 12000
 
 
 _MC_BATTERY_SCOPES = (
+    MCBatteryScope(
+        MC_LONG_RETURN_CASE,
+        "configs/simulation/x1-assumed-sim-bounds-iowa-mission-first-mc-battery-return-long.json",
+        "799810c7930935aaf63010c978ef515dbe7775a8ea58213f559be43aac41bb72",
+        "configs/simulation/x1-iowa-mc-battery-return-long-mission.json",
+        "601357dcad69f11f32a679afe58fec5063bd95d85d17ac9fc2de9b5809278aba",
+        "configs/simulation/x1-mc-battery-faults-return-long-57-v1.json",
+        "f5b7bf0cf1240b40e614e6b4ae937d95657db2e8623f5561e6a7f53fc7e49b61",
+        40000,
+        "3c41d1ae8ecfb276f3206c9200ab04dd51823c7a8f40925c16cb0de17a76cee9",
+        "e010c283ce5e194f534376e972b7bcb1d05cc0168d38e898ad9b48de40805586",
+        duration_ms=900000,
+    ),
     MCBatteryScope("mc-battery-drop", MC_BATTERY_TEMPLATE, MC_BATTERY_TEMPLATE_SHA256,
                    MC_BATTERY_PACKAGE, MC_BATTERY_PACKAGE_SHA, MC_BATTERY_SCHEDULE,
                    MC_BATTERY_SCHEDULE_SHA, 50000, MC_BATTERY_BASE_SHA, MC_BATTERY_MOTION_SHA),
@@ -417,6 +432,20 @@ def generate_mission_first_mc_battery(*, mode, world, image, profile_path,
         package_sha256=scope.package_sha256, schedule_sha256=scope.schedule_sha256,
         px4_profile=MC_BATTERY_PX4_PROFILE, home_ne_amsl_m=[0.0, 0.0, 318.23],
     )
+    if profile_id == MC_LONG_RETURN_PROFILE:
+        doc["mc_battery"].update(at_ms=scope.at_ms, duration_ms=scope.duration_ms)
+        doc["mc_continue_speed"] = assumed({
+            "entry_radius_m": [20, 30], "entry_height_above_home_m": [83, 85],
+            "entry_speed_upper_mps": 5, "wind_upper_mps": 0,
+            "setpoint_limit_mps": 5.5, "tracking_and_inter_sample_margin_mps": 0.5,
+            "ground_speed_upper_mps": 6.0, "reposition_speed_mps": 5.0,
+            "min_progress_mps": 5, "max_capture_s": 5, "physics_step_ms": 4,
+            "fault_floor_persists_to_boot_exit": True,
+        }, "仅限已 ACK 的纯 MC 后缀。假设固定控制器、零风下各相实际地速至多比 5.5 m/s 设定限幅高 0.5 m/s，含瞬态及已钉世界的 4 ms 锁步采样间隙。保持 5 m/s 进度和 5 s 捕获须经 SITL 复核。")
+        doc["px4_native_parameters"]["value"].update(
+            MPC_XY_VEL_MAX=5.5, MPC_ACC_HOR=3.0, MPC_ACC_HOR_MAX=5.0,
+            MPC_JERK_AUTO=4.0, MPC_TILTMAX_AIR=45.0,
+        )
     if profile_id != MC_BATTERY_PROFILE_ID:
         factor = MC_PHASE_PROFILE_SAFETY_FACTOR if phase_safety_factor is None else phase_safety_factor
         if type(factor) not in (int, float) or not 1 <= factor <= 3:
@@ -430,12 +459,15 @@ def generate_mission_first_mc_battery(*, mode, world, image, profile_path,
         battery["value"]["fault_floor_pct"] = pct
         battery["justification"] = battery["justification"].replace("1 s/17%", f"1 s/{pct}%")
     elif phase_safety_factor is not None:
-        raise ValueError("MC phase safety factor is only available for the four fault variants")
+        raise ValueError("MC phase safety factor is only available for the independent fault variants")
     doc.pop("airborne_retask")
     # No calibrated continue sweep for either MC leg. An empty set is not clearance.
     doc["suffixes"] = {}
     rtl = doc["native"]["return"]["3"]["value"]
     rtl["entry"] = [-24, 344, -24, 24, scope.transit_amsl_m - 10, scope.transit_amsl_m + 10]
+    if profile_id == MC_LONG_RETURN_PROFILE:
+        # The estimate's swept padding must also fit a northeast entry.
+        rtl["entry"][:4] = [-55, 344, -55, 55]
     rtl["legs"] = [dict(rtl["legs"][1], padding_ne_m=30, padding_alt_m=12, duration_s=130),
                    rtl["legs"][-1]]
     doc["native"] = {"return": {"3": assumed(rtl, "沿用 Iowa MC 保守的 130 s 返航与 85 s 下降预算；仅在同帧参数、位置、风界和扫掠均通过时可用。")},
@@ -495,7 +527,7 @@ def main():
             )
         else:
             if args.mc_phase_safety_factor is not None:
-                raise ValueError("MC phase safety factor is only available for the four fault variants")
+                raise ValueError("MC phase safety factor is only available for the independent fault variants")
             document = generators[args.variant](**options)
     except ValueError as exc:
         parser.error(str(exc))

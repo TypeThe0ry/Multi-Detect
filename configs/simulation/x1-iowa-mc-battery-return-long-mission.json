@@ -1,0 +1,56 @@
+{
+  "mission_id": "x1-test",
+  "risk_level": "low",
+  "link_loss_policy": {
+    "action": "return_now"
+  },
+  "home": [
+    0.0,
+    0.0
+  ],
+  "places": {
+    "poi:yard": [
+      1000,
+      650
+    ]
+  },
+  "zones": {},
+  "routes": {},
+  "ref_labels": {
+    "poi:yard": "\u9662\u5b50 / yard"
+  },
+  "capabilities": [
+    "airframe:x1",
+    "gimbal_control"
+  ],
+  "oversight_steps": [],
+  "operating_area": {
+    "north_min_m": -1800.0,
+    "north_max_m": 1800.0,
+    "east_min_m": -1500.0,
+    "east_max_m": 1500.0,
+    "min_altitude_m": 15.0,
+    "max_altitude_m": 145.0
+  },
+  "budget": {
+    "time_s": 1000.0,
+    "reserve_time_s": 120.0,
+    "energy_wh": 97.68,
+    "reserve_energy_wh": 19.536
+  },
+  "x1_planning": {
+    "world": "rw_farm_iowa_w6km__clear_noon",
+    "max_distance_from_home_m": 1250.0,
+    "corridor": {
+      "north_min_m": -950.0,
+      "north_max_m": 1100.0,
+      "east_min_m": -950.0,
+      "east_max_m": 950.0
+    },
+    "terrain_rel_home_m": [
+      -25.0,
+      25.0
+    ]
+  },
+  "heartbeat_timeout_s": 5.0
+}

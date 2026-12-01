@@ -623,6 +623,7 @@ def test_mission_first_ast_allowlist():
         "scripts/x1_gate_trend.py",
         "scripts/x1_mission_first_audit.py",
         "scripts/x1_model_gate.py",
+        "scripts/x1_propulsion_lowpad.py",  # CPU preflight, no issuer
         "src/multidetect/autonomy/mission_package.py",
         "src/multidetect/autonomy/x1_contingency_executor.py",
         "src/multidetect/autonomy/x1_sitl_policy.py",
@@ -639,6 +640,7 @@ def test_mission_first_ast_allowlist():
         "src/multidetect/autonomy/x1_motion_proof.py",
         "src/multidetect/sim_teacher/x1_live_clearance.py",
         "src/multidetect/sim_teacher/x1_visible_paths.py",
+        "src/multidetect/sim_teacher/x1_mc_propulsion.py",  # readback adapter, no issuer
         "src/multidetect/sim_teacher/x1_mc_stress.py",  # scoped MC evidence only
         "src/multidetect/sim_teacher/x1_visible_retask.py",  # scoped retask preview producer
         "src/multidetect/sim_teacher/x1_scenario.py",
