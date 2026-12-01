@@ -299,7 +299,7 @@ def _check_sweep(package, terrain, home, target, radius, altitude_msl):
     return end - start
 
 
-def _check_mc_budget(package, profile, height_m, swept_distance_m):
+def _check_mc_budget(package, profile, height_m, swept_distance_m, *, long_return=False):
     budget, endurance = package.document["budget"], profile.endurance
     ground_speed = MC_RETURN_SPEED_MPS - endurance.wind_margin_mps
     if not 0 <= endurance.wind_margin_mps < MC_RETURN_SPEED_MPS:
@@ -309,6 +309,12 @@ def _check_mc_budget(package, profile, height_m, swept_distance_m):
     height = height_m + _VERTICAL_ALLOWANCE_M
     climb_s = height / min(1.0, profile.max_climb_rate_mps)
     descent_s = height / min(0.7, profile.max_descent_rate_mps)
+    if long_return:
+        # ASSUMED_SIM nominal launch quote in still air. The live wire prices
+        # all phases independently and can reject continuation after injection.
+        ground_speed = 5.5
+        climb_s = height / min(3.0, profile.max_climb_rate_mps)
+        descent_s = height / min(2.0, profile.max_descent_rate_mps)
     transit_s = 2 * (swept_distance_m / ground_speed + _SETTLE_ALLOWANCE_S)
     if climb_s + transit_s + descent_s > budget["time_s"] - budget["reserve_time_s"]:
         raise X1PlanError("TIME_BUDGET", "MC sortie quote exceeds usable time after reserve")
@@ -331,6 +337,8 @@ def build_mc_steps(
     terrain: LocalDemGrid,
     profile: AirframeProfile,
     radius: float,
+    *,
+    long_return: bool = False,
 ) -> tuple[X1MissionStep, ...]:
     """Lower the admitted graph to a fixed MSL plane with home-relative NED targets."""
     caps, places = _package_inputs(package)
@@ -354,7 +362,8 @@ def build_mc_steps(
     home = tuple(package.document["home"])
     target = tuple(package.refs[waypoint.params["target_ref"]])
     try:
-        altitude_msl = terrain.sample_local(*target).elevation_m + MC_ALTITUDE_AGL_M
+        altitude_msl = (402.404 if long_return else
+                        terrain.sample_local(*target).elevation_m + MC_ALTITUDE_AGL_M)
         height = altitude_msl - terrain.sample_local(*home).elevation_m
     except ValueError as exc:
         raise X1PlanError("DEM_COVERAGE", str(exc)) from exc
@@ -367,7 +376,8 @@ def build_mc_steps(
             "HOME_RELATIVE_ALTITUDE", "the MC transit altitude exceeds package bounds"
         )
     swept_distance = _check_sweep(package, terrain, home, target, radius, altitude_msl)
-    _check_mc_budget(package, profile, height, swept_distance)
+    _check_mc_budget(package, profile, height, swept_distance, long_return=long_return)
+    speed = 5.0 if long_return else MC_RETURN_SPEED_MPS
     dn, de = target[0] - home[0], target[1] - home[1]
     return (
         X1MissionStep("vtol_takeoff", takeoff.id, takeoff_height_m=height),
@@ -377,7 +387,7 @@ def build_mc_steps(
             MotionCommand(
                 "mc_reposition",
                 target_ned=(dn, de, -height),
-                speed_mps=MC_RETURN_SPEED_MPS,
+                speed_mps=speed,
                 mode="MC",
             ),
         ),
@@ -387,7 +397,7 @@ def build_mc_steps(
             MotionCommand(
                 "mc_reposition",
                 target_ned=(0.0, 0.0, -height),
-                speed_mps=MC_RETURN_SPEED_MPS,
+                speed_mps=speed,
                 mode="MC",
                 reason="hover_return_to_home",
             ),

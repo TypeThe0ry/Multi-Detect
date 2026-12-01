@@ -11,7 +11,9 @@ from multidetect.autonomy.x1_contingency_executor import Decision
 from multidetect.autonomy.x1_mission import MC_RETURN_SPEED_MPS
 from multidetect.autonomy.x1_mission_first import Clearance, Quality, _terrain
 from multidetect.autonomy.x1_motion_proof import LandingPad, SweptLeg
-from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID
+from multidetect.autonomy.x1_sitl_policy import (
+    MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID, MC_LONG_RETURN_PROFILE,
+)
 from multidetect.autonomy.x1_visible_battery import _scalar
 from multidetect.autonomy.x1_visible_calibration import BASIS, _digest
 from multidetect.autonomy.x1_visible_flight import FlightPreview, preview_flight
@@ -28,6 +30,7 @@ from multidetect.autonomy.x1_visible_recovery import (
     quantize,
 )
 
+from .x1_mc_propulsion import PROFILE_ID as PROPULSION_PROFILE_ID, preview_propulsion_flight
 from .x1_mc_stress import (
     MC_CONTINUE_FLOOR_SOURCE,
     PROVENANCE as MC_PHASE_CAPS_PROVENANCE,
@@ -350,13 +353,37 @@ def _mc_continue_sweep(live, decision, frame, scope, readback, constants, nomina
     legs, targets = [], []
     if max(horizontal, error) > _scalar(envelope.entry_error_m):
         return None
+    suffix_vmax = vmax
+    command_speed = MC_RETURN_SPEED_MPS
+    speed_certificate = None
+    if scope.capability.profile_id == MC_LONG_RETURN_PROFILE:
+        template = strict_json_loads(scope.template_bytes, name="long return bounds")
+        limits = template["mc_continue_speed"]["value"]
+        native = template["px4_native_parameters"]["value"]
+        if (nominal.index != 0 or scope.frame.fault_generation != 1
+                or dict(readback.native_parameters) != native
+                or native["MPC_XY_VEL_MAX"] != limits["setpoint_limit_mps"]
+                or not 0 <= speed <= limits["entry_speed_upper_mps"]
+                or envelope.cruise_min_progress_mps != limits["min_progress_mps"]
+                or envelope.capture_seconds != limits["max_capture_s"]):
+            return None
+        suffix_vmax = _scalar(limits["ground_speed_upper_mps"])
+        command_speed = limits["reposition_speed_mps"]
+        speed_certificate = {
+            "basis": "ASSUMED_SIM", "template_sha256": scope.capability.template_sha256,
+            "scope_sha256": scope.capability.scope_sha256, "frame": asdict(scope.frame),
+            "installed_suffix_sha256": nominal.suffix_sha256,
+            "path_readback_sha256": readback.source_sha256,
+            "effective_native_parameters": native,
+            "limits": limits, "assumption": template["mc_continue_speed"]["justification"],
+        }
     # The pinned lowering contains level MC repositions and a guided home
     # landing. Reuse the current descent budget only if the commanded
     # touchdown-entry altitude, with the same tolerance, cannot exceed it.
     for step in nominal.steps[:-1]:
         command = step.command
         if (command is None or command.kind != "mc_reposition" or command.mode != "MC"
-                or command.speed_mps != MC_RETURN_SPEED_MPS or command.target_ned is None):
+                or command.speed_mps != command_speed or command.target_ned is None):
             return None
         n, e, d = command.target_ned
         targets.append((home[0] + n, home[1] + e, home[2] - d))
@@ -366,7 +393,7 @@ def _mc_continue_sweep(live, decision, frame, scope, readback, constants, nomina
             or abs(entry[2] - targets[0][2]) + vertical > bound.legs[0].padding_alt_m
             or targets[-1][2] > entry[2]):
         return None
-    result = mc_continue_resources(entry, targets, error=error, vmax=vmax, envelope=envelope)
+    result = mc_continue_resources(entry, targets, error=error, vmax=suffix_vmax, envelope=envelope)
     if result is None:
         return None
     resources, phases = result
@@ -380,10 +407,13 @@ def _mc_continue_sweep(live, decision, frame, scope, readback, constants, nomina
     provenance = {
         **MC_CONTINUE_FLOOR_SOURCE, "frame_id": frame.frame_id, "revision": frame.revision,
         "suffix_sha256": nominal.suffix_sha256, "phase_readback_sha256": envelope.certification_sha256,
-        "entry_error_m": float(error), "vmax_mps": float(vmax), "targets": targets,
+        "entry_error_m": float(error), "vmax_mps": float(suffix_vmax), "targets": targets,
         "capture_and_cruise_s": phases, "terminal_target": home, "touchdown_s": envelope.touchdown_seconds,
         "phase_caps_w": [envelope.capture_power_w, envelope.cruise_power_w, envelope.touchdown_power_w],
     }
+    if speed_certificate is not None:
+        provenance["ground_speed_certificate"] = speed_certificate
+        provenance["ground_speed_certificate_sha256"] = canonical_sha256(speed_certificate)
     return live._sweep(decision, frame, legs, bound, pad=live.pad), resources, provenance
 
 
@@ -702,8 +732,13 @@ def ticket_preview(
         # The native adapter dispatches only home RTL and local AUTO.LAND. A
         # local landing cannot be executable outside the surveyed home disk.
         executable_paths = {path.action for path in paths if path.j[-1] & JMask.ACTION_EXECUTABLE}
-        outside_pad = (dist(start[:2], live.pad.point[:2]) > live.pad.radius_m
-                       + max(horizontal, _scalar(constants.distance_error_m)))
+        # The near-entry scope can use the already checked sample-age expansion
+        # for the same-frame pad exclusion. Keep the full fixed distance error
+        # for resource estimates and all legacy candidate-set attestations.
+        pad_position_error = (horizontal if scope.capability.profile_id == MC_LONG_RETURN_PROFILE
+                              and _digest(readback.position_truth_sha256)
+                              else max(horizontal, _scalar(constants.distance_error_m)))
+        outside_pad = dist(start[:2], live.pad.point[:2]) > live.pad.radius_m + pad_position_error
         if (not request["hold_refs"] and "return" in executable_paths
                 and (outside_pad or "land-now" in executable_paths)):
             flags |= 32
@@ -722,7 +757,9 @@ def ticket_preview(
     if terminal or not captured.clock_continuous:
         return replace(result, flight=FlightPreview("noncurrent_control_or_clock"))
     fields = result.recovery()
-    flight = preview_flight(
+    flight_producer = (preview_propulsion_flight if scope.capability.profile_id == PROPULSION_PROFILE_ID
+                       else preview_flight)
+    flight = flight_producer(
         scope.frame,
         capture.flight,
         registered_dynamics=live._visible_dynamics_sha256,

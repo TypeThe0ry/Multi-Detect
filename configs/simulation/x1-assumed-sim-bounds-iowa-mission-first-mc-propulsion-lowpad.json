@@ -1,0 +1,66 @@
+{
+  "basis": "ASSUMED_SIM",
+  "scope": "SITL-only",
+  "profile": "x1-mission-first-mc-propulsion-cutoff-lowpad-v1",
+  "case": "mc-propulsion-loss-land-now",
+  "seed": 91000,
+  "image_id": "sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d",
+  "px4_revision": "83c4f4e580558816f0e398918f66358988004696",
+  "base_world_sha256": "4e09aa4febff6b78568201a94bc4552ac5bbc6420f2c128d0784e1845bb9999c",
+  "lowpad_world": {
+    "name": "x1_iowa_mc_propulsion_lowpad",
+    "inherited_settings": [
+      "physics",
+      "gravity",
+      "spherical_coordinates"
+    ],
+    "pad_surface_enu_m": [
+      0,
+      0,
+      0
+    ]
+  },
+  "schedule_sha256": "1fd48fcb212a0d5464895f21f32f69e7ee686e1c0649381a3fc8b86624178c80",
+  "pad_sha256": "6bb4ebebdc75ce68bb79d3463be646956a64e24d32a394be6dfee3aac9b6985d",
+  "model_sha256": "8f27813d30d5630af661ef9d8de62499f115949ae09e09f8bc9e7d07e6b09d04",
+  "plugin_source_sha256": {
+    "CMakeLists.txt": "27ba4ca9c3affb1695b0f5337318986d0eeda1d405a0d2912b64490ee8149cfe",
+    "CutoffBudget.hh": "a8fc69d4c03c3b2681fb391ee902a78ee6b44de3f2d950aa5c18cbe29d3275d4",
+    "PackPowerStep.hh": "fc5786fe9e364693ef5f6b54bc3d7228a7b531b83693f1fee3c6cf0bc19813fb",
+    "PropulsionCutoff.cc": "4b4c73afae1d3dea63968687ab505ba6732a471348d3018e56cb057e884ee490"
+  },
+  "px4_native_parameters": {
+    "value": {
+      "MPC_XY_CRUISE": 5,
+      "MPC_LAND_SPEED": 0.7,
+      "MPC_LAND_ALT1": 10,
+      "MPC_LAND_ALT3": 1,
+      "MPC_LAND_CRWL": 0.3
+    }
+  },
+  "gazebo_topics": {
+    "input": "/model/delta_tailsitter_gimbal_cam/command/motor_speed",
+    "scope": "/multidetect/x1/propulsion_lowpad"
+  },
+  "dynamics": {
+    "energy_wh": [
+      3.9,
+      4.0
+    ],
+    "power_w": [
+      900,
+      1300
+    ],
+    "overhead_s": [
+      0.25,
+      0.5
+    ],
+    "contact_gap_nominal_m": 1.25,
+    "contact_gap_upper_m": 1.5,
+    "upward_speed_upper_mps": 0.3,
+    "down_accel_lower_mps2": 4.0,
+    "horizontal_speed_upper_mps": 2,
+    "immediate_seconds_upper_s": 10,
+    "physics_step_ns": 4000000
+  }
+}

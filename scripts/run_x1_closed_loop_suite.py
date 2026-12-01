@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 from scripts import generate_x1_assumed_sim_bounds as assumptions  # noqa: E402
+from scripts import x1_propulsion_lowpad as lowpad  # noqa: E402
 
 SITE = "rw_farm_iowa_w6km"
 WORLD = f"{SITE}__clear_noon"
@@ -97,8 +98,9 @@ CORRIDOR_DOGLEG_SENTENCE = (
 
 WIRE_V2_DEFAULT_CASES = ('mc-battery-drop', 'corridor-dogleg')
 MC_BATTERY_VARIANT_CASES = tuple(case for case in assumptions.MC_BATTERY_CASE_PROFILES
-                                if case != 'mc-battery-drop')
-WIRE_V2_CASES = (*WIRE_V2_DEFAULT_CASES, *MC_BATTERY_VARIANT_CASES)
+                                if case not in {'mc-battery-drop', assumptions.MC_LONG_RETURN_CASE})
+WIRE_V2_EXPLICIT_CASES = (*MC_BATTERY_VARIANT_CASES, assumptions.MC_LONG_RETURN_CASE, lowpad.CASE_ID)
+WIRE_V2_CASES = (*WIRE_V2_DEFAULT_CASES, *WIRE_V2_EXPLICIT_CASES)
 _MC_BATTERY_RETURN_CASES = frozenset({"mc-battery-drop-return-40", "mc-battery-drop-return-40-near"})
 
 
@@ -136,6 +138,12 @@ CASES = (
          sentence=CORRIDOR_DOGLEG_SENTENCE, assumed=True, assumed_bounds=CORRIDOR_BOUNDS,
          mission_package=CORRIDOR_DOGLEG_PACKAGE, opt_in=True,
          gate_checks=("unnecessary_actions",)),
+    Case(lowpad.CASE_ID, "mc", ("land-now",), 0, 1, 300, 900, "propulsion_cutoff",
+         str(lowpad.SCHEDULE.relative_to(ROOT)), assumed=True, opt_in=True),
+    Case(assumptions.MC_LONG_RETURN_CASE, "mc", ("return",), 0, 1, 600, 1800, "battery_drop",
+         assumptions.MC_BATTERY_SCOPES[assumptions.MC_LONG_RETURN_PROFILE].schedule,
+         mission_package=assumptions.MC_BATTERY_SCOPES[assumptions.MC_LONG_RETURN_PROFILE].package,
+         assumed=True, opt_in=True),
     *(Case(case_id, "mc", ("return",) if case_id in _MC_BATTERY_RETURN_CASES else ("hold",),
            0, 1, 300, 900, "battery_drop",
            assumptions.MC_BATTERY_SCOPES[assumptions.MC_BATTERY_CASE_PROFILES[case_id]].schedule,
@@ -262,8 +270,14 @@ def run_worker(spec):
     wire_v2 = args.get('decision_wire_v2', False)
     mc_profile = assumptions.MC_BATTERY_CASE_PROFILES.get(case['id']) if wire_v2 else None
     mc_battery = mc_profile is not None
-    if case['id'] in MC_BATTERY_VARIANT_CASES and not wire_v2:
-        raise ValueError('MC battery variants require --wire-v2')
+    if case['id'] in WIRE_V2_EXPLICIT_CASES and not wire_v2:
+        raise ValueError('MC opt-in cases require --wire-v2')
+    if case['id'] == lowpad.CASE_ID:
+        if not args.get('mission_first') or args.get('decision_session_wire_version') != 2:
+            raise ValueError('propulsion case requires mission-first and session wire version 2')
+        if not args.get('plan_only'):
+            raise ValueError(lowpad.LIVE_GATE)
+        return run_lowpad_preflight(output, Path(args["world_root"]) / f"{WORLD}.sdf")
     mission_package = ROOT / case["mission_package"] if case.get("mission_package") else args["mission_package"]
     mission_sentence = case.get("mission_sentence") or case["sentence"]
     if mc_battery:
@@ -803,7 +817,7 @@ def parse_args(argv=None):
     parser.add_argument("--output", type=lambda path: Path(path).resolve())
     parser.add_argument("--plan-only", action="store_true", help="run the real planner and plan-only validation")
     parser.add_argument('--wire-v2', action='store_true',
-                        help='use SITL v2 for MC battery cases and/or corridor-dogleg')
+                        help='use SITL v2 for an eligible MC case or corridor-dogleg')
     parser.add_argument('--decision-wire-v2', action='store_true', help='opt in to SITL recovery wire')
     parser.add_argument('--decision-session-wire-version', type=int, choices=(1, 2), default=1,
                         help='declared wire capability for this backend session')
@@ -816,11 +830,11 @@ def parse_args(argv=None):
     try:
         if args.wire_v2:
             if set(args.case) - set(WIRE_V2_CASES):
-                raise ValueError('--wire-v2 permits only MC battery cases and corridor-dogleg')
+                raise ValueError('--wire-v2 requires an eligible MC case or corridor-dogleg')
             selected = select_cases(args.case or WIRE_V2_DEFAULT_CASES)
         else:
-            if not args.list_cases and set(args.case) & set(MC_BATTERY_VARIANT_CASES):
-                raise ValueError('MC battery variants require --wire-v2')
+            if not args.list_cases and set(args.case) & set(WIRE_V2_EXPLICIT_CASES):
+                raise ValueError('MC opt-in cases require --wire-v2')
             if args.mission_first and args.case not in ([], ["corridor-dogleg"]):
                 raise ValueError("--mission-first requires corridor-dogleg")
             selected = select_cases(["corridor-dogleg"] if args.mission_first else args.case,
@@ -839,6 +853,13 @@ def parse_args(argv=None):
         return args, selected
     if args.output is None or not args.output.is_relative_to(ROOT / ".tmp") or args.output == ROOT / ".tmp":
         parser.error("--output must be a fresh directory inside the repository .tmp/")
+    if any(case.id == lowpad.CASE_ID for case in selected):
+        if not args.plan_only:
+            parser.error(lowpad.LIVE_GATE)
+        if len(selected) == 1:
+            if not (args.world_root / f"{WORLD}.sdf").is_file():
+                parser.error("low-pad CPU preflight requires the pinned Iowa SDF in --world-root")
+            return args, selected
     required = [args.checkpoint, args.llama_server, args.mission_package, args.world_root / f"{WORLD}.sdf"]
     required += [ROOT / case.mission_package for case in selected if case.mission_package]
     required += [ROOT / case.assumed_bounds for case in selected if case.assumed_bounds]
@@ -867,6 +888,24 @@ def process_environment(args):
     return env
 
 
+def run_lowpad_preflight(output, base_world):
+    from multidetect.autonomy.x1_mission_first import Action
+
+    vector = lowpad.verify_scope()
+    model_sha = lowpad.stage_model(output / "propulsion-model.sdf", vector)
+    world_sha = lowpad.stage_world(output / "propulsion-lowpad-world.sdf", vector, base_world)
+    preview, key = lowpad.replay(vector)
+    passed = preview.u == (1, 10, 17, 18, 0) and key == (Action.LAND_NOW, 0)
+    write_json(output / "propulsion-preflight.json", {
+        "case": lowpad.CASE_ID, "basis": "ASSUMED_SIM", "execution": "CPU replay", "sitl_runs": 0,
+        "template_sha256": lowpad.TEMPLATE_SHA, "model_overlay_sha256": model_sha,
+        "lowpad_world_sha256": world_sha, "live_admission": lowpad.LIVE_GATE,
+        "preview": asdict(preview), "oracle": key,
+        "status": "pass" if passed else "fail",
+    })
+    return 0 if passed else 1
+
+
 def interrupted(_signum, _frame):
     raise KeyboardInterrupt
 
@@ -893,6 +932,9 @@ def main(argv=None):
     if args.list_cases:
         print(json.dumps([asdict(case) for case in selected], indent=2))
         return 0
+    if args.plan_only and tuple(case.id for case in selected) == (lowpad.CASE_ID,):
+        args.output.mkdir(parents=True, exist_ok=False)
+        return run_lowpad_preflight(args.output, args.world_root / f"{WORLD}.sdf")
     if not args.plan_only and sys.executable != str(INSTALL / ".venv-vlm/bin/python"):
         print("use the wrapper or the .venv-vlm Python path for live SITL", file=sys.stderr)
         return 2

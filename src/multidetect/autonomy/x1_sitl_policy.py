@@ -9,16 +9,20 @@ from . import x1_mission_first as mf
 _MISSION_FIRST_SEAL = object()
 _ISSUED = WeakValueDictionary()
 MC_BATTERY_PROFILE_ID = "x1-mission-first-mc-battery-v1"
+MC_LONG_RETURN_CASE = "mc-battery-drop-return-long-57"
+MC_LONG_RETURN_PROFILE = "x1-mission-first-mc-battery-return-long-v1"
 # The historical case/profile identifiers remain stable across floor changes.
 _MC_BATTERY_VARIANTS = (("return-40", 76), ("low-10", 10),
                         ("return-40-near", 76), ("return-40-far", 76))
 MC_BATTERY_CASE_PROFILES = MappingProxyType({
     "mc-battery-drop": MC_BATTERY_PROFILE_ID,
+    MC_LONG_RETURN_CASE: MC_LONG_RETURN_PROFILE,
     **{f"mc-battery-drop-{name}": f"x1-mission-first-mc-battery-{name}-v1"
        for name, _ in _MC_BATTERY_VARIANTS},
 })
 MC_BATTERY_FAULT_PCT = MappingProxyType({
     MC_BATTERY_PROFILE_ID: 17,
+    MC_LONG_RETURN_PROFILE: 57,
     **{MC_BATTERY_CASE_PROFILES[f"mc-battery-drop-{name}"]: pct
        for name, pct in _MC_BATTERY_VARIANTS},
 })

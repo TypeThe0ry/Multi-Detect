@@ -46,6 +46,7 @@ from multidetect.autonomy.x1_visible_recovery import (
 )
 
 from .streams import MavlinkReader
+from .x1_mc_propulsion import PROFILE_ID as PROPULSION_PROFILE_ID, propulsion_readback
 from .x1_mc_stress import sign_mc_stress
 from .x1_native_handoff import px4_mode
 from .x1_position_truth import TOPIC, live_listener_batch, live_position_truth
@@ -223,7 +224,8 @@ class SitlVisibleProvider:
     """One instance and one monotonic battery producer per owned collection run."""
 
     def __init__(self, capability, template_bytes, profile_bytes, *, terrain, revision, home, pad,
-                 mc_bounds_readback=None, truth_seed=None, truth_diagnostics=False):
+                 mc_bounds_readback=None, truth_seed=None, truth_diagnostics=False,
+                 propulsion_sample=None, propulsion_dynamics_sha256=None):
         if not is_issued(capability):
             raise ValueError("visible provider requires issued SITL mission-first policy")
         self.cap = capability
@@ -237,6 +239,18 @@ class SitlVisibleProvider:
         self.mc_battery = self.fault_pct is not None
         # Optional trusted, nonblocking collector port; never sourced from prompts or a template.
         self._mc_bounds_readback = mc_bounds_readback
+        self._propulsion_sample = propulsion_sample
+        self._propulsion_dynamics_sha256 = propulsion_dynamics_sha256
+        self._propulsion_envelope = None
+        if propulsion_sample is not None:
+            if (capability.profile_id != PROPULSION_PROFILE_ID or not callable(propulsion_sample)
+                    or sha256(template_bytes).hexdigest() != capability.template_sha256):
+                raise ValueError("propulsion readback requires the independently issued low-pad scope")
+            self._propulsion_envelope = strict_json_loads(template_bytes, name="low pad")["dynamics"]
+            if propulsion_dynamics_sha256 != canonical_sha256({
+                "template_sha256": capability.template_sha256, "dynamics": self._propulsion_envelope,
+            }):
+                raise ValueError("propulsion dynamics digest mismatch")
         self._truth_seed = truth_seed if self.mc_battery else None
         self._truth_thread = None
         self._truth_samples = ()
@@ -759,7 +773,14 @@ class SitlVisibleProvider:
                                                    "join": truth_join,
                                                    "gap": next((r for g, r in gaps if g == "position_truth"), None)},
                            "mc_phase_inputs": phase_inputs}
-        return VisibleFrameCapture(scope, battery, clock=clock, path=path,
+        flight = None
+        if self._propulsion_sample is not None:
+            if airborne_mc and armed:
+                flight = propulsion_readback(stamp, self._propulsion_sample(stamp),
+                    dynamics_sha256=self._propulsion_dynamics_sha256, envelope=self._propulsion_envelope)
+            if flight is None:
+                gaps.append(("u", "propulsion_readback_unavailable"))
+        return VisibleFrameCapture(scope, battery, clock=clock, path=path, flight=flight,
                                    gaps=tuple(gaps), position_truth_manifest=(
                                        live_truth.manifest if live_truth is not None else None),
                                    mc_stress_manifest=stress, diagnostics=diagnostics), self.producer
