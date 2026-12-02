@@ -386,6 +386,7 @@ class HorizonStabilizer:
         limits_deg=None,
         max_rate_deg_s=180.0,
         max_age_s=0.2,
+        initial_joint_deg=None,
     ):
         if mode not in {"lock", "follow", "track"} or yaw_mode not in {"lock", "follow"}:
             raise ValueError("mode must be lock, follow or track; yaw_mode must be lock or follow")
@@ -417,12 +418,33 @@ class HorizonStabilizer:
         self.last_joint = {
             a: min(self.limits_deg[a][1], max(self.limits_deg[a][0], 0.0)) for a in AXES
         }
+        if initial_joint_deg is not None:
+            self.seed_initial_joint(initial_joint_deg)
         self.last_time = None
         self.last_result = None
         self._warned = ()
         self._heading = None
         self._command_history = deque(maxlen=512)
         self._command_history_lock = threading.Lock()
+
+    def seed_initial_joint(self, joint_deg):
+        """Seed joint continuity state from a verified physical readback before starting."""
+        if not isinstance(joint_deg, Mapping):
+            return
+        values = {}
+        for axis in AXES:
+            raw = joint_deg.get(axis)
+            if raw is None:
+                return
+            try:
+                angle = float(raw)
+            except (TypeError, ValueError):
+                return
+            if not math.isfinite(angle):
+                return
+            low, high = self.limits_deg[axis]
+            values[axis] = min(high, max(low, angle))
+        self.last_joint = values
 
     def desired_rotation(self, body_deg, *, heading=None, mode=None):
         if (mode or self.mode) == "follow":
@@ -871,6 +893,110 @@ class BridgeHorizonTarget(HorizonStabilizer):
         }
         self.last_result = result
         return result
+
+
+def preflight_preaim_angles_deg(
+    target_deg,
+    *,
+    mode="lock",
+    yaw_mode="follow",
+    limits_deg=None,
+    body_deg=None,
+    previous_joint_deg=None,
+    position=None,
+    track_targets=(),
+):
+    """Compute a continuous, reachable PITCHYAW pre-aim pose for manager acquisition.
+
+    Avoids slewing away to (0, 0) before horizon lock starts while keeping
+    pitch/yaw strictly inside the Euler-safe PITCHYAW carrier range and C11 stops.
+    """
+    effective = dict(C11_LIMITS if limits_deg is None else limits_deg)
+    previous = {
+        a: min(effective[a][1], max(effective[a][0], 0.0)) for a in AXES
+    }
+    if isinstance(previous_joint_deg, Mapping):
+        for axis in AXES:
+            raw = previous_joint_deg.get(axis)
+            try:
+                value = float(raw) if raw is not None else math.nan
+            except (TypeError, ValueError):
+                value = math.nan
+            if math.isfinite(value):
+                low, high = effective[axis]
+                previous[axis] = min(high, max(low, value))
+
+    def clamp_pitchyaw(pitch_val, yaw_val):
+        p_low, p_high = effective["pitch"]
+        y_low, y_high = effective["yaw"]
+        safe_p_low, safe_p_high = max(p_low, -89.0), min(p_high, 89.0)
+        safe_y_low, safe_y_high = max(y_low, -179.9), min(y_high, 179.9)
+        if not math.isfinite(pitch_val):
+            pitch_val = 0.0
+        if not math.isfinite(yaw_val):
+            yaw_val = 0.0
+        yaw_wrapped = wrap_deg(yaw_val)
+        if safe_p_low <= safe_p_high:
+            pitch_out = min(safe_p_high, max(safe_p_low, pitch_val))
+        else:
+            pitch_out = min(p_high, max(p_low, pitch_val))
+        if safe_y_low <= safe_y_high:
+            yaw_out = min(safe_y_high, max(safe_y_low, yaw_wrapped))
+        else:
+            yaw_out = min(y_high, max(y_low, yaw_wrapped))
+        return {"pitch": float(pitch_out), "yaw": float(yaw_out)}
+
+    fallback_pitch = float(target_deg.get("pitch", 0.0)) if isinstance(target_deg, Mapping) else 0.0
+    fallback_yaw = float(target_deg.get("yaw", 0.0)) if isinstance(target_deg, Mapping) else 0.0
+    body_valid = (
+        isinstance(body_deg, Mapping)
+        and all(
+            axis in body_deg
+            and isinstance(body_deg[axis], (int, float))
+            and math.isfinite(float(body_deg[axis]))
+            for axis in AXES
+        )
+    )
+
+    if mode == "follow":
+        return clamp_pitchyaw(fallback_pitch, fallback_yaw)
+
+    if mode == "track":
+        if body_valid and position is not None and track_targets:
+            try:
+                active = min(
+                    track_targets,
+                    key=lambda t: math.hypot(*world_offset_ned(position, t)),
+                )
+                direction = world_target_direction(position, active)
+                solved, _, _ = solve_track_target(
+                    rotation_deg({a: float(body_deg[a]) for a in AXES}),
+                    direction,
+                    previous,
+                    effective,
+                )
+                return clamp_pitchyaw(solved["pitch"], solved["yaw"])
+            except (TypeError, ValueError):
+                pass
+        return clamp_pitchyaw(fallback_pitch, fallback_yaw)
+
+    # mode == "lock"
+    if not body_valid or not isinstance(target_deg, Mapping):
+        return clamp_pitchyaw(fallback_pitch, fallback_yaw)
+    body = {a: float(body_deg[a]) for a in AXES}
+    desired_angles = {a: float(target_deg.get(a, 0.0)) for a in AXES}
+    if not all(math.isfinite(v) for v in desired_angles.values()):
+        return clamp_pitchyaw(0.0, 0.0)
+    if yaw_mode == "follow":
+        desired_angles["yaw"] += body["yaw"]
+    body_rot = rotation_deg(body)
+    desired_rot = rotation_deg(desired_angles)
+    solved, geometry = _solve_pose(body_rot, desired_rot, previous, effective)
+    if geometry["horizon_witness_joint_deg"] is None and geometry["horizon_feasible"] is not True:
+        projected = _closest_level_pitch(body_rot, desired_rot, previous, effective)
+        if projected is not None:
+            solved = projected
+    return clamp_pitchyaw(solved["pitch"], solved["yaw"])
 
 
 def bridge_pose_readback(stabilizer, result, readback, *, diagnostic=None):
