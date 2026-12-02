@@ -89,7 +89,7 @@ from multidetect.sim_teacher.fw_gimbal_control import (
 from multidetect.sim_teacher.horizon_stabilization import (  # noqa: E402
     BRIDGE_STABILIZE_ENV, BRIDGE_STABILIZE_LABEL, BridgeHorizonTarget,
     READBACK_DIAGNOSTICS_ENV, HorizonStabilizer, HostHorizonLoop, ReadbackFailure,
-    bridge_pose_readback,
+    bridge_pose_readback, preflight_preaim_angles_deg,
 )
 from multidetect.sim_teacher.target_tracking import (  # noqa: E402
     WorldTarget, pointing_error_deg, track_cli_argv, unit, world_target_direction,
@@ -5273,10 +5273,39 @@ def _finish_teacher_gimbal(session: Any, check: Any, *, sleep: Any = time.sleep)
         sleep(0.02)
 
 
+_HORIZON_PREAIM_AXIS_TOLERANCE_DEG = {"pitch": 1.5, "yaw": 4.0, "roll": 4.0}
+_HORIZON_GIMBAL_ATTITUDE_INTERVAL_US = 50_000
+
+
+def _horizon_preflight_intervals(
+    mavlink_module: Any,
+    *,
+    attitude_interval_us: int = 20_000,
+    gimbal_attitude_interval_us: int = _HORIZON_GIMBAL_ATTITUDE_INTERVAL_US,
+    include_global_position: bool = False,
+    bridge: bool = False,
+) -> list[tuple[int, int]]:
+    """Build MAV_CMD_SET_MESSAGE_INTERVAL requests needed before horizon lock settle."""
+    intervals = [
+        (mavlink_module.MAVLINK_MSG_ID_ATTITUDE, attitude_interval_us),
+        (mavlink_module.MAVLINK_MSG_ID_EXTENDED_SYS_STATE, 100_000),
+        (
+            getattr(mavlink_module, "MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS", 285),
+            gimbal_attitude_interval_us,
+        ),
+    ]
+    if include_global_position:
+        intervals.append((mavlink_module.MAVLINK_MSG_ID_GLOBAL_POSITION_INT, attitude_interval_us))
+    if bridge:
+        intervals.append((mavlink_module.MAVLINK_MSG_ID_NAMED_VALUE_FLOAT, attitude_interval_us))
+    return intervals
+
+
 def _execute_managed_gimbal_action(
     action: ActionPrimitive, *, session: Any, profile: Any, reader: Any,
     check: Any, yaw_correction_deg: float = 0.0, timeout_s: float = 15.0,
-    tolerance_deg: float = 4.0, clock: Any = time.monotonic,
+    tolerance_deg: float = 4.0, axis_tolerance_deg: Mapping[str, float] | None = None,
+    clock: Any = time.monotonic,
     sleep: Any = time.sleep,
 ) -> ExecutionResult:
     """Serialize a gimbal primitive through the same manager session and verify pose."""
@@ -5316,7 +5345,14 @@ def _execute_managed_gimbal_action(
                 reader, status, target, yaw_correction_deg=yaw_correction_deg,
                 gazebo_body_joints=gazebo_body_joints)
             errors = last_readback["error_deg"]
-            if errors is not None and max(errors.values()) <= tolerance_deg:
+            if errors is not None and (
+                all(
+                    errors[axis] <= float(axis_tolerance_deg.get(axis, tolerance_deg))
+                    for axis in errors
+                )
+                if axis_tolerance_deg is not None
+                else max(errors.values()) <= tolerance_deg
+            ):
                 return ExecutionResult("success", clock() - started,
                                        ack={"command": "MAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW",
                                             "command_id": MAV_CMD_DO_GIMBAL_MANAGER_PITCHYAW,
@@ -7784,39 +7820,9 @@ def run_episode(
                 ):
                     return
                 session = _ensure_gimbal_session()
-                # Acquire and verify the same manager before streaming unacknowledged
-                # SET_ATTITUDE messages. PITCHYAW alone cannot carry roll.
-                initial = _execute_managed_gimbal_action(
-                    ActionPrimitive.gimbal(pitch_deg=0.0, yaw_deg=0.0),
-                    session=session,
-                    profile=airframe_profile,
-                    reader=mav_reader,
-                    check=episode_watchdog.check,
-                    yaw_correction_deg=simulation_gimbal_yaw_correction_deg or 0.0,
-                )
-                if initial.status != "success":
-                    raise RuntimeError(
-                        f"horizon manager acquisition/readback failed: {initial.ack}"
-                    )
                 sender = getattr(telemetry_connection.mav, "gimbal_manager_set_attitude_send", None)
                 if not callable(sender):
                     raise RuntimeError("MAVLink dialect lacks GIMBAL_MANAGER_SET_ATTITUDE")
-                # Request new ATTITUDE messages at the control cadence. A 50 Hz
-                # wall loop alone would just resend the same lower-rate telemetry.
-                attitude_interval_us = 20_000
-                intervals = [
-                    (mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE, attitude_interval_us),
-                    (mavutil.mavlink.MAVLINK_MSG_ID_EXTENDED_SYS_STATE, 100_000),
-                ]
-                if track_targets or x1_scenario is not None:
-                    intervals.append((mavutil.mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT, attitude_interval_us))
-                if plan.gimbal_bridge_stabilize:
-                    intervals.append((mavutil.mavlink.MAVLINK_MSG_ID_NAMED_VALUE_FLOAT, attitude_interval_us))
-                for message_id, interval_us in intervals:
-                    telemetry_connection.mav.command_long_send(
-                        *session.target, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
-                        message_id, interval_us, 0, 0, 0, 0, 0,
-                    )
                 bounds = dict(airframe_profile.camera.gimbal["angle_range_deg"])
                 # Legacy Eulerf carrier cannot express pitch beyond +/-90 or
                 # retain yaw windings across +/-180. Expose saturation as a limit.
@@ -7827,7 +7833,7 @@ def run_episode(
                 if plan.gimbal_bridge_stabilize:
                     hover_preview = x1_track_preview()
                     initial_preview = x1_track_preview(fw_leg=True) if plan.gimbal_eval_fw_legs else hover_preview
-                horizon_stabilizer = stabilizer_cls(
+                stabilizer = stabilizer_cls(
                     target,
                     mode=stabilization_mode,
                     yaw_mode=stabilization_yaw_mode,
@@ -7839,6 +7845,87 @@ def run_episode(
                         "track_preview_max_rad": initial_preview[1]}
                        if plan.gimbal_bridge_stabilize else {}),
                 )
+                # Publish stabilizer before requesting message intervals and acquiring
+                # the manager so 50 Hz c11_hdeg bridge status warms up before preflight polling.
+                horizon_stabilizer = stabilizer
+                # Request ATTITUDE, gimbal readback, and bridge status before acquisition
+                # so streams are already warm when the horizon control loop begins.
+                attitude_interval_us = 20_000
+                intervals = _horizon_preflight_intervals(
+                    mavutil.mavlink,
+                    attitude_interval_us=attitude_interval_us,
+                    gimbal_attitude_interval_us=_HORIZON_GIMBAL_ATTITUDE_INTERVAL_US,
+                    include_global_position=bool(track_targets or x1_scenario is not None),
+                    bridge=bool(plan.gimbal_bridge_stabilize),
+                )
+                for message_id, interval_us in intervals:
+                    telemetry_connection.mav.command_long_send(
+                        *session.target, mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+                        message_id, interval_us, 0, 0, 0, 0, 0,
+                    )
+                # Pre-aim the manager acquisition command to a continuous, reachable
+                # initial pose for the horizon target instead of slewing away to (0, 0).
+                preaim_state = _snapshot_mavlink_state(mav_reader.state)
+                preaim_att = preaim_state.get("ATTITUDE")
+                preaim_body = (
+                    {
+                        axis: math.degrees(float(_field(preaim_att, axis, math.nan)))
+                        for axis in ("roll", "pitch", "yaw")
+                    }
+                    if preaim_att is not None
+                    else None
+                )
+                preaim_status = (
+                    session.latest_attitude[0]
+                    if session.latest_attitude is not None
+                    else preaim_state.get("GIMBAL_DEVICE_ATTITUDE_STATUS")
+                )
+                preaim_previous = (
+                    _gimbal_readback(
+                        mav_reader,
+                        preaim_status,
+                        dict.fromkeys(("roll", "pitch", "yaw"), 0.0),
+                        yaw_correction_deg=simulation_gimbal_yaw_correction_deg or 0.0,
+                        gazebo_body_joints=True,
+                    ).get("actual_deg")
+                    if preaim_status is not None
+                    else None
+                )
+                preaim_position = (
+                    _fresh_track_position(preaim_state, now_ns=time.monotonic_ns())
+                    if detector_config is None
+                    else None
+                )
+                preaim = preflight_preaim_angles_deg(
+                    target,
+                    mode=stabilization_mode,
+                    yaw_mode=stabilization_yaw_mode,
+                    limits_deg=bounds,
+                    body_deg=preaim_body,
+                    previous_joint_deg=preaim_previous,
+                    position=preaim_position,
+                    track_targets=track_targets if detector_config is None else (),
+                )
+                # Acquire and verify the same manager before streaming unacknowledged
+                # SET_ATTITUDE messages. PITCHYAW alone cannot carry roll.
+                try:
+                    initial = _execute_managed_gimbal_action(
+                        ActionPrimitive.gimbal(pitch_deg=preaim["pitch"], yaw_deg=preaim["yaw"]),
+                        session=session,
+                        profile=airframe_profile,
+                        reader=mav_reader,
+                        check=episode_watchdog.check,
+                        yaw_correction_deg=simulation_gimbal_yaw_correction_deg or 0.0,
+                        axis_tolerance_deg=_HORIZON_PREAIM_AXIS_TOLERANCE_DEG,
+                    )
+                    if initial.status != "success":
+                        raise RuntimeError(
+                            f"horizon manager acquisition/readback failed: {initial.ack}"
+                        )
+                except Exception:
+                    horizon_stabilizer = None
+                    raise
+                horizon_stabilizer.seed_initial_joint(initial.ack.get("actual_deg"))
 
                 readback_diagnostics = os.environ.get(READBACK_DIAGNOSTICS_ENV) == "1"
 
@@ -8021,6 +8108,8 @@ def run_episode(
                        if plan.gimbal_eval_fw_legs else {}),
                     "host_hz": 50.0,
                     "requested_attitude_interval_us": attitude_interval_us,
+                    "requested_gimbal_attitude_interval_us": _HORIZON_GIMBAL_ATTITUDE_INTERVAL_US,
+                    "preflight_preaim_deg": preaim,
                     **({"readback_diagnostics": True} if readback_diagnostics else {}),
                     "max_age_s": 0.2,
                     "max_rate_deg_s": 180.0,
