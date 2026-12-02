@@ -7122,6 +7122,7 @@ def run_episode(
                                     or plan.attach_container or not land_after_route):
         raise ValueError("X1 scenario injection requires an owned X1 demo episode")
     detector_provider = None
+    detector_loop = None
     detector_fw_targets = ()
     detector_fw_legs = 0
     detector_phase_starts = []

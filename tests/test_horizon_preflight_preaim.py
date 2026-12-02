@@ -262,3 +262,22 @@ def test_preflight_readback_passes_immediately_after_preaim_and_warm_bridge_stat
     assert matched is not None
     assert matched["pose_error_deg"] <= 2.0
     assert diagnostic.get("reason") is None
+
+
+def test_run_episode_binds_detector_loop_before_track_sample_rows() -> None:
+    """The FW gimbal track-sample path reads detector_loop even when no detector config is given."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path("scripts/collect_sim_teacher_episodes.py").read_text())
+    run_episode = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_episode")
+    first_assign = min(
+        node.lineno for node in ast.walk(run_episode)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "detector_loop" for t in node.targets)
+    )
+    first_use = min(
+        node.lineno for node in ast.walk(run_episode)
+        if isinstance(node, ast.Name) and node.id == "detector_loop" and isinstance(node.ctx, ast.Load)
+    )
+    assert first_assign < first_use
