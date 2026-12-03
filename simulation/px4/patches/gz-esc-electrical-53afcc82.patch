@@ -1,0 +1,138 @@
+diff --git a/ROMFS/px4fmu_common/init.d-posix/rcS b/ROMFS/px4fmu_common/init.d-posix/rcS
+index 3f89f3e7..c46199fa 100644
+--- a/ROMFS/px4fmu_common/init.d-posix/rcS
++++ b/ROMFS/px4fmu_common/init.d-posix/rcS
+@@ -274,6 +274,12 @@ then
+ 	battery_simulator start
+ fi
+ 
++# X1 SITL electrical shadow pack: ESC V/I/P from the gz_bridge electrical model integrate into BAT2.
++if param compare -s BAT2_SOURCE 2
++then
++	esc_battery start
++fi
++
+ system_power_simulator start
+ 
+ tone_alarm start
+diff --git a/boards/px4/sitl/default.px4board b/boards/px4/sitl/default.px4board
+index 68191505..7ce21344 100644
+--- a/boards/px4/sitl/default.px4board
++++ b/boards/px4/sitl/default.px4board
+@@ -93,3 +93,4 @@ CONFIG_EXAMPLES_PX4_SIMPLE_APP=y
+ CONFIG_EXAMPLES_WORK_ITEM=y
+ CONFIG_MODULES_SPACECRAFT=n
+ CONFIG_MAVLINK_DIALECT="development"
++CONFIG_MODULES_ESC_BATTERY=y
+diff --git a/src/modules/esc_battery/EscBattery.cpp b/src/modules/esc_battery/EscBattery.cpp
+index a2c38d89..71ae41cc 100644
+--- a/src/modules/esc_battery/EscBattery.cpp
++++ b/src/modules/esc_battery/EscBattery.cpp
+@@ -42,7 +42,7 @@ ModuleBase::Descriptor EscBattery::desc{task_spawn, custom_command, print_usage}
+ EscBattery::EscBattery() :
+ 	ModuleParams(nullptr),
+ 	WorkItem(MODULE_NAME, px4::wq_configurations::lp_default),
+-	_battery(1, this, ESC_BATTERY_INTERVAL_US, battery_status_s::SOURCE_ESCS)
++	_battery(2, this, ESC_BATTERY_INTERVAL_US, battery_status_s::SOURCE_ESCS) /* X1 SITL: shadow pack BAT2, BAT1 keeps the simulator */
+ {
+ }
+ 
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
+index c2c8588b..dcddc7c8 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
+@@ -34,6 +34,21 @@
+ #include "GZMixingInterfaceESC.hpp"
+ #include <lib/mathlib/mathlib.h>
+ 
++// X1 SITL ASSUMED_SIM electrical model (pessimistic ASSUMED_PARAMS_SWEEP point, docs/x1-motor-electrical-model.md):
++// per-ESC voltage/current derived from the commanded rotor speed (rad/s) of every mixer cycle.
++namespace x1_elec
++{
++static constexpr float kMotorConstant = 1.3388429752066115e-5f; // N/(rad/s)^2, delta_tailsitter model.sdf
++static constexpr float kMomentConstant = 0.025f;               // m, torque/thrust
++static constexpr float kKvRpmPerV = 880.f;                      // design nominal
++static constexpr float kRmOhm = 0.150f;
++static constexpr float kI0A = 1.0f;
++static constexpr float kEscEfficiency = 0.90f;
++static constexpr float kPackInternalResistanceOhm = 0.060f;
++static constexpr float kFallbackSupplyV = 14.8f;
++static constexpr float kMinSupplyV = 7.2f;
++}
++
+ bool GZMixingInterfaceESC::init(const std::string &model_name)
+ {
+ 
+@@ -127,10 +142,41 @@ void GZMixingInterfaceESC::motorSpeedCallback(const gz::msgs::Actuators &actuato
+ 	int limited_escs = math::min(actuators.velocity_size(), (int)esc_status_s::CONNECTED_ESC_MAX);
+ 	esc_status.esc_count = limited_escs;
+ 
++	// X1 SITL electrical model: supply voltage from the simulated pack minus the sag of the previous cycle.
++	battery_status_s supply{};
++	float supply_v = x1_elec::kFallbackSupplyV;
++
++	if (_x1_supply_sub.copy(&supply) && supply.connected && supply.voltage_v > x1_elec::kMinSupplyV) {
++		supply_v = supply.voltage_v;
++	}
++
++	supply_v = math::max(supply_v - _x1_last_total_current_a * x1_elec::kPackInternalResistanceOhm, x1_elec::kMinSupplyV);
++	float total_current_a = 0.f;
++	const float kv_si = x1_elec::kKvRpmPerV * 2.f * M_PI_F / 60.f; // rad/s/V
++
+ 	for (int i = 0; i < limited_escs; i++) {
+ 		esc_status.esc[i].timestamp = hrt_absolute_time();
+ 		esc_status.esc[i].esc_rpm = actuators.velocity(i);
+ 		esc_status.esc[i].esc_temperature = 50.f; // arbitrary, fixed ESC temperature
++
++		{
++			const float omega = math::max((float)actuators.velocity(i), 0.f);
++			float bus_current_a = 0.f;
++
++			if (omega > 0.f) {
++				const float thrust_n = x1_elec::kMotorConstant * omega * omega;
++				const float torque_nm = x1_elec::kMomentConstant * thrust_n;
++				const float motor_current_a = torque_nm * kv_si + x1_elec::kI0A; // I = tau/Kt + i0
++				const float motor_voltage_v = omega / kv_si + motor_current_a * x1_elec::kRmOhm;
++				const float bus_power_w = motor_voltage_v * motor_current_a / x1_elec::kEscEfficiency;
++				bus_current_a = bus_power_w / supply_v;
++			}
++
++			esc_status.esc[i].esc_voltage = supply_v;
++			esc_status.esc[i].esc_current = bus_current_a;
++			total_current_a += bus_current_a;
++		}
++
+ 		esc_status.esc_online_flags |= 1 << i;
+ 		esc_status.esc[i].actuator_function = (uint8_t)_mixing_output.outputFunction(i);
+ 
+@@ -143,6 +189,8 @@ void GZMixingInterfaceESC::motorSpeedCallback(const gz::msgs::Actuators &actuato
+ 		}
+ 	}
+ 
++	_x1_last_total_current_a = total_current_a;
++
+ 	if (esc_status.esc_count > 0) {
+ 		esc_status.timestamp = hrt_absolute_time();
+ 		_failure_config.update();
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
+index 0672d511..17d886ec 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
+@@ -40,6 +40,8 @@
+ #include <gz/transport.hh>
+ 
+ #include <uORB/PublicationMulti.hpp>
++#include <uORB/Subscription.hpp>
++#include <uORB/topics/battery_status.h>
+ #include <uORB/topics/esc_status.h>
+ 
+ 
+@@ -89,6 +91,8 @@ private:
+ 	gz::transport::Node::Publisher _actuators_pub;
+ 
+ 	uORB::Publication<esc_status_s> _esc_status_pub{ORB_ID(esc_status)};
++	uORB::Subscription _x1_supply_sub{ORB_ID(battery_status), 0}; // X1 SITL electrical model supply voltage
++	float _x1_last_total_current_a{0.f};
+ 	failure_injection::Config _failure_config;
+ 
+ };

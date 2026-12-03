@@ -886,3 +886,15 @@ def test_gpu_allow_list_defaults_to_zero_and_one_and_can_be_widened(monkeypatch)
     monkeypatch.setenv("MULTIDETECT_SIM_ALLOW_GPUS", "0,1")
     with pytest.raises(rsd.DockerSimulatorPlanError):
         rsd._resolve_gpu_selection(gpu_render=True, gpu_device="3", gpu_devices=None, worker_index=0)
+
+
+def test_px4_airframe_set_selects_the_elec_shadow_pack_only_for_main(monkeypatch):
+    monkeypatch.delenv("MULTIDETECT_PX4_AIRFRAME_SET", raising=False)
+    assert simulator_docker.px4_airframe_set("pinned") == "airframes"
+    assert simulator_docker.px4_airframe_set("main") == "airframes-main"
+    monkeypatch.setenv("MULTIDETECT_PX4_AIRFRAME_SET", "elec")
+    assert simulator_docker.px4_airframe_set("main") == "airframes-main-elec"
+    assert simulator_docker.px4_airframe_set("pinned") == "airframes"
+    monkeypatch.setenv("MULTIDETECT_PX4_AIRFRAME_SET", "other")
+    with pytest.raises(simulator_docker.DockerSimulatorPlanError):
+        simulator_docker.px4_airframe_set("main")
