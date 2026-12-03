@@ -5,6 +5,8 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+
+pytest.importorskip("tokenizers", reason="the v2 request token budget needs the pinned tokenizer")
 from test_x1_mission import terrain  # noqa: F401
 from test_x1_mission_first_executor import inputs, issued  # noqa: F401
 
