@@ -4665,7 +4665,10 @@ def _set_sim_params(
 
 def _require_px4_param_readback(parameter: str, expected: str, returncode: int, actual: str) -> None:
     try:
-        matches = returncode == 0 and float(actual) == float(expected)
+        # px4-param prints float32 parameters with four decimals; compare within that printing
+        # precision plus the float32 representation error instead of exact double equality.
+        wanted = float(expected)
+        matches = returncode == 0 and abs(float(actual) - wanted) <= 5e-5 + 1.2e-7 * abs(wanted)
     except ValueError:
         matches = False
     if not matches:
