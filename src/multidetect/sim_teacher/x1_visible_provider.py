@@ -54,7 +54,9 @@ from .x1_mc_stress import sign_mc_stress
 from .x1_native_handoff import px4_mode
 from .x1_position_truth import TOPIC, live_listener_batch, live_position_truth
 
-_TRUTH_BURST = 4  # ~60 ms at the pinned probe's 51 Hz, one bounded exec per burst.
+# Two samples prove publisher continuity within one boot-guarded read.
+# At ~50 Hz, waiting for four adds ~40 ms before either can reach the cache.
+_TRUTH_BURST = 2
 _TRUTH_HISTORY = 32
 _TRUTH_PREFIX_BYTES = 256
 

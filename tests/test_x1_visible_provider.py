@@ -740,7 +740,7 @@ def test_truth_worker_fences_battery_change_and_boot(scene, monkeypatch):
     start, first, second, third, end = records
     assert start["event"] == "started" and end["event"] == "exited"
     assert first["gap"] == "mc_truth_scope_mismatch" and first["cache_count"] == 0
-    assert second["parsed"] and second["cache_count"] == 4 and second["elapsed_us"] == 100_000
+    assert second["parsed"] and second["cache_count"] == adapter._TRUTH_BURST and second["elapsed_us"] == 100_000
     assert second["samples"][0]["sample_hrt_us"] == 95_536_000
     raw = burst(95_536_000, 120.79459).encode()
     assert second["stdout"] == {"bytes": len(raw), "sha256": sha256(raw).hexdigest(),
@@ -1087,6 +1087,67 @@ def test_real_listener_replay_rejects_old_cache_and_joins_current_cache(scene):
     evidence, reason = provider.mc_bounds_readback(position, path, diagnostics=new)
     assert reason is None and evidence.pair.publisher_status == "sim_publisher_unflagged"
     assert new["candidates"][0]["sample_minus_estimate_us"] == 0
+    assert evidence.residual_m < position.fix_and_sync_bound_m
+
+
+def test_truth_poll_pair_is_available_before_ticket(scene, monkeypatch):
+    from test_x1_truth_probe import flight_sample
+
+    _, _, provider, _, _ = scene
+    provider._mc_bounds_readback = None
+    frame, *_ = snapshot(scene)
+    capture = frame.mission_first_inputs.visible_proof.capture
+    estimate_us = 77_520_000
+    received_us = capture.scope.frame.received_us
+    stamp = replace(capture.scope.frame, hrt_us=estimate_us)
+    position = replace(capture.scope.position, frame=stamp, source_us=estimate_us,
+                       received_us=received_us - 916, fix_ne_m=(125.9, 0.1))
+    path = replace(capture.path, frame=stamp, source_us=estimate_us,
+                   received_us=position.received_us, point_ne_amsl=(*position.fix_ne_m, 403.0))
+    params = provider.parameters
+    binding = (provider.identity, params.generation, params.parameter_sha256, params.generation)
+
+    def burst(first_us, count):
+        return "\n".join(flight_sample(first_us + i * 20_000, 125.4 + i * 0.144).replace("#1", f"#{i + 1}")
+                         for i in range(count))
+
+    # Reproduce the archived nearest candidate and its clock rejection.
+    provider._truth_samples = adapter.live_listener_batch(
+        burst(77_428_000, 2), received_us - 227_767, received_us - 68_687,
+        binding, px4_pid="100:10", count=2,
+    )
+    old = {}
+    assert provider.mc_bounds_readback(position, path, diagnostics=old) == (None, "mc_position_truth_join_invalid")
+    assert old["candidates"][0]["frame_minus_truth_oldest_us"] == 231_768
+    assert old["candidates"][0]["clock_rejections"] == ["truth_estimate_hrt_delta_exceeded"]
+
+    # Model a fresh guarded read with a 20 ms publication cadence. The second
+    # notification completes before this frame, while the fourth completes after it.
+    begin_us = received_us - 100_000
+    clock_us = begin_us
+
+    def run(argv, **kwargs):
+        nonlocal clock_us
+        count = int(argv[-1])
+        clock_us = begin_us + 50_000 + (count - 1) * 20_000
+        provider.stop.set()
+        return subprocess.CompletedProcess(argv, 0, burst(77_468_000, count).encode()
+                                           + b"\nX1-PX4-BOOT 100:10\n", b"")
+
+    monkeypatch.setattr(adapter.subprocess, "run", run)
+    monkeypatch.setattr(adapter.time, "monotonic_ns", lambda: clock_us * 1000)
+    provider._poll_truth("fake-docker", "fake-container")
+    diagnostics = {}
+    evidence, reason = provider.mc_bounds_readback(position, path, diagnostics=diagnostics)
+    if evidence is None:
+        assert diagnostics["candidates"][0]["reason"] == "mc_truth_stale"
+    print(f"archived={old['candidates'][0]['reason']} "
+          f"fresh_pair={reason or 'joined'} batch_end_minus_frame_us={clock_us - received_us}")
+    assert reason is None
+    assert evidence.pair.truth_source_us == 77_488_000
+    assert evidence.manifest["basis"] == "ASSUMED_SIM"
+    assert evidence.manifest["join_max_us"] == 50_000
+    assert evidence.pair.publisher_status == "sim_publisher_unflagged"
     assert evidence.residual_m < position.fix_and_sync_bound_m
 
 
