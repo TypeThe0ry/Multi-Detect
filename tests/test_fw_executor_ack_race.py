@@ -11,8 +11,12 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from multidetect.autonomy.motion_intent import MotionCommand
+from multidetect.onboard_runtime.fw_vtol_commands import MAV_CMD_DO_REPOSITION
 from multidetect.sim_teacher.fw_executor import FixedWingVtolExecutor
+from multidetect.sim_teacher.x1_native_handoff import RouteWriteGate
 from scripts.collect_sim_teacher_episodes import _ReaderAckLink
 
 
@@ -32,9 +36,10 @@ class _Reader:
 
 
 class _AckRecordingVehicle:
-    def __init__(self, reader: _Reader, *, record_on_send: bool) -> None:
+    def __init__(self, reader: _Reader, *, record_on_send: bool, result: int = 0) -> None:
         self.reader = reader
         self.record_on_send = record_on_send
+        self.result = result
         self.ack_recorded_ns: int | None = None
         self.seen_after_ns: int | None = None
         self._link = _ReaderAckLink(
@@ -52,7 +57,7 @@ class _AckRecordingVehicle:
         # Simulate the reader thread caching the ACK between the send and the
         # executor entering its waiter.
         stamp = time.monotonic_ns()
-        ack = SimpleNamespace(command=int(command), result=0)
+        ack = SimpleNamespace(command=int(command), result=self.result)
         self.reader.state.command_acks[int(command)] = (ack, stamp)
         self.reader.state.received_monotonic_ns["COMMAND_ACK"] = stamp
         self.reader.state["COMMAND_ACK"] = ack
@@ -104,3 +109,29 @@ def test_stale_ack_recorded_before_send_is_not_accepted() -> None:
     assert vehicle.seen_after_ns is not None
     assert vehicle.seen_after_ns > stale_ns
     assert result.status == "failed"
+
+
+@pytest.mark.parametrize(("mav_result", "status"), [(0, "success"), (5, "success"), (2, "failed")])
+def test_mc_live_reader_ack_preserves_installation_fields(mav_result, status) -> None:
+    reader = _Reader()
+    vehicle = _AckRecordingVehicle(reader, record_on_send=True, result=mav_result)
+    link = RouteWriteGate().wrap(_ReaderAckLink(vehicle, reader))
+    executor = FixedWingVtolExecutor(
+        link, airframe="delta_tailsitter", geo_reference=lambda: ((47.0, 8.0, 500.0), (0.0, 0.0, 0.0)),
+    )
+    command = MotionCommand("mc_reposition", mode="MC", target_ned=(1026.0, 666.9, -70.0), speed_mps=5.0)
+    execution = executor.execute_command(command)
+
+    assert execution.status == status
+    ack = execution.ack["reposition"]
+    assert ack.command == MAV_CMD_DO_REPOSITION
+    assert ack.ack_result == mav_result
+
+
+@pytest.mark.parametrize("ack", [{"command": 21, "result": 0}, {"command": 192}, {"command": 192, "result": False}])
+def test_reader_ack_missing_or_mismatched_is_not_accepted(ack) -> None:
+    vehicle = _AckRecordingVehicle(_Reader(), record_on_send=False)
+    vehicle.wait_command_ack = lambda *_args, **_kwargs: ack
+    result = _reposition(_executor(vehicle))
+    assert result.status == "failed"
+    assert result.ack["reposition"].ack_result is None
