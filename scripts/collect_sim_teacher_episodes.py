@@ -7504,6 +7504,14 @@ def run_episode(
                 recorder.record_mavlink(row)
 
             motion_evidence = getattr(x1_scenario, "motion_evidence", None)
+            start_bat1 = getattr(motion_evidence, "start_bat1_soc_bound", None)
+            if start_bat1 is not None:
+                bound = start_bat1(recorder.meta.get("simulator_container", {}))
+                if bound is not None:
+                    _record_mavlink({"message_type": "scenario_sitl_bat1_soc_bound",
+                                     "basis": "ASSUMED_SIM", "scope": "SITL-only",
+                                     "soc_error_pct": bound.soc_error_pct,
+                                     "review_sha256": bound.review_sha256})
             start_bat2 = getattr(motion_evidence, "start_bat2_counter", None)
             reader_options = {}
             if start_bat2 is not None:
