@@ -1340,6 +1340,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--detector-provider", choices=("CPUExecutionProvider", "CUDAExecutionProvider"),
                         help="ONNX Runtime provider for --detector-manifest (default: CPUExecutionProvider)")
     parser.add_argument("--image", help="local PX4/Gazebo runtime image")
+    parser.add_argument("--camera-resolution", help="native X1 RGB capture: 1280x960")
     parser.add_argument("--track-target", type=WorldTarget.parse, action="append", default=[],
                         metavar="LAT,LON,ALT_M", help="world target, altitude AMSL metres (repeatable)")
     parser.add_argument("--gimbal-yaw-mode", choices=("lock", "follow"), default="follow")
@@ -1351,6 +1352,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--extent-m", type=float, default=6000.0)
     parser.add_argument("--min-rtf", type=float, default=None)
     args = parser.parse_args(track_cli_argv(sys.argv[1:] if argv is None else argv))
+    if args.camera_resolution is not None and args.write_mission:
+        parser.error("--camera-resolution is only used for collection")
     if args.detector_provider is not None and args.detector_manifest is None:
         parser.error("--detector-provider requires --detector-manifest")
     if args.detector_manifest is not None and (not args.gimbal_eval or args.out is None or args.write_mission):
@@ -1407,6 +1410,11 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     plan = collection_plan(scenario, out, args.slot, mission)
+    if args.camera_resolution is not None:
+        try:
+            plan = replace(plan, camera_resolution=args.camera_resolution)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.image is not None:
         plan = replace(plan, image=args.image)
     is_vtol = mission["airframe"] == DELTA

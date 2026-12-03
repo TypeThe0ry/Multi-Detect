@@ -392,3 +392,149 @@ def test_x500_overlays_publish_actual_rotor_and_gimbal_joints():
         "cgo3_vertical_arm_joint",
         "cgo3_horizontal_arm_joint",
     }
+
+
+@pytest.fixture
+def native_x1_plan(tmp_path, monkeypatch):
+    import json
+
+    from scripts import collect_sim_teacher_episodes as collector
+
+    runtime = tmp_path / "runtime.json"
+    runtime.write_text(json.dumps({"sensors": [{"kind": "rgb_camera"}]}), encoding="utf-8")
+    monkeypatch.setattr(collector, "_takeoff_altitude_for_plan", lambda plan: (60.0, "fixture"))
+    return collector.CollectionPlan(
+        "scenario", str(runtime), "truth", "explore", 1, 1, 1, str(tmp_path),
+        airframe="delta_tailsitter_gimbal_cam", gpu_render=False,
+    )
+
+
+def test_x1_native_preset_only_changes_rgb_contract(native_x1_plan):
+    import json
+
+    from scripts import collect_sim_teacher_episodes as collector
+
+    default = native_x1_plan
+    native = replace(default, camera_resolution="1280x960")
+    assert "camera_resolution" not in default.to_mapping(include_docker_command=False)
+    assert native.to_mapping(include_docker_command=False)["camera_resolution"] == "1280x960"
+    assert replace(native, seed=2).rgb_size == (1280, 960)
+    env = SimpleNamespace(name="fixture")
+    baseline_cmd = collector._camera_stream_command(default, env)
+    native_cmd = collector._camera_stream_command(native, env)
+    assert "--require-native-rgb" not in baseline_cmd
+    assert "--require-native-rgb" in native_cmd
+    native_cmd.remove("--require-native-rgb")
+    size_index = native_cmd.index("--rgb-size") + 1
+    assert (baseline_cmd[size_index], native_cmd[size_index]) == ("640x480", "1280x960")
+    native_cmd[size_index] = baseline_cmd[size_index]
+    assert native_cmd == baseline_cmd
+    source = json.loads(native_cmd[native_cmd.index("--expected-camera-calibration-json") + 1])
+    assert (source["width_px"], source["height_px"]) == (1280, 960)
+
+    baseline_info, native_info = map(collector._camera_info_for, (default, native))
+    assert baseline_info.keys() == native_info.keys() == {"width", "height", "fx", "fy", "cx", "cy"}
+    for key in native_info:
+        assert native_info[key] == 2 * baseline_info[key]
+    for key in ("fx", "fy", "cx", "cy"):
+        assert native_info[key] == source[f"{key}_px"]
+
+    with pytest.raises(ValueError, match="requires the X1"):
+        replace(default, airframe="x500_mono_cam", camera_resolution="1280x960")
+    with pytest.raises(ValueError, match="conflicts"):
+        replace(default, rgb_size=(800, 600), camera_resolution="1280x960")
+
+
+def test_x1_native_and_legacy_encoded_bytes(native_x1_plan):
+    import hashlib
+
+    from scripts.gazebo_depth_wire import read_depth_wire_frame
+    from scripts.gazebo_sensor_stream import WIRE_HEADER_BYTES, read_wire_frame
+
+    width, height = 1280, 960
+    candidate = replace(
+        _candidate(), width=width, height=height,
+        bgr=bytes(range(256)) * (width * height * 3 // 256),
+        depth_width=width, depth_height=height, depth=struct.pack("<f", 1.25) * (width * height),
+    )
+    default = native_x1_plan
+    native = replace(default, camera_resolution="1280x960")
+    baseline_record, native_record = (
+        encode_candidate(candidate, 0, _contract(), plan.rgb_size, plan.depth_size, plan.depth_encoding)
+        for plan in (default, native)
+    )
+    assert hashlib.sha256(baseline_record).hexdigest() == (
+        "e2ffd774fa156427a64c7ab390080022c939ee573c8984f884e62ee0c2d1c231"
+    )
+    assert native_record[:8] == b"MDGZSIM3"
+    wire = io.BytesIO(native_record)
+    header, payload = read_wire_frame(wire)
+    assert (header.width, header.height, header.stride) == (width, height, width * 3)
+    assert header.payload_bytes == len(payload) == 3_686_400
+    assert payload == candidate.bgr
+    assert header.sensor_stamp_ns == candidate.stamp_ns
+    assert wire.tell() == WIRE_HEADER_BYTES + len(payload)
+    assert native_record[wire.tell():][:8] == b"MDGZDEP1"
+    depth_contract = _contract()
+    for record in (baseline_record, native_record):
+        wire = io.BytesIO(record)
+        rgb_header, _ = read_wire_frame(wire)
+        depth = read_depth_wire_frame(
+            wire, expected_sequence=rgb_header.sequence,
+            expected_rgb_sensor_stamp_ns=rgb_header.sensor_stamp_ns,
+            expected_rgb_record_sha256=rgb_header.sha256.hex(),
+            expected_source_topic=depth_contract["source_topic"],
+            expected_calibration_id=depth_contract["calibration_id"],
+            expected_calibration_sha256=depth_contract["calibration_sha256"],
+        )
+        assert (depth.width, depth.height, depth.stride_bytes, depth.encoding) == (320, 240, 640, "UINT16_MM")
+        assert depth.payload == struct.pack("<H", 1250) * (320 * 240)
+        assert wire.read() == b""
+    assert len(native_record) == 3_840_939
+
+
+def test_native_frame_server_rejects_mismatched_source_calibration(monkeypatch, capsys):
+    import json
+
+    from scripts.sim_teacher_frame_server import main
+
+    calibration = {
+        "width_px": 640, "height_px": 480, "fx_px": 270.0, "fy_px": 270.0,
+        "cx_px": 320.0, "cy_px": 240.0, "distortion": [0.0] * 5,
+    }
+    monkeypatch.setattr(sys, "argv", [
+        "frame-server", "--rgb-size", "1280x960", "--require-native-rgb",
+        "--expected-camera-calibration-json", json.dumps(calibration), "--depth-contract-json", "{}",
+    ])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "requires --rgb-size to match the source camera calibration" in capsys.readouterr().err
+
+
+
+def test_x1_native_input_letterboxes_and_maps_boxes_to_source_pixels():
+    pytest.importorskip("cv2")
+    from multidetect.vision import OnnxNx6Config, OnnxNx6Detector
+
+    class Session:
+        def get_inputs(self):
+            return [SimpleNamespace(name="images", shape=[1, 3, 640, 640])]
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+        def run(self, outputs, feeds):
+            image = feeds["images"]
+            assert image.shape == (1, 3, 640, 640)
+            np.testing.assert_allclose(image[0, :, 0, 0], [114 / 255] * 3)
+            np.testing.assert_allclose(image[0, :, 80, 0], [1.0, 0.0, 0.0])
+            return [np.asarray([[64, 128, 320, 320, 0.9, 0]], dtype=np.float32)]
+
+    model = OnnxNx6Detector(
+        OnnxNx6Config(model_path=Path("fixture.onnx"), class_names=("car",)), session=Session()
+    )
+    image = np.zeros((960, 1280, 3), dtype=np.uint8)
+    image[..., 2] = 255
+    (box,) = model.infer_nx6(image)
+    assert box == pytest.approx((128, 96, 640, 480, 0.9, 0))

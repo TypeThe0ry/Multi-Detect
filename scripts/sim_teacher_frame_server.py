@@ -555,6 +555,9 @@ def main() -> int:
     parser.add_argument("--expected-camera-calibration-json", required=True)
     parser.add_argument("--depth-contract-json", required=True)
     parser.add_argument("--rgb-size", type=_size, default=(640, 480))
+    parser.add_argument(
+        "--require-native-rgb", action="store_true", help="require RGB output to match source CameraInfo"
+    )
     parser.add_argument("--depth-size", type=_size, default=(320, 240))
     parser.add_argument("--depth-encoding", choices=("UINT16_MM", "FLOAT32_M"), default="UINT16_MM")
     parser.add_argument("--request-timeout-s", type=float, default=15.0)
@@ -562,6 +565,10 @@ def main() -> int:
     parser.add_argument("--first-frame-timeout-s", type=float, default=None)
     args = parser.parse_args()
     expected = _parse_expected_camera_calibration(args.expected_camera_calibration_json)
+    if args.require_native_rgb and (
+        expected is None or args.rgb_size != (expected["expected_width"], expected["expected_height"])
+    ):
+        parser.error("--require-native-rgb requires --rgb-size to match the source camera calibration")
     source_contract = _parse_depth_contract(
         args.depth_contract_json, world=args.world, model=args.model_instance
     )

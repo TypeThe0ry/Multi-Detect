@@ -171,6 +171,8 @@ FW_OFFBOARD_POST_PASSAGE_RECONNECT_S = 1.25
 # frame must still reach the watermark.
 DELTA_SMOKE_SENSOR_FRAME_WAIT_S = 120.0
 DEFAULT_RGB_SIZE = (640, 480)
+NATIVE_X1_RGB_SIZE = (1280, 960)
+NATIVE_X1_CAMERA_RESOLUTION = "1280x960"
 DEFAULT_DEPTH_SIZE = (320, 240)
 DEFAULT_DEPTH_ENCODING = "UINT16_MM"
 DEFAULT_MIN_FREE_GB = 15.0
@@ -971,8 +973,17 @@ class CollectionPlan:
     gimbal_eval_fw_targets: tuple[WorldTarget, ...] = ()
     max_episode_sim_s: float | None = None
     px4_profile: str | None = None
+    camera_resolution: str | None = None
 
     def __post_init__(self) -> None:
+        if self.camera_resolution is not None:
+            if self.camera_resolution != NATIVE_X1_CAMERA_RESOLUTION:
+                raise ValueError(f"camera_resolution must be {NATIVE_X1_CAMERA_RESOLUTION}")
+            if self.airframe != "delta_tailsitter_gimbal_cam":
+                raise ValueError("camera_resolution requires the X1 delta_tailsitter_gimbal_cam airframe")
+            if self.rgb_size not in (DEFAULT_RGB_SIZE, NATIVE_X1_RGB_SIZE):
+                raise ValueError("camera_resolution conflicts with the requested rgb_size")
+            object.__setattr__(self, "rgb_size", NATIVE_X1_RGB_SIZE)
         if self.max_episode_sim_s is not None and not 1.0 <= self.max_episode_sim_s <= 86400.0:
             raise ValueError("--max-episode-sim-seconds must be between 1 and 86400 seconds")
         if self.gimbal_mode not in {None, "lock", "follow", "track"}:
@@ -1019,6 +1030,8 @@ class CollectionPlan:
 
     def to_mapping(self, *, include_docker_command: bool = True) -> dict[str, Any]:
         result = asdict(self)
+        if self.camera_resolution is None:
+            result.pop("camera_resolution")
         if not self.gimbal_eval_fw_legs:
             result.pop("gimbal_eval_fw_targets")
         result["requested_image"] = self.requested_image or self.image
@@ -1656,6 +1669,8 @@ def _camera_stream_command(plan: CollectionPlan, environment: DockerSimEnvironme
         "--depth-encoding",
         plan.depth_encoding,
     ]
+    if plan.camera_resolution is not None:
+        command.append("--require-native-rgb")
     category = (
         "multirotor"
         if plan.airframe == "x500_mono_cam"
@@ -7662,15 +7677,7 @@ def run_episode(
                     process.stdout,
                     request_stream=process.stdin,
                     depth_binding=depth_binding,
-                    camera_info={
-                        **DEFAULT_CAMERA_INFO,
-                        "width": plan.rgb_size[0],
-                        "height": plan.rgb_size[1],
-                        "fx": DEFAULT_CAMERA_INFO["fx"] * plan.rgb_size[0] / 1280.0,
-                        "fy": DEFAULT_CAMERA_INFO["fy"] * plan.rgb_size[1] / 960.0,
-                        "cx": DEFAULT_CAMERA_INFO["cx"] * plan.rgb_size[0] / 1280.0,
-                        "cy": DEFAULT_CAMERA_INFO["cy"] * plan.rgb_size[1] / 960.0,
-                    },
+                    camera_info=_camera_info_for(plan),
                     max_frames=max(64, int(plan.max_episode_s * 30.0)),
                     require_depth=depth_binding is not None,
                     segmentation_topic="/multidetect/teacher/segmentation/labels_map"
@@ -8249,15 +8256,7 @@ def run_episode(
                         gimbal_max_age_s=2.0,
                         camera_geometry=camera_geometry,
                         horizon_stabilizer=horizon_stabilizer,
-                        camera_info={
-                            **DEFAULT_CAMERA_INFO,
-                            "width": plan.rgb_size[0],
-                            "height": plan.rgb_size[1],
-                            "fx": DEFAULT_CAMERA_INFO["fx"] * plan.rgb_size[0] / 1280.0,
-                            "fy": DEFAULT_CAMERA_INFO["fy"] * plan.rgb_size[1] / 960.0,
-                            "cx": DEFAULT_CAMERA_INFO["cx"] * plan.rgb_size[0] / 1280.0,
-                            "cy": DEFAULT_CAMERA_INFO["cy"] * plan.rgb_size[1] / 960.0,
-                        },
+                        camera_info=_camera_info_for(plan),
                     ))
                     frame_action_index = _video_action_index(
                         action_index, sample.sensor_stamp_ns, fw_handback_boundary,
@@ -9233,15 +9232,7 @@ def run_episode(
                         else None
                     ),
                     gimbal_yaw_correction_deg=simulation_gimbal_yaw_correction_deg,
-                    camera_info={
-                        **DEFAULT_CAMERA_INFO,
-                        "width": plan.rgb_size[0],
-                        "height": plan.rgb_size[1],
-                        "fx": DEFAULT_CAMERA_INFO["fx"] * plan.rgb_size[0] / 1280.0,
-                        "fy": DEFAULT_CAMERA_INFO["fy"] * plan.rgb_size[1] / 960.0,
-                        "cx": DEFAULT_CAMERA_INFO["cx"] * plan.rgb_size[0] / 1280.0,
-                        "cy": DEFAULT_CAMERA_INFO["cy"] * plan.rgb_size[1] / 960.0,
-                    },
+                    camera_info=_camera_info_for(plan),
                 )
                 before = _png_observation(before)
                 if camera_mount is not None and camera_mount.kind == "gimbal":
@@ -9940,15 +9931,7 @@ def run_episode(
                                     gimbal_max_age_s=2.0,
                                     camera_geometry=camera_geometry,
                                     horizon_stabilizer=horizon_stabilizer,
-                                    camera_info={
-                                        **DEFAULT_CAMERA_INFO,
-                                        "width": plan.rgb_size[0],
-                                        "height": plan.rgb_size[1],
-                                        "fx": DEFAULT_CAMERA_INFO["fx"] * plan.rgb_size[0] / 1280.0,
-                                        "fy": DEFAULT_CAMERA_INFO["fy"] * plan.rgb_size[1] / 960.0,
-                                        "cx": DEFAULT_CAMERA_INFO["cx"] * plan.rgb_size[0] / 1280.0,
-                                        "cy": DEFAULT_CAMERA_INFO["cy"] * plan.rgb_size[1] / 960.0,
-                                    },
+                                    camera_info=_camera_info_for(plan),
                                 )
                             )
                             frame_action_index = _video_action_index(
@@ -9999,15 +9982,7 @@ def run_episode(
                         else None
                     ),
                     gimbal_yaw_correction_deg=simulation_gimbal_yaw_correction_deg,
-                    camera_info={
-                        **DEFAULT_CAMERA_INFO,
-                        "width": plan.rgb_size[0],
-                        "height": plan.rgb_size[1],
-                        "fx": DEFAULT_CAMERA_INFO["fx"] * plan.rgb_size[0] / 1280.0,
-                        "fy": DEFAULT_CAMERA_INFO["fy"] * plan.rgb_size[1] / 960.0,
-                        "cx": DEFAULT_CAMERA_INFO["cx"] * plan.rgb_size[0] / 1280.0,
-                        "cy": DEFAULT_CAMERA_INFO["cy"] * plan.rgb_size[1] / 960.0,
-                    },
+                    camera_info=_camera_info_for(plan),
                 )
                 after = _png_observation(after)
                 timing["after_observation_pack_ms"] = round((time.perf_counter_ns() - t) / 1e6, 3)
@@ -10594,7 +10569,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--rgb-size", type=_parse_size, default=DEFAULT_RGB_SIZE)
+    rgb_options = parser.add_mutually_exclusive_group()
+    rgb_options.add_argument("--rgb-size", type=_parse_size, default=DEFAULT_RGB_SIZE)
+    rgb_options.add_argument(
+        "--camera-resolution",
+        choices=(NATIVE_X1_CAMERA_RESOLUTION,),
+        help="capture native X1 RGB pixels and require camera calibration at that size",
+    )
     parser.add_argument("--depth-size", type=_parse_size, default=DEFAULT_DEPTH_SIZE)
     parser.add_argument(
         "--segmentation",
@@ -10667,11 +10648,15 @@ def main(argv: Iterable[str] | None = None) -> int:
             delegated.append("--gimbal-bridge-stabilize")
         if args.image is not None:
             delegated.extend(("--image", args.image))
+        if args.camera_resolution is not None:
+            delegated.extend(("--camera-resolution", args.camera_resolution))
         for target in args.track_target:
             delegated.append(f"--track-target={target.lat_deg},{target.lon_deg},{target.alt_m}")
         if args.dry_run:
             delegated.append("--plan-only")
         return long_range_flight.main(delegated)
+    if args.camera_resolution is not None and args.airframe != "delta_tailsitter_gimbal_cam":
+        raise SystemExit("--camera-resolution requires --airframe delta_tailsitter_gimbal_cam")
     if args.scenario is None or args.out is None:
         raise SystemExit("--scenario and --out are required unless --long-range-profile is used")
     if args.episodes < 1 or args.steps_per_episode < 1:
@@ -10755,6 +10740,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         sim_network=args.sim_network,
         sim_instance=args.sim_instance,
         rgb_size=args.rgb_size,
+        camera_resolution=args.camera_resolution,
         depth_size=args.depth_size,
         depth_encoding=args.depth_encoding,
         segmentation=args.segmentation,
