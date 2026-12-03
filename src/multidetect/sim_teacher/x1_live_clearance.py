@@ -295,6 +295,8 @@ class LiveContinueEvidence:
                  visible_provider=None, mission_first_capability=None, visible_site_bounds=None,
                  visible_dynamics_sha256=None):
         self.assumed_sim = assumed_sim
+        self._bat2_scope = scope if package.mode == "sim" and assumed_sim is not None else None
+        self._bat2_counter = None
         self.mc_battery = (
             mission_first_enabled and corridor is None and mission_first_capability is not None
             and matches_package(mission_first_capability, package)
@@ -433,6 +435,19 @@ class LiveContinueEvidence:
 
     def _corridor_hold_clear(self, ref, index):
         return self._corridor_rtl_available() and (index, ref) in self._corridor_hold_exits
+
+    def start_bat2_counter(self, container, episode_id, environ):
+        from .x1_bat2_counter import Bat2Counter
+
+        self._bat2_counter = Bat2Counter.for_episode(self._bat2_scope, container, episode_id, environ)
+        return self._bat2_counter
+
+    def bat2_counter_evidence(self, *, state, now_ns, boot_ms):
+        """Read the diagnostics field from the frozen motion frame."""
+        snapshot = state.bat2_counter if self._bat2_counter is not None else None
+        if snapshot is None or snapshot.counter is not self._bat2_counter:
+            return None
+        return snapshot.evidence(now_ns=now_ns, boot_ms=boot_ms)
 
     def remaining_energy_wh(self, row, *, electrical=None):
         capacity = self.budget.get("battery_capacity_wh")

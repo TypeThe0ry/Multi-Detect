@@ -14,6 +14,7 @@ from typing import Any, BinaryIO
 from multidetect.camera_mount import CameraMount, compose_camera_pose
 from multidetect.sim_teacher.gimbal_recording import validate_gimbal_frame_observation
 from multidetect.gimbal_controller import parse_gimbal_device_attitude_status
+from multidetect.sim_teacher.x1_bat2_counter import Bat2Counter, Bat2CounterSnapshot
 
 GIMBAL_FEEDBACK_MAX_AGE_S = 1.0
 
@@ -488,6 +489,7 @@ class MavlinkState:
     command_acks: dict[int, tuple[Any, int]] = field(default_factory=dict)
     # Receive order, with the original host and vehicle clocks for each packet.
     battery_history: tuple[tuple[Any, int, int | None], ...] = ()
+    bat2_counter: Bat2CounterSnapshot | None = None
 
     def get(self, name: str) -> Any | None:
         return self.messages.get(name)
@@ -576,8 +578,10 @@ class MavlinkReader:
         on_message: Callable[[dict[str, Any]], None] | None = None,
         clock: Callable[[], int] = time.monotonic_ns,
         progress: Callable[[dict[str, Any]], None] | None = None,
+        bat2_counter: Bat2Counter | None = None,
     ) -> None:
         self.connection = connection
+        self._bat2_counter = bat2_counter
         self.on_message = on_message
         self.clock = clock
         self.state = MavlinkState()
@@ -611,7 +615,9 @@ class MavlinkReader:
                                 received_monotonic_ns=dict(self.state.received_monotonic_ns),
                                 received_vehicle_ms=dict(self.state.received_vehicle_ms),
                                 vehicle_time_boot_ms=self.state.vehicle_time_boot_ms,
-                                battery_history=tuple(self._battery_history))
+                                battery_history=tuple(self._battery_history),
+                                bat2_counter=(self._bat2_counter.snapshot()
+                                              if self._bat2_counter is not None else None))
 
     def gimbal_events_cursor(self) -> int:
         with self._pose_condition:
@@ -911,6 +917,9 @@ class MavlinkReader:
                         self.state.vehicle_time_boot_ms = boot_ms
                 if name in self.TRACKED:
                     with self._pose_condition:
+                        if (self._bat2_counter is not None
+                                and name in {"HEARTBEAT", "LOCAL_POSITION_NED", "BATTERY_STATUS"}):
+                            self._bat2_counter.observe(name, self._mapping(message), mono)
                         self.state.messages[name] = message
                         if name in {"COMMAND_ACK", "GIMBAL_MANAGER_STATUS", "GIMBAL_DEVICE_ATTITUDE_STATUS"}:
                             self._gimbal_event_sequence += 1

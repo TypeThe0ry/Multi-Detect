@@ -7503,7 +7503,14 @@ def run_episode(
                     controller.record_bridge_status(row)
                 recorder.record_mavlink(row)
 
-            mav_reader = MavlinkReader(telemetry_connection, on_message=_record_mavlink).start()
+            motion_evidence = getattr(x1_scenario, "motion_evidence", None)
+            start_bat2 = getattr(motion_evidence, "start_bat2_counter", None)
+            reader_options = {}
+            if start_bat2 is not None:
+                bat2_counter = start_bat2(recorder.meta.get("simulator_container", {}), episode_id, os.environ)
+                if bat2_counter is not None:
+                    reader_options["bat2_counter"] = bat2_counter
+            mav_reader = MavlinkReader(telemetry_connection, on_message=_record_mavlink, **reader_options).start()
             gimbal_send_gate._vehicle_clock = lambda: mav_reader.state.vehicle_time_boot_ms
             host_pressure_sampler.sim_clock_provider = (
                 lambda: mav_reader.state.vehicle_time_boot_ms
