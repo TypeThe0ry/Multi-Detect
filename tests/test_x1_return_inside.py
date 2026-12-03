@@ -92,3 +92,21 @@ def test_inside_worst_case_wh_uses_unchanged_resource_formulas():
                Fraction("54.1")) - native_wh - Fraction("19.536") >= Fraction("2.5")
     print(f"CPU_RETURN_INSIDE_WORST c={c} wire_s={t} wire_wh_raw={wh} wire_wh={wire_wh} "
           f"native_wh={float(native_wh):.9f} cap_phases={descent}")
+
+
+def test_prime_visible_clock_after_injection_only_and_rate_limited(scenario, monkeypatch):
+    scenario, _ = scenario
+    calls = []
+    monkeypatch.setattr(scenario, "_motion_data", lambda *args, **kwargs: calls.append((args, kwargs)))
+    # Nothing to prime before the injection marker exists.
+    assert scenario._prime_visible_clock(10_000, 0.0) == 0.0
+    assert calls == []
+    scenario.markers.append({"observed_boot_ms": 5_100, "receive_monotonic_ns": 100})
+    first = scenario._prime_visible_clock(10_000, 0.0)
+    assert first > 0.0 and len(calls) == 1
+    assert calls[0][0][0] == 0 and calls[0][1]["include_mission_first"] is True
+    # Rate limited: a second call inside the interval does not capture again.
+    assert scenario._prime_visible_clock(10_020, first) == first
+    assert len(calls) == 1
+    assert scenario._prime_visible_clock(10_600, first - 1.0) >= first
+    assert len(calls) == 2
