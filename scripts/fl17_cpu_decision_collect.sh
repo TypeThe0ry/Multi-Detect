@@ -17,6 +17,10 @@ case "$case_id" in
         historical_plan=${FL17_SHORT_PLAN:?set FL17_SHORT_PLAN to the short-57 plan-only result.json}
         export FL17_ELECTRICAL_BOUNDS=${FL17_ELECTRICAL_BOUNDS:-$source_tree/configs/simulation/x1-sitl-electrical-counter-return-short-57.json}
         ;;
+    mc-battery-drop-return-short-57-early)
+        historical_plan=${FL17_SHORT_EARLY_PLAN:?set FL17_SHORT_EARLY_PLAN to the early plan-only result.json}
+        export FL17_ELECTRICAL_BOUNDS=${FL17_ELECTRICAL_BOUNDS:-$source_tree/configs/simulation/x1-sitl-electrical-counter-return-short-57-early.json}
+        ;;
     *) echo 'FL17_CASE must be a scoped 57% return case' >&2; exit 2 ;;
 esac
 slot=${FL17_SLOT:-7}
@@ -54,17 +58,19 @@ from scripts.run_x1_autonomy_demo import verified_assumed_mc_battery
 from multidetect.sim_teacher.x1_sitl_electrical_counter import ENV
 
 profile = assumptions.MC_BATTERY_CASE_PROFILES[cases[0].id]
-if profile == assumptions.MC_SHORT_RETURN_PROFILE:
+if profile in assumptions.MC_SHORT_RETURN_PROFILES:
     scope = assumptions.MC_BATTERY_SCOPES[profile]
     verified_assumed_mc_battery(Path(scope.template), mission_first_profile=profile)
     if (plan["contingency_scenario"].get("mission_first_profile") != profile
             or binding["scope_sha256"] != scope.motion_sha256
-            or binding["base_mission_sha256"] != scope.base_sha256):
-        raise SystemExit("short-57 preflight plan does not match the pinned scope")
+            or binding["base_mission_sha256"] != scope.base_sha256
+            or (profile == assumptions.MC_SHORT_RETURN_EARLY_PROFILE
+                and plan["contingency_scenario"].get("sha256") != scope.schedule_sha256)):
+        raise SystemExit("short return preflight plan does not match the pinned scope")
 if counter_path := os.environ.get(ENV):
     counter = assumptions.load_electrical_counter_bounds(Path(counter_path), profile_id=profile)
-    if profile == assumptions.MC_SHORT_RETURN_PROFILE and counter.review_sha256 is not None:
-        raise SystemExit("short-57 collection requires a shadow companion")
+    if profile in assumptions.MC_SHORT_RETURN_PROFILES and counter.review_sha256 is not None:
+        raise SystemExit("short return collection requires a shadow companion")
     print(f'electrical_counter={"reviewed" if counter.review_sha256 else "shadow"} sha256={counter.sha256}')
 print(f'preflight=pass case={cases[0].id} slot={parsed.slots[0]} wire={parsed.decision_session_wire_version} '
       f'retries={parsed.retries} planner=cpu timing={parsed.fl17_cpu_decision} data_free_gib={free / 2**30:.2f} inventory_bind=pass')

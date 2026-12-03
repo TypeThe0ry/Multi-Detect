@@ -1409,7 +1409,7 @@ def run(args, *, post, launch=fly):
 
             if not mc_battery and (faults or assumed_path is not None or fixture is not None or not cadence_s):
                 raise ValueError("nominal MC demo requires a cadence-only scenario")
-            short_return = mission_first_profile == assumptions.MC_SHORT_RETURN_PROFILE
+            short_return = mission_first_profile in assumptions.MC_SHORT_RETURN_PROFILES
             plan, caps = compile_mc_plan(package, post, record, short_return=short_return)
             if short_return:
                 prepare_options["mc_short_return"] = True
