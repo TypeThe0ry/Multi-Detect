@@ -32,6 +32,7 @@ from multidetect.autonomy.mission_planner import compile_mission_plan, plan_json
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads  # noqa: E402
 from multidetect.autonomy.x1_mission import AGL_MIN_M, X1PlanError, build_x1_mission_steps  # noqa: E402
 from multidetect.autonomy.x1_mission_first import Code, Policy  # noqa: E402
+from multidetect.autonomy.x1_retask_menu import AUTHORIZED_TASK  # noqa: E402
 from multidetect.autonomy.x1_sitl_policy import (  # noqa: E402
     MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID, SITLMissionFirstPolicy, _MISSION_FIRST_SEAL, matches_package,
 )
@@ -416,8 +417,10 @@ MC_BATTERY_BINDING_ERROR = "ASSUMED_SIM requires the exact Iowa mission-first MC
 MISSION_FIRST_FLAG = "--mission-first-profile"
 def _corridor_template(raw, data, *, mode, world, image, mission_first_profile):
     enabled = mission_first_profile is not None
+    retask_event = mission_first_profile == assumptions.RETASK_EVENT_PROFILE_ID
     if enabled != ("mission_first" in raw) or (
-        enabled and mission_first_profile != assumptions.MISSION_FIRST_PROFILE_ID
+        enabled and mission_first_profile not in (assumptions.MISSION_FIRST_PROFILE_ID,
+                                                  assumptions.RETASK_EVENT_PROFILE_ID)
     ):
         raise ValueError("ASSUMED_SIM mission-first requires its named profile and exact template")
     radius = assumptions.envelope_max_distance(raw)
@@ -425,11 +428,12 @@ def _corridor_template(raw, data, *, mode, world, image, mission_first_profile):
     if radius is None or bounds is None:
         raise ValueError(CORRIDOR_BINDING_ERROR)
     if enabled:
-        assumptions.mission_first_policy_section(raw)
-        expected = assumptions.generate_mission_first(mode=mode, world=world, image=image,
-                                                       profile_path=PROFILE)
-        if (set(raw) != set(expected)
-                or hashlib.sha256(data).hexdigest() != assumptions.MISSION_FIRST_TEMPLATE_SHA256):
+        assumptions.mission_first_policy_section(raw, profile_id=mission_first_profile)
+        generator = assumptions.generate_retask_event if retask_event else assumptions.generate_mission_first
+        digest = (assumptions.RETASK_EVENT_TEMPLATE_SHA256 if retask_event
+                  else assumptions.MISSION_FIRST_TEMPLATE_SHA256)
+        expected = generator(mode=mode, world=world, image=image, profile_path=PROFILE)
+        if set(raw) != set(expected) or hashlib.sha256(data).hexdigest() != digest:
             raise ValueError("ASSUMED_SIM mission-first full template SHA-256 mismatch")
     else:
         expected = assumptions.generate_corridor(mode=mode, world=world, image=image,
@@ -533,6 +537,34 @@ def matches_assumed_corridor_plan(*, fault, scope, base_digest):
     return base_digest == assumptions.CORRIDOR_BASE_SHA and scope in assumptions.corridor_scopes_for(fault)
 
 
+def verify_retask_home_survey(terrain, home, template, survey):
+    """Check the new pad's circumscribed survey box in both pinned site sources."""
+    from multidetect.autonomy.x1_motion_proof import _terrain_bounds
+    from multidetect.sim_teacher.x1_live_clearance import _clearance
+
+    north, east = home
+    height = terrain.sample_local(north, east).elevation_m
+    pad = template["landing_pad"]["value"]
+    radius, elevation = pad["radius_m"], pad["elevation_error_m"]
+    xy = (north - radius, north + radius, east - radius, east + radius)
+    low, high = _terrain_bounds(terrain, xy)
+    dem_error = template["dem_error_m"]["value"]
+    clearance = _clearance((*xy, height - elevation, height + elevation),
+                           survey["obstacle_coverage"], survey["obstacles"])
+    if (low - dem_error < height - elevation or high + dem_error > height + elevation
+            or clearance is None or clearance <= 0):
+        raise ValueError(CORRIDOR_BINDING_ERROR + ": retask home survey does not cover proposed pad")
+    return low, high, clearance
+
+
+def matches_assumed_retask_event(*, faults, scope, base_digest, schedule_path):
+    return (tuple(fault.kind for fault in faults) == ("target_found",)
+            and scope == assumptions.RETASK_EVENT_MOTION_SHA256
+            and base_digest == assumptions.RETASK_EVENT_BASE_SHA256
+            and schedule_path is not None
+            and schedule_sha256(schedule_path) == assumptions.RETASK_EVENT_SCHEDULE_SHA256)
+
+
 def matches_assumed_mc_battery_plan(*, scope, base_digest, mission_first_profile=MC_BATTERY_PROFILE_ID):
     expected = assumptions.MC_BATTERY_SCOPES[mission_first_profile]
     return (scope, base_digest) == (expected.motion_sha256, expected.base_sha256)
@@ -550,6 +582,7 @@ def load_assumed_sim(
         raise ValueError(f"expected a JSON object: {path}")
     enabled = mission_first_profile is not None
     mc_battery = mission_first_profile in MC_BATTERY_FAULT_PCT
+    retask_event = mission_first_profile == assumptions.RETASK_EVENT_PROFILE_ID
     if enabled != ("mission_first" in raw):
         raise ValueError("ASSUMED_SIM mission-first requires its named profile and exact template")
     corridor = "assumed_sim_corridor" in raw
@@ -574,6 +607,10 @@ def load_assumed_sim(
         binding_matches = matches_assumed_mc_battery_plan(
             scope=scope, base_digest=base_digest, mission_first_profile=mission_first_profile,
         )
+    elif retask_event:
+        binding_matches = matches_assumed_retask_event(
+            faults=faults, scope=scope, base_digest=base_digest, schedule_path=schedule_path,
+        )
     elif corridor:
         binding_matches = matches_assumed_corridor_plan(fault=fault, scope=scope, base_digest=base_digest)
     elif long_range:
@@ -594,7 +631,7 @@ def load_assumed_sim(
         )
         if (package.assumed_sim_corridor != bounds
                 or package.assumed_sim_max_distance_m != envelope
-                or plan is None or not steps or (faults and not mc_battery) or "x1_live_evidence" in package.document
+                or plan is None or not steps or (faults and not (mc_battery or retask_event)) or "x1_live_evidence" in package.document
                 or compiled_mission_digest(package, plan) != base_digest
                 or clearance_scope(steps, faults, profile_sha256=assumptions.PROFILE_SHA,
                                    world_sha256=site.world_sha256, image=collector_plan.image,
@@ -614,6 +651,8 @@ def load_assumed_sim(
                 or site_bounds.get("base_mission_sha256") != base_digest
                 or site_bounds.get("dem_sha256") != site.terrain.source_sha256):
             raise ValueError("ASSUMED_SIM mission-first site bounds binding mismatch")
+        if retask_event:
+            verify_retask_home_survey(site.terrain, package.document["home"], raw, site_bounds)
     if (envelope is not None
             and package.document["x1_planning"]["max_distance_from_home_m"] != envelope):
         raise ValueError("ASSUMED_SIM long-range mission does not match its SITL envelope")
@@ -816,7 +855,8 @@ def make_scenario(args, mission, steps, record):
     capability = (mission.get("assumed_sim") or {}).get("mission_first_policy")
     mc_battery = capability is not None and capability.profile_id in MC_BATTERY_FAULT_PCT
     fixture = getattr(args, "recorded_retask", None)
-    if capability is not None and not mc_battery and (
+    retask_event = capability is not None and capability.profile_id == assumptions.RETASK_EVENT_PROFILE_ID
+    if capability is not None and not (mc_battery or retask_event) and (
             not cadence_s or mission.get("nominal_mc") or (args.decision_port is None and fixture is None)):
         raise ValueError("mission-first requires a live corridor cadence decision backend")
     visible_wire = getattr(args, 'decision_wire_v2', False)
@@ -826,6 +866,9 @@ def make_scenario(args, mission, steps, record):
         raise ValueError('v2 requires the verified SITL policy and a v2 decision session')
     if mc_battery and (not visible_wire or cadence_s or not mission.get("nominal_mc") or not faults):
         raise ValueError(MC_BATTERY_BINDING_ERROR + ": event-only v2 MC decision backend required")
+    if retask_event and (not visible_wire or cadence_s or mission.get("nominal_mc")
+                         or tuple(f.kind for f in faults or ()) != ("target_found",)):
+        raise ValueError(CORRIDOR_BINDING_ERROR + ": event-only v2 FW retask backend required")
     if not faults and not cadence_s:
         return None
     make_decision = motion_evidence = perception_tick = None
@@ -912,7 +955,9 @@ def make_scenario(args, mission, steps, record):
             if visible_wire:
                 # make_scenario is the pinned PX4 SITL collector, never a HIL/field entry.
                 extra.update(visible_wire=True, sitl_transport=True)
-            if visible_wire and mission.get("visible_proof_provider") is not None:
+            if retask_event:
+                if motion_evidence is None or motion_evidence.visible_provider is None:
+                    raise ValueError(CORRIDOR_BINDING_ERROR + ": retask visible provider required")
                 extra["scoped_retask_task"] = decision_sentence
         if getattr(args, "perception_tools", False) or fixture is not None:
             tool_options = ({"max_calls": args.decision_tool_budget}
@@ -1354,6 +1399,7 @@ def run(args, *, post, launch=fly):
         fw_rtl_path = getattr(args, "fw_rtl_host_manifest", None)
         mission_first_profile = getattr(args, "mission_first_profile", None)
         mc_battery = mission_first_profile in MC_BATTERY_FAULT_PCT
+        retask_event = mission_first_profile == assumptions.RETASK_EVENT_PROFILE_ID
         if mission_first_profile is not None and (assumed_path is None or fw_rtl_path is not None):
             raise ValueError("mission-first requires its pinned ASSUMED_SIM template and image")
         if fw_rtl_path is not None and (
@@ -1391,6 +1437,22 @@ def run(args, *, post, launch=fly):
                 if mission_first_profile is not None:
                     raise ValueError(CORRIDOR_BINDING_ERROR)
                 envelope_max_distance = verified_assumed_radius(assumed_path)
+        if retask_event:
+            if (not generate_evidence or cadence_s or plugin is not None
+                    or not getattr(args, "decision_wire_v2", False)
+                    or getattr(args, "decision_session_wire_version", 1) != 2
+                    or getattr(args, "nominal_mc", False) or args.decision_port is None
+                    or not getattr(args, "perception_tools", False)
+                    or getattr(args, "decision_tool_budget", None) != 2
+                    or getattr(args, "decision_sentence", None) != AUTHORIZED_TASK
+                    or tuple(f.kind for f in faults) != ("target_found",)
+                    or record["contingency_scenario"]["sha256"] != assumptions.RETASK_EVENT_SCHEDULE_SHA256
+                    or schedule_sha256(args.mission_package) != assumptions.RETASK_EVENT_PACKAGE_SHA256):
+                raise ValueError(CORRIDOR_BINDING_ERROR + ": retask v2 task, package or schedule mismatch")
+            record["contingency_scenario"].update(
+                basis="ASSUMED_SIM", mission_first_profile=mission_first_profile,
+                finding_source="fault_injection",
+            )
         if assumed_path is not None and not args.plan_only and (
                 not generate_evidence or not getattr(args, "live_evidence_bounds", None)):
             raise ValueError("ASSUMED_SIM requires generation and verified site bounds")
@@ -1451,6 +1513,12 @@ def run(args, *, post, launch=fly):
                 mission_first_profile=mission_first_profile,
             ):
                 raise ValueError(MC_BATTERY_BINDING_ERROR + ": compiled MC route mismatch")
+        elif retask_event:
+            if not matches_assumed_retask_event(
+                faults=faults, scope=record["contingency_scenario"]["motion_scope_sha256"],
+                base_digest=compiled_mission_digest(package, plan), schedule_path=scenario_path,
+            ):
+                raise ValueError(CORRIDOR_BINDING_ERROR + ": compiled retask dogleg mismatch")
         elif mission_first_profile is not None and (
             faults or not cadence_s or not generate_evidence
             or not matches_assumed_corridor_plan(
@@ -1631,7 +1699,8 @@ def main(argv=None, *, shared_post=None):
     parser.add_argument("--generate-live-evidence", action="store_true",
                         help="attach scenario-bound SIM evidence and save the generated package (default: off)")
     parser.add_argument("--assumed-sim-bounds", type=Path, help="Iowa SIM-only assumption template")
-    parser.add_argument(MISSION_FIRST_FLAG, choices=(assumptions.MISSION_FIRST_PROFILE_ID, *assumptions.MC_BATTERY_SCOPES),
+    parser.add_argument(MISSION_FIRST_FLAG, choices=(assumptions.MISSION_FIRST_PROFILE_ID, assumptions.RETASK_EVENT_PROFILE_ID,
+                                                     *assumptions.MC_BATTERY_SCOPES),
                         help="use the named mission-first SITL template (default: off)")
     parser.add_argument("--fw-rtl-host-manifest", type=Path,
                         help="opt in to separate reviewed FW RTL SITL image/bounds and sibling .validation.json")

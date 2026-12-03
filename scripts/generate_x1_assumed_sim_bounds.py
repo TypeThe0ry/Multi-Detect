@@ -22,6 +22,7 @@ from multidetect.autonomy.x1_sitl_policy import (  # noqa: E402
     MC_SHORT_RETURN_TRANSIT_AMSL_M,
     MC_SHORT_RETURN_EARLY_PROFILE as MC_SHORT_RETURN_EARLY_PROFILE,
     MC_SHORT_RETURN_PROFILE as MC_SHORT_RETURN_PROFILE,
+    RETASK_EVENT_PROFILE_ID as RETASK_EVENT_PROFILE_ID,
 )
 from multidetect.sim_teacher.x1_fw_native_rtl import suffix_power_w  # noqa: E402
 from multidetect.sim_teacher.x1_native_handoff import IOWA_FW_AIRSPEED_PARAMETERS, IOWA_RTL_DESCEND_ALT_M  # noqa: E402
@@ -69,6 +70,14 @@ CORRIDOR_BASE_SHA = "8879f48eb22b6a1f6a0d80f05e911a3c9b6ba33f9cf13276a68d87a24bb
 CORRIDOR_SCOPES = {
     "nominal": "47cd257acef732f99c02d9de18081ce7e87d5ba6e23021fbe6593bebbb1f316f",
 }
+RETASK_EVENT_CASE = "evidence-follow-event-v2"
+RETASK_EVENT_PACKAGE = "configs/simulation/x1-corridor-dogleg-mission.json"
+RETASK_EVENT_PACKAGE_SHA256 = "c10a1bb58a48a0efd339b7c1a60e88b1069ef2e737f6e72774e2ac455d54100d"
+RETASK_EVENT_SCHEDULE = "configs/simulation/x1-evidence-follow-event-v2-faults.json"
+RETASK_EVENT_SCHEDULE_SHA256 = "9b9d919b5a657f590ba0e3639f1ecf4e27f1355b78a3e9de726cc2d553a73497"
+RETASK_EVENT_BASE_SHA256 = "8b1ec127643396d9989993e184318129c766a061e94662bb0b1f4c7f47d89d41"
+RETASK_EVENT_MOTION_SHA256 = "b0269c0a6892d4a5c208b271e07b026df664f13aa3f38c9ebe48101e2a169b66"
+RETASK_EVENT_TEMPLATE_SHA256 = "1c25a9862ae72d9af9732618fc31d4a22e3d0cb55b1cecdc44628fb9c6c5fce9"
 CORRIDOR_SCHEMA = "x1.corridor.v1"
 MISSION_FIRST_SCHEMA = "x1.mission-first.v1"
 MISSION_FIRST_PROFILE_ID = "x1-mission-first-continue-gaps-v1"
@@ -463,6 +472,36 @@ def generate_mission_first(*, mode, world, image, profile_path):
     return document
 
 
+def generate_retask_event(*, mode, world, image, profile_path):
+    """Separate C1 dogleg scope with one fault-only FW boundary offer."""
+    document = generate_mission_first(mode=mode, world=world, image=image, profile_path=profile_path)
+    from dataclasses import asdict
+
+    from multidetect.sim_teacher.x1_scenario import load_schedule
+
+    schedule = Path(__file__).resolve().parents[1] / RETASK_EVENT_SCHEDULE
+    if hashlib.sha256(schedule.read_bytes()).hexdigest() != RETASK_EVENT_SCHEDULE_SHA256:
+        raise ValueError("ASSUMED_SIM retask schedule SHA-256 mismatch")
+    document["scope"]["base_mission_sha256"] = RETASK_EVENT_BASE_SHA256
+    document["scope"]["scenarios"] = {"target_found": RETASK_EVENT_MOTION_SHA256}
+    document["scope"]["retask_event_faults"] = [asdict(fault) for fault in load_schedule(schedule)]
+    document["mission_first"]["profile_id"] = RETASK_EVENT_PROFILE_ID
+    document["landing_pad"] = assumed(
+        {"radius_m": 40.0, "elevation_error_m": document["landing_pad"]["value"]["elevation_error_m"]},
+        "独立 retask 格在同一 DEM 和障碍清单上验证 home 圆盘及包围盒。现场仍校验同帧接触覆盖。")
+    # Reserve only the existing 28 m sampling boundary around the last FW
+    # waypoint. The slot still requires the independent corridor, speed,
+    # airspeed, live sweep and installation checks.
+    boundary = {**document["suffixes"]["1"]["value"],
+                "entry": [-28.0, 28.0, -28.0, 28.0, 395.0, 402.0],
+                "max_entry_speed_mps": document["airborne_retask"]["value"]["max_ground_speed_mps"],
+                "legs": generate(mode=mode, world=world, image=image,
+                                 profile_path=profile_path)["suffixes"]["2"]["value"]["legs"]}
+    document["suffixes"]["2"] = assumed(
+        boundary, "仅供 dogleg 最后 FW 航点的接续入口。改派路径由同帧姿态与位置、DEM、障碍及 home 盘另算。")
+    return document
+
+
 MC_PHASE_PROFILE_SAFETY_FACTOR = 1.5
 
 
@@ -605,6 +644,7 @@ def main():
     parser.add_argument("--profile", type=Path, default=Path("configs/airframes/delta_tailsitter_gimbal.json"))
     parser.add_argument("--variant", default="iowa",
                         choices=("iowa", "longrange", "corridor", "mission-first", "mission-first-mc-battery",
+                                 RETASK_EVENT_PROFILE_ID,
                                  *(key for key in MC_BATTERY_SCOPES if key != MC_BATTERY_PROFILE_ID)))
     parser.add_argument("--mc-phase-safety-factor", type=float)
     parser.add_argument("--electrical-counter-bounds", action="store_true")
@@ -612,7 +652,7 @@ def main():
     args = parser.parse_args()
     try:
         generators = {"iowa": generate, "longrange": generate_long_range, "corridor": generate_corridor,
-                 "mission-first": generate_mission_first,
+                 "mission-first": generate_mission_first, RETASK_EVENT_PROFILE_ID: generate_retask_event,
                  "mission-first-mc-battery": generate_mission_first_mc_battery}
         options = dict(mode=args.mode, world=args.world, image=args.image, profile_path=args.profile)
         if args.electrical_counter_bounds:

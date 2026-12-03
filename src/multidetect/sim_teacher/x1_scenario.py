@@ -19,6 +19,7 @@ from multidetect.autonomy.x1_contingency_replay import Fault, load_faults
 from multidetect.autonomy.x1_mission import X1PlanError
 from multidetect.autonomy.x1_mission_first import Quality
 from multidetect.autonomy.x1_motion_proof import MissionFirstFrame
+from multidetect.autonomy.x1_sitl_policy import RETASK_EVENT_PROFILE_ID, RETASK_EVENT_WATCHDOG_MARGIN_S
 from multidetect.autonomy.x1_wind_estimate import WindEstimator, WindReading
 from multidetect.px4_mission import PX4_AUTOPILOT_COMPONENT_ID
 
@@ -635,7 +636,7 @@ class CollectorScenario:
         self.record({"message_type": "scenario_visible_pr2d_home", "basis": "ASSUMED_SIM",
                      "producer_id": PRODUCER_ID, "request_key": offer.key,
                      "status": "confirmed" if confirmed else "unconfirmed",
-                     "position_ne_amsl": point,
+                     "position_ne_amsl": point, "receive_monotonic_ns": now,
                      "revision": getattr(route, "revision", None),
                      "suffix_sha256": getattr(route, "scoped_suffix_sha256", None),
                      "landed_state": ext.get("landed_state"), "vtol_state": ext.get("vtol_state"),
@@ -712,10 +713,16 @@ class CollectorScenario:
                         self.record({"message_type": "scenario_visible_pr2d_installed_readback",
                                      "basis": "ASSUMED_SIM",
                                      "request_key": offer.key, "revision": route.revision,
+                                     "receive_monotonic_ns": time.monotonic_ns(),
                                      "suffix_sha256": route.scoped_suffix_sha256,
                                      "active_command": route.steps[0].command.to_dict(),
                                      "terminal_home_ne_amsl": offer.terminal_home_ne_amsl})
                         self._visible_retask_readback = True
+                        from .x1_visible_provider import SitlVisibleProvider
+
+                        provider = self.motion_evidence.visible_provider
+                        if isinstance(provider, SitlVisibleProvider):
+                            provider.revision = route.revision
                         return
                     reason = "scoped_retask_install_readback_mismatch"
         self.record({"message_type": "collector_x1_retask_dispatch_blocked", "step_index": index,
@@ -784,10 +791,13 @@ class CollectorScenario:
         provider = getattr(self.motion_evidence, "visible_provider", None)
         if isinstance(provider, SitlVisibleProvider):
             docker, container, world, watchdog = self._visible_runtime
-            # Only the verified static world and the sealed fault scope qualify.
+            # The sealed target fixture changes only an observation. It does not
+            # actuate the simulator or affect the battery and wind generations.
+            retask_event = (provider.cap.profile_id == RETASK_EVENT_PROFILE_ID
+                            and tuple(f.kind for f in self.faults) == ("target_found",))
             try:
                 still_air = (wind_baseline(world)[1] == (0, 0, 0)
-                             and all(f.kind == "battery_drop" for f in self.faults))
+                             and (retask_event or all(f.kind == "battery_drop" for f in self.faults)))
             except (OSError, ValueError, ET.ParseError):
                 still_air = False
             runtime_margin = max(
@@ -797,8 +807,9 @@ class CollectorScenario:
             provider.prepare(docker=docker, container=container, world=world, peer=self.target_peer,
                              command=self.transport.command, get_param=self.transport._get_param,
                              record=self.record, still_air=still_air,
-                             watchdog=watchdog if self.motion_evidence.mc_battery else None,
-                             watchdog_margin_s=runtime_margin)
+                             watchdog=watchdog if (self.motion_evidence.mc_battery or retask_event) else None,
+                             watchdog_margin_s=(max(runtime_margin, RETASK_EVENT_WATCHDOG_MARGIN_S)
+                                                if retask_event else runtime_margin))
             self.transport.visible_battery_change = lambda: provider.battery_change(self.transport._get_param)
         fw_rtl = getattr(self.motion_evidence, "fw_rtl", None)
         if fw_rtl is not None:
@@ -1013,7 +1024,11 @@ class CollectorScenario:
                 if scoped_retask is not None:
                     from .x1_visible_retask import preview_retask
 
-                    def visible_retask(admitted, request, reading, *, offered=None, decision=None):
+                    def visible_retask(admitted, request, reading, *, offered=None, decision=None,
+                                       source_only=False):
+                        if source_only:
+                            # Read-only shadow proof. Neither stage nor replace the slot.
+                            return offered.build_motion_proof(motion, decision, admitted)
                         writer = self.decision.executor.mission.replace_remaining
                         candidate = preview_retask(
                             motion, admitted, request, reading, task=scoped_retask,

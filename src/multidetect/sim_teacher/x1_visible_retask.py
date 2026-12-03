@@ -1,4 +1,4 @@
-"""C1 scoped retask ID 0. Preview is read-only; the existing executor owns CAS."""
+"""C1 scoped retask recipes. Preview is read-only; the existing executor owns CAS."""
 
 from __future__ import annotations
 
@@ -23,12 +23,13 @@ from multidetect.autonomy.x1_perception_tools import InjectedTargetReading
 from multidetect.autonomy.x1_retask_menu import (
     AUTHORIZED_TASK,
     RECIPE_ID,
+    SURVEY_RECIPE_ID,
     TRACK,
     menu,
     project_retask_resources,
     recipe,
 )
-from multidetect.autonomy.x1_sitl_policy import matches_package
+from multidetect.autonomy.x1_sitl_policy import RETASK_EVENT_PROFILE_ID, matches_package
 from multidetect.autonomy.x1_visible_calibration import FrameStamp
 from multidetect.autonomy.x1_visible_recovery import JMask, PathPreview, PrimitivePreview
 
@@ -131,6 +132,7 @@ class RetaskPreview:
     capacity_wh: float
     b: tuple | None
     h: tuple | None
+    candidate_id: int = RECIPE_ID
 
     def wire(self):
         recovery = {}
@@ -139,11 +141,11 @@ class RetaskPreview:
         recovery["f"] = 0b10011
         if self.h is not None:
             recovery["h"] = list(self.h)
-        recovery["r"] = [RECIPE_ID, *self.path.j]
+        recovery["r"] = [self.candidate_id, *self.path.j]
         return {
             "wire_v": 2,
             "recovery": recovery,
-            "retask_menu": menu(),
+            "retask_menu": menu(self.candidate_id),
         }
 
     def matches_plan(self, plan):
@@ -296,9 +298,9 @@ def preview_retask(
             or not _same_generations(offered.frame_stamp, stamp)
         ):
             return None
-        plan = validate_mission_plan(
-            recipe(), capabilities=frozenset(package.document["capabilities"])
-        )
+        candidate_id = SURVEY_RECIPE_ID if cap.profile_id == RETASK_EVENT_PROFILE_ID else RECIPE_ID
+        public_plan = recipe(candidate_id)
+        plan = validate_mission_plan(public_plan, capabilities=frozenset(package.document["capabilities"]))
         psha = _normalized_digest(plan)
         use_frame = replace(frame, event_id=key[1])
         d = Decision(
@@ -307,8 +309,8 @@ def preview_retask(
             key[1],
             key[2],
             key[3],
-            canonical_sha256([key, RECIPE_ID, psha]),
-            {"plan": recipe()},
+            canonical_sha256([key, candidate_id, psha]),
+            {"plan": public_plan},
             plan,
         )
         # Use the C1 transition/runout bounds, not the evidence-follow 12 s / 90 s values.
@@ -387,6 +389,7 @@ def preview_retask(
             constants.battery_capacity_wh,
             captured.battery_proof.b,
             paths.clock.h,
+            candidate_id,
         )
     except (TypeError, ValueError, OSError, RuntimeError):
         return None

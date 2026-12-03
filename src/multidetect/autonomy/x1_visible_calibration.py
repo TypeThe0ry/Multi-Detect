@@ -17,7 +17,9 @@ from .serialization import canonical_sha256, strict_json_loads
 from .x1_corridor import X1CorridorLowering
 from .x1_mission import FW_PASS_MAX_STEP_M, MC_RETURN_SPEED_MPS, POSITION_MARGIN_M
 from .x1_mission_first import Action, Battery, Quality
-from .x1_sitl_policy import MC_BATTERY_FAULT_PCT, SITLMissionFirstPolicy, is_issued, matches_package
+from .x1_sitl_policy import (
+    MC_BATTERY_FAULT_PCT, RETASK_EVENT_PROFILE_ID, SITLMissionFirstPolicy, is_issued, matches_package,
+)
 from .x1_visible_battery import BASIS, _round_float, _scalar, battery_from_visible_wh
 
 if TYPE_CHECKING:
@@ -247,7 +249,8 @@ def derive_visible_package_constants(
         return empty
     pinned_profile = AirframeProfile.from_mapping(strict_json_loads(scope.profile_bytes, name="airframe profile"))
     template = strict_json_loads(scope.template_bytes, name="ASSUMED_SIM template")
-    motion_digest = canonical_sha256(dict(steps=[asdict(s) for s in compiled.steps], faults=[],
+    faults = template["scope"]["retask_event_faults"] if cap.profile_id == RETASK_EVENT_PROFILE_ID else []
+    motion_digest = canonical_sha256(dict(steps=[asdict(s) for s in compiled.steps], faults=faults,
                                          profile_sha256=cap.airframe_profile_sha256,
                                          world_sha256=cap.world_sha256, image=template["scope"]["image"],
                                          wind_plugin_sha256=None))

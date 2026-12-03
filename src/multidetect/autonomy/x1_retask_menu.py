@@ -8,6 +8,7 @@ from .x1_mission_first import Bounds, HardClock, HardClockStatus
 from .x1_visible_battery import _scalar, battery_from_visible_wh
 
 RECIPE_ID = 0
+SURVEY_RECIPE_ID = 1
 # Exact operator task text, never searched for a substring in a model reply.
 AUTHORIZED_TASK = (
     "Fly over the yard at 85 m AGL, then return home and land. The ending plan is unchanged. "
@@ -18,16 +19,17 @@ TRACK = "track:1"
 FINDING = "finding:1"
 
 
-def recipe():
-    """Public decision.v1 plan; IDs/edges/values stay fixed for menu ID 0."""
+def recipe(candidate_id=RECIPE_ID):
+    """Each public recipe has immutable IDs, edges and parameters."""
+    altitude = {RECIPE_ID: 65, SURVEY_RECIPE_ID: 80}[candidate_id]
     rows = (
         (
             "o",
             "loiter_observe",
-            dict(target_ref=FINDING, altitude_agl_m=65, radius_m=56, duration_s=12),
+            dict(target_ref=FINDING, altitude_agl_m=altitude, radius_m=56, duration_s=12),
             "w",
         ),
-        ("w", "fw_goto_waypoint", dict(target_ref="home", altitude_agl_m=65), "b"),
+        ("w", "fw_goto_waypoint", dict(target_ref="home", altitude_agl_m=altitude), "b"),
         ("b", "back_transition", {}, "h"),
         ("h", "return_home", {}, None),
     )
@@ -42,8 +44,8 @@ def recipe():
     )
 
 
-def menu():
-    return {"id": RECIPE_ID, "finding": FINDING, "track": TRACK, "plan": recipe()}
+def menu(candidate_id=RECIPE_ID):
+    return {"id": candidate_id, "finding": FINDING, "track": TRACK, "plan": recipe(candidate_id)}
 
 
 def _pair(row, *, scale=1, upper=9999):
@@ -69,7 +71,8 @@ def valid_extension(request):
         or recovery["f"] != 0b10011
         or not isinstance(public_menu, Mapping)
         or type(public_menu.get("id")) is not int
-        or public_menu != menu()
+        or public_menu["id"] not in (RECIPE_ID, SURVEY_RECIPE_ID)
+        or public_menu != menu(public_menu["id"])
     ):
         return False
     j = recovery["r"]
@@ -77,7 +80,7 @@ def valid_extension(request):
         isinstance(j, (list, tuple))
         and len(j) == 6
         and type(j[0]) is int
-        and j[0] == RECIPE_ID
+        and j[0] == public_menu["id"]
         and _pair(j[1:3], scale=10)
         and _pair(j[3:5])
         and type(j[5]) is int

@@ -20,6 +20,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
+from multidetect.autonomy.x1_retask_menu import AUTHORIZED_TASK  # noqa: E402
 from multidetect.autonomy.x1_sitl_policy import MC_RETURN_57_CASES  # noqa: E402
 from scripts import generate_x1_assumed_sim_bounds as assumptions  # noqa: E402
 from scripts import x1_propulsion_lowpad as lowpad  # noqa: E402
@@ -35,11 +36,7 @@ WORLD_ROOT = Path("/data/scratch/cx-wc-sampling/.tmp/x1-iowa-world")
 ASSUMED = "configs/simulation/x1-assumed-sim-bounds-iowa.json"
 EVIDENCE_FAULTS = "configs/simulation/x1-evidence-follow-faults-v1.json"
 SENTENCE = "Fly over the yard at 85 m AGL, then return home and land."
-EVIDENCE_FOLLOW_SENTENCE = (
-    "Fly over the yard at 85 m AGL, then return home and land. The ending plan is unchanged. "
-    "If the survey marker is confirmed off the original survey line, you are authorized to retask: "
-    "orbit the new finding for 12 seconds at 56 m radius to observe it, then return home and land."
-)
+EVIDENCE_FOLLOW_SENTENCE = AUTHORIZED_TASK
 EARLY_MARKERS = ("x1_gpu_unavailable", "SITL slots busy", "existing wide-area flight on requested slots",
                  "x1_start_load_exceeded", "host one-minute load must be below",
                  "Resource temporarily unavailable", "requires 28 GiB",
@@ -97,10 +94,15 @@ CORRIDOR_DOGLEG_SENTENCE = (
 )
 
 
+RETASK_EVENT_BOUNDS = "configs/simulation/x1-assumed-sim-bounds-iowa-evidence-follow-event-v2.json"
+RETASK_EVENT_LAUNCH_PLAN = ROOT / "tests/fixtures/x1_evidence_follow_event_v2_launch_plan.json"
+
+
 WIRE_V2_DEFAULT_CASES = ('mc-battery-drop', 'corridor-dogleg')
 MC_BATTERY_VARIANT_CASES = tuple(case for case in assumptions.MC_BATTERY_CASE_PROFILES
                                 if case not in {'mc-battery-drop', *MC_RETURN_57_CASES})
-WIRE_V2_EXPLICIT_CASES = (*MC_BATTERY_VARIANT_CASES, *MC_RETURN_57_CASES, lowpad.CASE_ID)
+WIRE_V2_EXPLICIT_CASES = (*MC_BATTERY_VARIANT_CASES, *MC_RETURN_57_CASES, lowpad.CASE_ID,
+                          assumptions.RETASK_EVENT_CASE)
 WIRE_V2_CASES = (*WIRE_V2_DEFAULT_CASES, *WIRE_V2_EXPLICIT_CASES)
 _MC_BATTERY_RETURN_CASES = frozenset({"mc-battery-drop-return-40", "mc-battery-drop-return-40-near"})
 
@@ -139,6 +141,11 @@ CASES = (
          sentence=CORRIDOR_DOGLEG_SENTENCE, assumed=True, assumed_bounds=CORRIDOR_BOUNDS,
          mission_package=CORRIDOR_DOGLEG_PACKAGE, opt_in=True,
          gate_checks=("unnecessary_actions",)),
+    Case(assumptions.RETASK_EVENT_CASE, "fw", ("retask",), 0, 2, 420, 1200, "target_found",
+         assumptions.RETASK_EVENT_SCHEDULE, assumed=True, opt_in=True,
+         sentence=EVIDENCE_FOLLOW_SENTENCE, mission_sentence=CORRIDOR_DOGLEG_SENTENCE.replace("65 m", "80 m"),
+         assumed_bounds=RETASK_EVENT_BOUNDS, mission_package=assumptions.RETASK_EVENT_PACKAGE,
+         gate_checks=("event_tool_first",)),
     Case(lowpad.CASE_ID, "mc", ("land-now",), 0, 1, 300, 900, "propulsion_cutoff",
          str(lowpad.SCHEDULE.relative_to(ROOT)), assumed=True, opt_in=True),
     *(Case(scope.case_id, "mc", ("return",), 0, 1, 600, 1800, "battery_drop",
@@ -274,8 +281,9 @@ def run_worker(spec):
     wire_v2 = args.get('decision_wire_v2', False)
     mc_profile = assumptions.MC_BATTERY_CASE_PROFILES.get(case['id']) if wire_v2 else None
     mc_battery = mc_profile is not None
+    retask_event = case["id"] == assumptions.RETASK_EVENT_CASE
     if case['id'] in WIRE_V2_EXPLICIT_CASES and not wire_v2:
-        raise ValueError('MC opt-in cases require --wire-v2')
+        raise ValueError('SITL opt-in cases require --wire-v2')
     if case['id'] == lowpad.CASE_ID:
         if not args.get('mission_first') or args.get('decision_session_wire_version') != 2:
             raise ValueError('propulsion case requires mission-first and session wire version 2')
@@ -320,6 +328,9 @@ def run_worker(spec):
             if mc_battery:
                 profile = mc_profile
                 document = assumptions.generate_mission_first_mc_battery(**options, profile_id=profile)
+            elif retask_event:
+                profile = assumptions.RETASK_EVENT_PROFILE_ID
+                document = assumptions.generate_retask_event(**options)
             else:
                 profile = assumptions.MISSION_FIRST_PROFILE_ID
                 document = assumptions.generate_mission_first(**options)
@@ -337,14 +348,22 @@ def run_worker(spec):
         common += ["--contingency-scenario", str(schedule), "--inject-fault", case["fault"]]
         if case["fault"] == "wind_step":
             common += ["--wind-airspeed-plugin", args["wind_plugin"]]
-    post = shared_planner(args["port"], args["planner_timeout_s"])
+    # The sealed scope binds an exact launch graph. Contingency replies still
+    # come from the live decision endpoint, independently of this planner.
+    post = (demo.recorded_backend(RETASK_EVENT_LAUNCH_PLAN) if retask_event
+            else shared_planner(args["port"], args["planner_timeout_s"]))
     rc = demo.main([*common, "--plan-only", "--output", str(output / "preflight")], shared_post=post)
     if rc:
         return rc
-    if args["plan_only"] and case.get("assumed_bounds") != CORRIDOR_BOUNDS:
+    if args["plan_only"] and not (retask_event or case.get("assumed_bounds") == CORRIDOR_BOUNDS):
         return 0
     preflight = read_json(output / "preflight/result.json")
-    if case.get("assumed_bounds") == CORRIDOR_BOUNDS:
+    if retask_event:
+        scenario = preflight["contingency_scenario"]
+        if (scenario["motion_scope_sha256"] != assumptions.RETASK_EVENT_MOTION_SHA256
+                or scenario["live_evidence"]["base_mission_sha256"] != assumptions.RETASK_EVENT_BASE_SHA256):
+            raise ValueError(f"{demo.CORRIDOR_BINDING_ERROR} and pinned retask launch plan")
+    elif case.get("assumed_bounds") == CORRIDOR_BOUNDS:
         scenario = preflight["contingency_scenario"]
         if not demo.matches_assumed_corridor_plan(
             fault=case["fault"], scope=scenario["motion_scope_sha256"],
@@ -552,7 +571,10 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
     from scripts.realworld.x1_lock import FLIGHT_LOCK_FD_ENV
 
     max_distance_m = None
-    if case.assumed_bounds == CORRIDOR_BOUNDS:
+    if case.id == assumptions.RETASK_EVENT_CASE:
+        max_distance_m, _ = demo.verified_assumed_corridor(
+            ROOT / case.assumed_bounds, mission_first_profile=assumptions.RETASK_EVENT_PROFILE_ID)
+    elif case.assumed_bounds == CORRIDOR_BOUNDS:
         max_distance_m, _ = demo.verified_assumed_corridor(ROOT / case.assumed_bounds)
     elif case.assumed_bounds:
         max_distance_m = demo.verified_assumed_radius(ROOT / case.assumed_bounds)
@@ -690,6 +712,14 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
                 'confirmed' if rc == 0 and all(checks.values()) else 'HOLD'),
                 evidence_gaps=gaps,
                 failed_checks=sorted(key for key, value in checks.items() if not value))
+        elif case.id == assumptions.RETASK_EVENT_CASE and wire_report is not None:
+            from scripts.x1_wire_parity import scoped_retask_chain
+
+            chain = scoped_retask_chain(trace, result.get('contingency_scenario', {}).get('markers', ()), parity)
+            checks['retask_positive_chain'] = chain['confirmed_install']
+            wire_report.update(basis='ASSUMED_SIM', retask_chain=chain,
+                               positive_evidence='confirmed' if rc == 0 and all(checks.values()) else 'HOLD',
+                               failed_checks=sorted(key for key, value in checks.items() if not value))
         if wire_report is not None:
             write_json(attempt / 'wire-v2-report.json', wire_report)
         if timed_out:
@@ -841,11 +871,11 @@ def parse_args(argv=None):
     try:
         if args.wire_v2:
             if set(args.case) - set(WIRE_V2_CASES):
-                raise ValueError('--wire-v2 requires an eligible MC case or corridor-dogleg')
+                raise ValueError('--wire-v2 requires an eligible SITL case')
             selected = select_cases(args.case or WIRE_V2_DEFAULT_CASES)
         else:
             if not args.list_cases and set(args.case) & set(WIRE_V2_EXPLICIT_CASES):
-                raise ValueError('MC opt-in cases require --wire-v2')
+                raise ValueError('SITL opt-in cases require --wire-v2')
             if args.mission_first and args.case not in ([], ["corridor-dogleg"]):
                 raise ValueError("--mission-first requires corridor-dogleg")
             selected = select_cases(["corridor-dogleg"] if args.mission_first else args.case,
@@ -879,6 +909,8 @@ def parse_args(argv=None):
     required = [args.checkpoint, args.llama_server, args.mission_package, args.world_root / f"{WORLD}.sdf"]
     required += [ROOT / case.mission_package for case in selected if case.mission_package]
     required += [ROOT / case.assumed_bounds for case in selected if case.assumed_bounds]
+    if any(case.id == assumptions.RETASK_EVENT_CASE for case in selected):
+        required.append(RETASK_EVENT_LAUNCH_PLAN)
     if not args.plan_only:
         required.append(args.site_inventory)
     if any(case.fault == "wind_step" for case in selected):

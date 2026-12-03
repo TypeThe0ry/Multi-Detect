@@ -1,0 +1,302 @@
+"""CPU vectors for the separate, pinned SITL survey-marker case."""
+import json
+import os
+from dataclasses import replace
+from math import hypot
+from pathlib import Path
+
+import pytest
+
+from scripts import generate_x1_assumed_sim_bounds as bounds
+from scripts import run_x1_autonomy_demo as demo
+from scripts import run_x1_closed_loop_suite as suite
+from multidetect.autonomy.mission_plan import validate_mission_plan
+from multidetect.autonomy.x1_retask_menu import AUTHORIZED_TASK, SURVEY_RECIPE_ID
+from multidetect.sim_teacher.x1_retask import AirborneRouteSlot
+from multidetect.sim_teacher.x1_scenario_observation import injected_target_reading, project_target_found
+from multidetect.sim_teacher.x1_visible_retask import preview_retask
+from test_x1_mission_first_assumed_sim import inputs  # noqa: F401
+from test_x1_visible_calibration import c1  # noqa: F401
+from test_x1_visible_recovery import scenario
+
+ROOT = demo.ROOT
+TEMPLATE = ROOT / 'configs/simulation/x1-assumed-sim-bounds-iowa-evidence-follow-event-v2.json'
+SCHEDULE = ROOT / bounds.RETASK_EVENT_SCHEDULE
+
+
+def test_suite_opt_in():
+    args, (case,) = suite.parse_args(['--wire-v2', '--case', bounds.RETASK_EVENT_CASE, '--list-cases'])
+    assert args.decision_wire_v2 and args.decision_session_wire_version == 2
+    assert (case.expected, case.sentence, case.cadence_s, case.tool_budget) == (
+        ('retask',), AUTHORIZED_TASK, 0, 2,
+    )
+    assert bounds.RETASK_EVENT_CASE not in {case.id for case in suite.select_cases([])}
+    with pytest.raises(SystemExit, match='2'):
+        suite.parse_args(['--wire-v2', '--case', 'evidence-follow-event', '--list-cases'])
+
+
+@pytest.fixture
+def retask_case(inputs, c1):
+    kwargs, _, _ = inputs
+    radius, corridor = demo.verified_assumed_corridor(TEMPLATE, mission_first_profile=bounds.RETASK_EVENT_PROFILE_ID)
+    document = demo.read_object(ROOT / bounds.RETASK_EVENT_PACKAGE)
+    document['task_text'] = suite.CORRIDOR_DOGLEG_SENTENCE.replace('65 m', '80 m')
+    base_package = demo.load_mission_package(document, mode='sim', allow_assumed_sim=True,
+                                             assumed_sim_corridor=corridor, assumed_sim_max_distance_m=radius)
+    capabilities = frozenset(base_package.document['capabilities'])
+    plan = demo.canonical_mission_plan(validate_mission_plan(
+        demo.read_object(ROOT / 'tests/fixtures/x1_evidence_follow_event_v2_launch_plan.json'),
+        capabilities=capabilities,
+    ))
+    _, profile, _, nominal, terrain, _ = c1
+    route = demo.corridor_primitives_input(plan, base_package, capabilities, terrain=terrain,
+                                          profile=profile, mission_radius_m=radius)
+    base_digest = demo.compiled_mission_digest(base_package, plan)
+    faults = demo.load_schedule(SCHEDULE, ('target_found',))
+    scope = demo.clearance_scope(
+        route.steps, faults, profile_sha256=bounds.PROFILE_SHA, world_sha256=bounds.WORLD_SHA,
+        image=bounds.IMAGE, wind_plugin_sha256=None,
+    )
+    path = kwargs['site_bounds_path'].with_name('retask.site-bounds.json')
+    inventory_bounds = os.environ.get('X1_RETASK_VERIFIED_IOWA_BOUNDS')
+    if inventory_bounds:
+        path.write_bytes(Path(inventory_bounds).read_bytes())
+    else:
+        path.write_text(json.dumps({**demo.read_object(kwargs['site_bounds_path']), 'scope_sha256': scope,
+                                    'base_mission_sha256': base_digest}))
+    kwargs = {**kwargs, 'package': base_package, 'plan': plan, 'steps': route.steps, 'base_digest': base_digest,
+              'site_bounds_path': path, 'faults': faults, 'schedule_path': SCHEDULE, 'scope': scope,
+              'mission_first_profile': bounds.RETASK_EVENT_PROFILE_ID}
+    package, survey, calibration = demo.load_assumed_sim(TEMPLATE, **kwargs)
+    evidence, missing = demo.build_live_evidence(
+        package, terrain=terrain, scope_sha256=scope, base_mission_sha256=kwargs['base_digest'],
+        surveyed_bounds=survey, corridor=route,
+    )
+    assert not missing
+    evidence.update(basis='ASSUMED_SIM', assumed_bounds_sha256=calibration['sha256'])
+    package = replace(package, document={**package.document, 'x1_live_evidence': evidence})
+    capability = calibration['mission_first_policy']
+    identity = replace(nominal.readback, session=capability.run_nonce)
+    stamp = replace(nominal.frame, identity=identity)
+    position = replace(nominal.position, frame=stamp, source_us=stamp.hrt_us,
+                       received_us=stamp.received_us)
+    capture = replace(nominal, capability=capability, readback=identity, frame=stamp,
+                      position=position, wind_upper_mps=0, template_bytes=TEMPLATE.read_bytes())
+    if inventory_bounds:
+        kwargs['fixture_site_bounds'] = demo.read_object(path)
+    return (package, profile, route, capture, terrain, calibration), kwargs
+
+
+def test_schedule_and_scope_pins(retask_case, tmp_path):
+    _, kwargs = retask_case
+    kwargs = {k: v for k, v in kwargs.items() if k != 'fixture_site_bounds'}
+    path = tmp_path / 'schedule.json'
+    path.write_bytes(SCHEDULE.read_bytes() + b'\n')
+    with pytest.raises(ValueError, match=demo.CORRIDOR_BINDING_ERROR):
+        demo.load_assumed_sim(TEMPLATE, **{**kwargs, 'schedule_path': path})
+    with pytest.raises(ValueError, match='policy version'):
+        demo.load_assumed_sim(TEMPLATE, **{**kwargs, 'mission_first_profile': bounds.MISSION_FIRST_PROFILE_ID})
+
+
+@pytest.fixture
+def event_boundary(retask_case, request):
+    case, kwargs = retask_case
+    route = case[2]
+    last = route.legs[-1]
+    late, wind, position_age_us = getattr(request, 'param', (0, 0, 0))
+    dn, de = (b - a for a, b in zip(last.start_ne, last.end_ne, strict=True))
+    length = hypot(dn, de)
+    vn, ve = 14 * dn / length, 14 * de / length
+    ne = last.end_ne[0] + late * dn / length, last.end_ne[1] + late * de / length
+    live, frame, request, context = scenario(
+        case, phase='fw', index=len(route.legs) + 1, ne=ne, z=last.cruise_msl,
+        speed=14, wind=wind, error=8, flight_factory=lambda *_: None,
+        position_age_us=position_age_us, position_transform_error=1, position_reference_error=1,
+        altitude_error=2,
+        site_bounds=kwargs.get('fixture_site_bounds'),
+    )
+    north, east, altitude = frame.position_ne_amsl
+    obstacle_sweep = dict(x=north, y=east, z=altitude, vx=vn, vy=ve, vz=0)
+    slot = AirborneRouteSlot()
+    slot.enter_tick(frame.active_motion_index)
+    live.stage_retask = slot.stage
+    live.check_entry(frame.active_motion_index, frame.position_ne_amsl, obstacle_sweep)
+    observed = project_target_found(kwargs['faults'][0].values, observed_ms=9000, now_ms=9000)
+    finding = injected_target_reading(observed)
+    frame = replace(frame, retask_boundary=True, retask_gimbal_ready=True,
+                    retask_finding_ne=live.terrain.local_from_wgs84(*finding.position_wgs84_amsl[:2]),
+                    retask_finding_error_m=finding.error_bound_m,
+                    remaining_energy_wh=92, remaining_time_s=430)
+    request['state'].update(latest_event_id=1,
+                            telemetry={'target': {**observed['target_status'], 'source': 'fault'}},
+                            events=[dict(id=1, type='target_found', t_ms=9000, source='fault')])
+    context.update(task=AUTHORIZED_TASK, route_slot=slot, executor_supported=True)
+    return live, frame, request, finding, context
+
+
+@pytest.mark.parametrize('change', ('iowa_dem', 'wrong_event', 'wrong_track', 'expired'))
+def test_survey_marker_boundary(event_boundary, change):
+    live, frame, request, finding, context = event_boundary
+    request['trigger'] = 'event'
+    if change == 'wrong_event':
+        request['event_id'] = 2
+    if change == 'wrong_track':
+        finding = replace(finding, track_id='track:2')
+    if change == 'expired':
+        frame = replace(frame, t_ms=frame.t_ms + 501)
+    offer = preview_retask(live, frame, request, finding, **context)
+    if change != 'iowa_dem':
+        assert offer is None and context['route_slot'].end is None
+    else:
+        assert offer is not None
+        assert offer.path.j[-1] == 15
+        if os.environ.get('X1_RETASK_VERIFIED_IOWA_BOUNDS'):
+            print('inventory-case', frame.position_ne_amsl, 'r', offer.path.j, 'b', offer.b, 'h', offer.h)
+
+
+
+@pytest.mark.parametrize('event_boundary', [(0, 0, 0), (28, 0, 0), (0, 0, 100_000), (28, 0, 100_000), (0, 0, 500_000), (28, 0, 500_000)], indirect=True)
+def test_position_age_at_runtime_bound(event_boundary):
+    live, frame, request, finding, context = event_boundary
+    request['trigger'] = 'event'
+    offer = preview_retask(live, frame, request, finding, **context)
+    assert offer is not None
+    from multidetect.autonomy.x1_contingency_executor import Decision
+    from multidetect.autonomy.x1_retask_menu import recipe
+
+    public_plan = recipe(SURVEY_RECIPE_ID)
+    plan = validate_mission_plan(public_plan, capabilities=frozenset(live.builder.package.document['capabilities']))
+    decision = Decision('retask', request['request_id'], request['event_id'], frame.mission_id,
+                        frame.revision, '1' * 64, {'plan': public_plan}, plan)
+    proof = offer.build_motion_proof(live, decision, replace(frame, event_id=request['event_id']))
+    print('boundary', frame.position_ne_amsl, 'j', offer.path.j, 'terrain_margin_m', proof.terrain_margin_m,
+          'obstacle_margin_m', proof.obstacle_margin_m, 'min_transition_agl_m', proof.min_transition_agl_m)
+    assert proof.terrain_margin_m >= 0 and proof.obstacle_margin_m > 0
+    assert proof.min_transition_agl_m >= live.builder.profile.transition.minimum_height_m
+
+
+@pytest.mark.parametrize('variant', ['exact', 'missing_look', 'wrong_recipe', 'changed_plan', 'expired_apply', 'insufficient_reserve'])
+def test_tick_parity_and_cas(event_boundary, variant):
+    from scripts.x1_wire_parity import parity_report, scoped_retask_chain
+    from multidetect.autonomy.x1_mission_first import Bounds
+    from multidetect.autonomy.x1_perception_tools import PerceptionSources, ToolRunner
+    from multidetect.autonomy.x1_request_wire import render_x1_request
+    from multidetect.autonomy.x1_retask_menu import recipe
+    from multidetect.sim_teacher.x1_scenario_decision import DecisionTick
+    from test_x1_visible_recovery import ACTIONS, clock
+
+    live, frame, _, finding, context = event_boundary
+    proof = frame.mission_first_inputs.visible_proof
+    b = proof.battery_proof.b if variant == 'insufficient_reserve' else (92, 93)
+    proof = replace(proof, battery_proof=replace(proof.battery_proof, b=b),
+                    capture=replace(proof.capture, clock=clock(
+                        proof.capture.scope, candidates=(*ACTIONS, 'abort-transition', 'gimbal-retarget'))))
+    frame = replace(frame, mission_first_inputs=replace(
+        frame.mission_first_inputs, visible_proof=proof, plan_remaining_s=Bounds(430, 430)))
+    slot = context['route_slot']
+    events, trace = [], []
+    from time import monotonic_ns
+    now = [9000]
+    perception = project_target_found({
+        'track_ref': finding.track_id, 'class': finding.label, 'bearing_deg': finding.bearing_deg,
+        'elevation_deg': finding.elevation_deg, 'position_estimate': {
+            **dict(zip(('lat_deg', 'lon_deg', 'alt_amsl_m'), finding.position_wgs84_amsl, strict=True)),
+            'error_bound_m': finding.error_bound_m,
+        },
+    }, observed_ms=9000, now_ms=9000)
+    events.append(dict(message_type='scenario_observed', fault='target_found', source='fault',
+                       observed_value=perception, receive_monotonic_ns=monotonic_ns()))
+    tools = ('look', 'target_status') if variant != 'missing_look' else ('target_status',)
+
+    def backend(turn):
+        index = turn['perception']['call_index']
+        rid = turn['request_id']
+        rendered = render_x1_request(task=AUTHORIZED_TASK, base_request=turn)
+        trace.append(dict(kind='turn_sent', request_id=rid, call_index=index, request=turn,
+                          body_json=json.dumps({'messages': [{'role': 'user', 'content': rendered.user_content}]})))
+        if index < len(tools):
+            return json.dumps(dict(schema='x1.contingency.tool.v1', tool=tools[index], args={},
+                                   request_id=rid, call_index=index))
+        plan = recipe(0 if variant == 'wrong_recipe' else SURVEY_RECIPE_ID)
+        if variant == 'changed_plan':
+            plan['steps'][0]['params']['radius_m'] = 57
+        return json.dumps(dict(schema='x1.contingency.decision.v1', request_id=rid, event_id=turn['event_id'],
+                               mission_id=turn['state']['mission_id'], revision=1,
+                               action='retask', params={'plan': plan}))
+
+    backend.x1_wire_version = 2
+    backend.x1_task = AUTHORIZED_TASK
+
+    def preview(frame, request):
+        return live.preview_visible_ticket(frame, request, **{
+            k: context[k] for k in ('custom_mode', 'lifecycle', 'route_owner', 'native_available', 'plan_digest')
+        })
+
+    def produce(frame, request, reading, *, offered=None, decision=None, source_only=False):
+        if source_only:
+            assert slot.prepared is None and slot.end is None
+            return offered.build_motion_proof(live, decision, frame)
+        candidate = preview_retask(live, frame, request, reading, offered=offered, **context)
+        if candidate is None or decision is None:
+            return candidate
+        assert slot.stage_scoped(decision.plan, frame.revision, candidate)
+        return candidate.build_motion_proof(live, decision, frame)
+
+    runtime = DecisionTick(
+        live.builder.package, live.builder.profile, backend, None, events.append, run_id='cpu',
+        plan_digest=context['plan_digest'], now_ms=lambda: now[0], replace_remaining=slot.replace_remaining,
+        mission_first_policy=live._visible_capability, mission_first_event=lambda _: True,
+        scoped_retask_task=AUTHORIZED_TASK, visible_wire=True, sitl_transport=True, audit=trace.append,
+        tool_runner=ToolRunner(PerceptionSources(injected_target=lambda: finding),
+                               clock_ms=lambda: now[0], max_calls=2),
+    )
+    try:
+        runtime.tick(frame, events=(('target_found', 'fault'),),
+                     observations=(('target', perception['target_status'], 'fault'),),
+                     step_boundary=True, perception=perception, visible_retask=produce, visible_ticket=preview)
+        assert runtime.future is not None, repr(events[-1])
+        runtime.future.result(timeout=2)
+        assert slot.end is None
+        offer = runtime.pending_retask
+        assert offer is not None
+        parity = parity_report(trace)
+        row, = parity['rows']
+        if os.environ.get('X1_RETASK_VERIFIED_IOWA_BOUNDS') and variant == 'exact':
+            print('same-ticket', json.dumps(next(row['request']['recovery'] for row in trace if row.get('kind') == 'turn_sent'), sort_keys=True),
+                  'parity', row['builder'], row['gate'], row['executor'])
+        expected = None if variant == 'insufficient_reserve' else ['retask', SURVEY_RECIPE_ID]
+        assert row['builder'] == row['gate'] == row['executor'] == expected, row
+        if variant == 'expired_apply':
+            now[0] += 501
+            frame = replace(frame, t_ms=now[0])
+        runtime.tick(frame, step_boundary=True, perception=perception, visible_retask=produce)
+        receipt = runtime.recent_receipts[-1]
+        if variant != 'exact':
+            assert receipt['status'] == 'rejected'
+            assert slot.end is None and runtime.revision == 1
+            expected = {'missing_look': 'retask_candidate_tools_mismatch',
+                        'changed_plan': 'visible_v2_candidate_mismatch', 'wrong_recipe': 'visible_v2_candidate_mismatch',
+                        'expired_apply': 'retask_candidate_stale',
+                        'insufficient_reserve': 'visible_v2_candidate_mismatch'}
+            assert receipt['reason'] == expected[variant]
+            return
+        route = slot.installed_at(offer.boundary)
+        assert receipt['status'] == 'installed'
+        assert route.revision == 2 and route.plan_sha256 == offer.plan_sha256
+        assert route.scoped_suffix_sha256 == offer.suffix_sha256
+        assert scoped_retask_chain(trace, events, parity)['missing_or_invalid'] == 'install_and_readback'
+        # The CPU slot is real. The collector's post-dispatch readback marker is
+        # reproduced here from the installed slot for checking the audit join.
+        events.append(dict(message_type='scenario_visible_pr2d_installed_readback', basis='ASSUMED_SIM',
+                           request_key=offer.key, revision=route.revision,
+                           suffix_sha256=route.scoped_suffix_sha256, active_command=route.steps[0].command.to_dict(),
+                           terminal_home_ne_amsl=offer.terminal_home_ne_amsl,
+                           receive_monotonic_ns=monotonic_ns()))
+        captured = json.loads(json.dumps(events))
+        report = scoped_retask_chain(trace, captured, parity)
+        assert report['confirmed_install'], report
+        assert report['plan_sha256'] == route.plan_sha256
+        captured[-1]['suffix_sha256'] = 'f' * 64
+        assert scoped_retask_chain(trace, captured, parity)['missing_or_invalid'] == 'install_and_readback'
+    finally:
+        runtime.close()

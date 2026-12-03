@@ -197,6 +197,11 @@ def scenario(
     native=True,
     dynamics_sha256=None,
     flight_factory=None,
+    site_bounds=None,
+    position_age_us=0,
+    position_transform_error=0,
+    position_reference_error=0,
+    altitude_error=0.1,
 ):
     package, profile, route, scope, terrain, assumed = c1
     survey = {
@@ -206,17 +211,19 @@ def scenario(
     survey["base_mission_sha256"] = scope.capability.base_mission_sha256
     # The source JSON has integers; the runtime package normalizes coverage to float.
     survey["obstacle_coverage"] = [int(v) for v in survey["obstacle_coverage"]]
+    if site_bounds is not None:
+        survey = site_bounds
     assert canonical_sha256(survey) == scope.capability.site_bounds_sha256
     z = 400 if z is None else z
     point = (*ne, z)
     pos = replace(
         scope.position,
         fix_ne_m=ne,
-        source_us=scope.frame.hrt_us,
-        received_us=scope.frame.received_us,
+        source_us=scope.frame.hrt_us - position_age_us,
+        received_us=scope.frame.received_us - position_age_us,
         fix_and_sync_bound_m=error,
-        transform_bound_m=0,
-        reference_bound_m=0,
+        transform_bound_m=position_transform_error,
+        reference_bound_m=position_reference_error,
     )
     scope = replace(scope, wind_upper_mps=wind, position=pos)
     plan = "a" * 64  # models the final compiled package/plan hash, not the base package hash
@@ -233,7 +240,7 @@ def scenario(
         "e" * 64,
         (mode >> 16 & 0xFF, mode >> 24 & 0xFF),
         point,
-        0.1,
+        altitude_error,
         speed,
         installed_suffix_sha256=remaining,
         confirmed_step_id=suffix[0].source_step_id,
@@ -284,7 +291,7 @@ def scenario(
         now_ns=int(scope.frame.frame_id),
         boot_ms=2000,
         point=point,
-        global_boot_ms=2000,
+        global_boot_ms=pos.source_us // 1000,
         index=index,
     )
     frame = MissionFirstFrame(
