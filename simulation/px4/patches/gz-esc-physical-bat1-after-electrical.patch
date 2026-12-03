@@ -1,0 +1,143 @@
+diff --git a/ROMFS/px4fmu_common/init.d-posix/rcS b/ROMFS/px4fmu_common/init.d-posix/rcS
+index 3eabbdc..4255f71 100644
+--- a/ROMFS/px4fmu_common/init.d-posix/rcS
++++ b/ROMFS/px4fmu_common/init.d-posix/rcS
+@@ -269,13 +269,8 @@ then
+ 	failure_injection_manager start
+ fi
+ 
+-if param greater SIM_BAT_DRAIN 0
+-then
+-	battery_simulator start
+-fi
+-
+-# X1 SITL electrical shadow pack: ESC V/I/P from the gz_bridge electrical model integrate into BAT2.
+-if param compare -s BAT2_SOURCE 2
++# Dedicated X1 SITL BAT1 image: no battery_simulator publisher.
++if param compare -s BAT1_SOURCE 2 && param compare -s SIM_BAT_DRAIN 0
+ then
+ 	px4-esc_battery start
+ fi
+diff --git a/src/lib/battery/battery.cpp b/src/lib/battery/battery.cpp
+index 6dc31c2..47ed0d2 100644
+--- a/src/lib/battery/battery.cpp
++++ b/src/lib/battery/battery.cpp
+@@ -48,10 +48,12 @@
+ using namespace time_literals;
+ using namespace matrix;
+ 
+-Battery::Battery(int index, ModuleParams *parent, const int sample_interval_us, const uint8_t source) :
++Battery::Battery(int index, ModuleParams *parent, const int sample_interval_us, const uint8_t source,
++		 const bool coulomb_only_full_at_boot) :
+ 	ModuleParams(parent),
+ 	_index(index < 1 || index > 9 ? 1 : index),
+-	_source(source)
++	_source(source),
++	_coulomb_only_full_at_boot(coulomb_only_full_at_boot)
+ {
+ 	const float expected_filter_dt = static_cast<float>(sample_interval_us) * 1e-6f;
+ 	_current_average_filter_a.setParameters(expected_filter_dt, 50.f);
+@@ -336,6 +338,14 @@ void Battery::resetInternalResistanceEstimation(const float voltage_v, const flo
+ 
+ void Battery::estimateStateOfCharge()
+ {
++	// Explicit full-pack model for the dedicated X1 SITL ESC battery only.
++	// The same accumulated charge is published as discharged_mah.
++	if (_coulomb_only_full_at_boot) {
++		_state_of_charge = _capacity_mah > 0.f && _params.n_cells > 0
++				   ? math::constrain(1.f - _discharged_mah / _capacity_mah, 0.f, 1.f) : -1.f;
++		return;
++	}
++
+ 	// choose which quantity we're using for final reporting
+ 	// without a cell count the starting charge is unknown, so coulomb counting can't help
+ 	if ((_capacity_mah > 0.f) && _battery_initialized && (_params.n_cells > 0)) {
+diff --git a/src/lib/battery/battery.h b/src/lib/battery/battery.h
+index e286b23..9c8c6f6 100644
+--- a/src/lib/battery/battery.h
++++ b/src/lib/battery/battery.h
+@@ -70,7 +70,8 @@
+ class Battery : public ModuleParams
+ {
+ public:
+-	Battery(int index, ModuleParams *parent, const int sample_interval_us, const uint8_t source);
++	Battery(int index, ModuleParams *parent, const int sample_interval_us, const uint8_t source,
++		bool coulomb_only_full_at_boot = false);
+ 	~Battery() = default;
+ 
+ 	/**
+@@ -186,6 +187,7 @@ private:
+ 
+ 	bool _connected{false};
+ 	const uint8_t _source;
++	const bool _coulomb_only_full_at_boot;
+ 	uint8_t _priority{0};
+ 	bool _battery_initialized{false};
+ 	float _voltage_v{0.f};
+diff --git a/src/modules/esc_battery/EscBattery.cpp b/src/modules/esc_battery/EscBattery.cpp
+index 71ae41c..43a21e5 100644
+--- a/src/modules/esc_battery/EscBattery.cpp
++++ b/src/modules/esc_battery/EscBattery.cpp
+@@ -42,7 +42,7 @@ ModuleBase::Descriptor EscBattery::desc{task_spawn, custom_command, print_usage}
+ EscBattery::EscBattery() :
+ 	ModuleParams(nullptr),
+ 	WorkItem(MODULE_NAME, px4::wq_configurations::lp_default),
+-	_battery(2, this, ESC_BATTERY_INTERVAL_US, battery_status_s::SOURCE_ESCS) /* X1 SITL: shadow pack BAT2, BAT1 keeps the simulator */
++	_battery(1, this, ESC_BATTERY_INTERVAL_US, battery_status_s::SOURCE_ESCS, true) // X1 SITL: full at fresh boot
+ {
+ }
+ 
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
+index dcddc7c..56a80af 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
+@@ -45,7 +45,7 @@ static constexpr float kRmOhm = 0.150f;
+ static constexpr float kI0A = 1.0f;
+ static constexpr float kEscEfficiency = 0.90f;
+ static constexpr float kPackInternalResistanceOhm = 0.060f;
+-static constexpr float kFallbackSupplyV = 14.8f;
++static constexpr float kOpenCircuitSupplyV = 16.8f; // fixed OCV model for this SITL image
+ static constexpr float kMinSupplyV = 7.2f;
+ }
+ 
+@@ -142,15 +142,10 @@ void GZMixingInterfaceESC::motorSpeedCallback(const gz::msgs::Actuators &actuato
+ 	int limited_escs = math::min(actuators.velocity_size(), (int)esc_status_s::CONNECTED_ESC_MAX);
+ 	esc_status.esc_count = limited_escs;
+ 
+-	// X1 SITL electrical model: supply voltage from the simulated pack minus the sag of the previous cycle.
+-	battery_status_s supply{};
+-	float supply_v = x1_elec::kFallbackSupplyV;
+-
+-	if (_x1_supply_sub.copy(&supply) && supply.connected && supply.voltage_v > x1_elec::kMinSupplyV) {
+-		supply_v = supply.voltage_v;
+-	}
+-
+-	supply_v = math::max(supply_v - _x1_last_total_current_a * x1_elec::kPackInternalResistanceOhm, x1_elec::kMinSupplyV);
++	// Apply sag once from OCV; do not feed last cycle's loaded BAT1 voltage back as OCV.
++	const float supply_v = math::max(x1_elec::kOpenCircuitSupplyV
++					 - _x1_last_total_current_a * x1_elec::kPackInternalResistanceOhm,
++					 x1_elec::kMinSupplyV);
+ 	float total_current_a = 0.f;
+ 	const float kv_si = x1_elec::kKvRpmPerV * 2.f * M_PI_F / 60.f; // rad/s/V
+ 
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
+index 17d886e..71a027e 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
+@@ -40,8 +40,6 @@
+ #include <gz/transport.hh>
+ 
+ #include <uORB/PublicationMulti.hpp>
+-#include <uORB/Subscription.hpp>
+-#include <uORB/topics/battery_status.h>
+ #include <uORB/topics/esc_status.h>
+ 
+ 
+@@ -91,7 +89,6 @@ private:
+ 	gz::transport::Node::Publisher _actuators_pub;
+ 
+ 	uORB::Publication<esc_status_s> _esc_status_pub{ORB_ID(esc_status)};
+-	uORB::Subscription _x1_supply_sub{ORB_ID(battery_status), 0}; // X1 SITL electrical model supply voltage
+ 	float _x1_last_total_current_a{0.f};
+ 	failure_injection::Config _failure_config;
+ 

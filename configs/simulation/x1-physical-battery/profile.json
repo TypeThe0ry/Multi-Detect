@@ -1,0 +1,43 @@
+{
+  "schema": "x1.physical_battery.cpu_profile.v1",
+  "battery": {
+    "uorb_id": 1,
+    "mavlink_id": 0,
+    "initial_soc_pct": 100,
+    "capacity_mah": 6600,
+    "legacy_capacity_basis_v": "14.4",
+    "legacy_error_pct": 54,
+    "mission_energy_budget_wh": "97.68",
+    "projected_used_upper_v": "16.8",
+    "counter_error_wh": "95.04"
+  },
+  "routes": {
+    "inside": {"continue_lo_wh": "57.9", "wire_rtl_hi_wh": "28.5"},
+    "short": {"continue_lo_wh": "57.3", "wire_rtl_hi_wh": "30.1"}
+  },
+  "rtl": {
+    "motion_legs_seconds_watts": [[22, 1329], [67, 1249]],
+    "motion_reserve_wh": "19.536",
+    "wire_reserve_wh": "19.6",
+    "minimum_margin_wh": "2.5"
+  },
+  "px4": {
+    "revision": "53afcc82b2a51a90424ff7e2c35583e491587eb5",
+    "historical_electrical_patch_sha256": "e22a3f2be85359b527f8e479389badcfa3b1c0e06ac2563b6cb171a7d917e18b",
+    "params": {
+      "BAT1_SOURCE": 2,
+      "BAT1_N_CELLS": 4,
+      "BAT1_CAPACITY": 6600,
+      "BAT1_V_CHARGED": "4.2",
+      "BAT1_V_EMPTY": "3.6",
+      "BAT1_I_OVERWRITE": 0,
+      "BAT2_SOURCE": -1,
+      "SIM_BAT_DRAIN": 0,
+      "RTL_RETURN_ALT": 60,
+      "RTL_DESCEND_ALT": 73,
+      "RTL_TYPE": 0,
+      "RTL_CONE_ANG": 0,
+      "RTL_LAND_DELAY": 0
+    }
+  }
+}
