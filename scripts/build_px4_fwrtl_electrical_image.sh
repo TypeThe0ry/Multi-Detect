@@ -5,7 +5,7 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 commit=53afcc82b2a51a90424ff7e2c35583e491587eb5
 base=multidetect/px4-sitl-gazebo:gz-rendering-830-r1-gimbal-horizon4
 base_id=sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d
-tag=multidetect/px4-sitl-gazebo:fwrtl-53afcc82-elec-r1
+tag=multidetect/px4-sitl-gazebo:fwrtl-53afcc82-elec-r2
 source_root=${PX4_SOURCE_ROOT:-/root/localds/px4up/px4-main}
 microcdr=${PX4_MICROCDR_ROOT:-/data/scratch/px4-microcdr-pin-20261110.git}
 micro_commit=3d1b17703c7cf4f22def2910bc845bdb5152d7b5
@@ -33,7 +33,7 @@ elec_patch=simulation/px4/patches/gz-esc-electrical-53afcc82.patch
     cd "$repo"
     sha256sum -c <<'HASHES'
 6c0f227b7ff3b8baee39b80c1b51e83d12194c03ba317b4bd8845f266537d0c6  simulation/px4/patches/gz-gimbal-horizon-53afcc82.patch
-21f9f090aa9add738f22f12c46987aa76b2d335027431f27559bb42ad2112e9b  simulation/px4/patches/gz-esc-electrical-53afcc82.patch
+e22a3f2be85359b527f8e479389badcfa3b1c0e06ac2563b6cb171a7d917e18b  simulation/px4/patches/gz-esc-electrical-53afcc82.patch
 59f2184211f715b0988659033023ba58fbf82fd408bea989148da2e05fcbef8b  simulation/px4/airframes-main-elec/4050_gz_delta_tailsitter
 9513c93058361708da3ba156c9501d6bd42536576f76cf4682aa911de87a243f  simulation/px4/airframes-main-elec/4051_gz_delta_tailsitter_gimbal
 HASHES
