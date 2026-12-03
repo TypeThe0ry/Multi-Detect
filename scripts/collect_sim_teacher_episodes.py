@@ -5307,6 +5307,17 @@ def _horizon_preflight_intervals(
     return intervals
 
 
+def _x1_scenario_message_intervals(
+    mavlink_module: Any, *, mc_battery: bool,
+) -> tuple[tuple[int, int], ...]:
+    # The sealed MC battery producer joins to an earlier pose tick. Keep more
+    # wire observations inside its existing freshness window.
+    return (
+        (mavlink_module.MAVLINK_MSG_ID_BATTERY_STATUS, 100_000 if mc_battery else 200_000),
+        (mavlink_module.MAVLINK_MSG_ID_WIND_COV, 200_000),
+    )
+
+
 def _execute_managed_gimbal_action(
     action: ActionPrimitive, *, session: Any, profile: Any, reader: Any,
     check: Any, yaw_correction_deg: float = 0.0, timeout_s: float = 15.0,
@@ -7544,11 +7555,14 @@ def run_episode(
             recorder.meta["sim_only_parameters"] = sim_parameters
             if x1_scenario is not None:
                 x1_scenario.prepare()
-                for name in ("BATTERY_STATUS", "WIND_COV"):
+                mc_battery = getattr(x1_scenario.motion_evidence, "mc_battery", False)
+                for message_id, interval_us in _x1_scenario_message_intervals(
+                    mavutil.mavlink, mc_battery=mc_battery,
+                ):
                     telemetry_connection.mav.command_long_send(
                         telemetry_connection.target_system, telemetry_connection.target_component,
                         mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
-                        getattr(mavutil.mavlink, f"MAVLINK_MSG_ID_{name}"), 200_000, 0, 0, 0, 0, 0,
+                        message_id, interval_us, 0, 0, 0, 0, 0,
                     )
             recorder.meta["gcs_identity"] = {
                 "source_system": GCS_SOURCE_SYSTEM,

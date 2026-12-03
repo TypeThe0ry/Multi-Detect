@@ -1302,8 +1302,17 @@ class CollectorScenario:
             if getattr(provider, "electrical_bounds", None) is not None:
                 proof = visible.get("visible_proof")
                 diagnostics = {}
+                # Raw voltage can join an older matching BATTERY_STATUS. The
+                # electrical counter consumes SOC from the latest wire row,
+                # which still needs its own admission against the proof frame.
+                electrical_battery = battery
+                if proof is not None:
+                    frame_hrt_us = proof.capture.scope.frame.hrt_us
+                    wire_age_us = frame_hrt_us - stamp * 1000 if type(stamp) is int else -1
+                    if not 0 <= wire_age_us <= age * 1000:
+                        electrical_battery = None
                 reviewed_electrical, electrical = provider.electrical_evidence(
-                    battery, proof, diagnostics=diagnostics)
+                    electrical_battery, proof, diagnostics=diagnostics)
                 if proof is not None and diagnostics:
                     capture = proof.capture
                     visible["visible_proof"] = replace(proof, capture=replace(

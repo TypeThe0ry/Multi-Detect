@@ -37,6 +37,16 @@ def plan_wire(profile):
     return wire
 
 
+def test_same_frame_battery_interval_is_scoped_to_mc():
+    mavlink = SimpleNamespace(MAVLINK_MSG_ID_BATTERY_STATUS=147, MAVLINK_MSG_ID_WIND_COV=231)
+    assert collector._x1_scenario_message_intervals(mavlink, mc_battery=True) == (
+        (147, 100_000), (231, 200_000),
+    )
+    assert collector._x1_scenario_message_intervals(mavlink, mc_battery=False) == (
+        (147, 200_000), (231, 200_000),
+    )
+
+
 def test_bytes_regenerated_and_legacy_unchanged():
     variants = (
         (A.generate_mission_first_mc_battery, A.MC_BATTERY_TEMPLATE,

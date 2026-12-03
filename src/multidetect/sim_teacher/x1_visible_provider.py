@@ -12,6 +12,7 @@ import math
 import re
 import subprocess
 import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from hashlib import file_digest, sha256
@@ -323,7 +324,9 @@ class SitlVisibleProvider:
         ]["value"]
         self.lock, self.stop = Lock(), Event()
         self.identity = self.producer = self.thread = None
-        self.parameters = self.sample = self.reset_state = self.watchdog = None
+        self.parameters = self.reset_state = self.watchdog = None
+        self._battery_samples = deque(maxlen=8)
+        self._battery_generation_started_ns = 0
         self.guards = None
         self.generation = 0
         self._last_wire = None
@@ -461,7 +464,8 @@ class SitlVisibleProvider:
             return
         with self.lock:
             self.generation += 1
-            self.parameters = self.sample = None
+            self.parameters = None
+            self._battery_samples.clear()
             self._invalidate_truth("mc_truth_scope_mismatch")
         yield
         try:
@@ -470,6 +474,7 @@ class SitlVisibleProvider:
         except _READ_ERRORS:
             return
         with self.lock:
+            self._battery_generation_started_ns = time.monotonic_ns()
             self.parameters = parameters
 
     def _poll_electrical(self, docker, container_id):
@@ -536,6 +541,8 @@ printf '\nX1-VEHICLE-AFTER\n'
                 stamp = visible_proof.capture.scope.frame
                 battery = visible_proof.battery_proof
                 raw = visible_proof.capture.raw_battery
+                if raw is not None and battery.b is not None and row is None:
+                    reason = "same_frame_wire_soc_missing"
                 if (stamp.identity == self.identity and params is not None
                         and stamp.parameter_generation == stamp.fault_generation == params.generation
                         and stamp.parameter_sha256 == params.parameter_sha256
@@ -863,13 +870,13 @@ printf '\nX1-VEHICLE-AFTER\n'
         with self.lock:
             if self.parameters is not params:
                 return
-            prior = self.sample
+            prior = self._battery_samples[-1] if self._battery_samples else None
             if prior is not None and hrt < prior[0]:
                 self._bad_pack = True
             if prior is None or hrt > prior[0]:
                 # The first sample after an edge can still describe the previous
                 # generation. Do not certify until we observe a later integration.
-                self.sample = (hrt, before, after, voltage, None if prior is None else prior[0])
+                self._battery_samples.append((hrt, before, after, voltage, prior is not None))
 
     def close(self):
         self.stop.set()
@@ -883,8 +890,10 @@ printf '\nX1-VEHICLE-AFTER\n'
     def __call__(self, *, state, now_ns, boot_ms, point, index):
         if self.producer is None:
             return None
+        diagnose = self._truth_diagnostics and self.mc_battery
+        battery_join = {} if diagnose else None
         with self.lock:
-            params, sample, resets = self.parameters, self.sample, self.reset_state
+            params, resets = self.parameters, self.reset_state
             if params is None:
                 return None
             # The streams interleave; a current global fix can be newer than
@@ -906,13 +915,12 @@ printf '\nX1-VEHICLE-AFTER\n'
                 params.generation,
             )
             hb, _ = _mav(state, "HEARTBEAT", self.peer, now_ns, max_age_us=1_500_000)
-            battery = self._battery(state, now_ns, stamp, hb, sample)
+            battery = self._battery(state, now_ns, stamp, hb, diagnostics=battery_join)
             position, path, position_gaps = self._position(state, now_ns, stamp, point, hb, resets)
         gaps = list(position_gaps)
         live_truth = None
         stress = None
         envelope = descent = None
-        diagnose = self._truth_diagnostics and self.mc_battery
         truth_join = {} if diagnose else None
         phase_inputs = {} if diagnose else None
         if self.mc_battery and path is not None:
@@ -1024,7 +1032,7 @@ printf '\nX1-VEHICLE-AFTER\n'
             diagnostics = {"position_truth_poll": {"thread": self._truth_thread_state(),
                                                    "join": truth_join,
                                                    "gap": next((r for g, r in gaps if g == "position_truth"), None)},
-                           "mc_phase_inputs": phase_inputs}
+                           "mc_phase_inputs": phase_inputs, "battery_join": battery_join}
         flight = None
         if self._propulsion_sample is not None:
             if airborne_mc and armed:
@@ -1037,7 +1045,14 @@ printf '\nX1-VEHICLE-AFTER\n'
                                        live_truth.manifest if live_truth is not None else None),
                                    mc_stress_manifest=stress, diagnostics=diagnostics), self.producer
 
-    def _battery(self, state, now_ns, stamp, hb, sample):
+    def _battery(self, state, now_ns, stamp, hb, *, diagnostics=None):
+        if diagnostics is not None:
+            diagnostics.update(
+                frame_hrt_us=stamp.hrt_us,
+                raw_cache_count=len(self._battery_samples),
+                latest_wire_vehicle_ms=state.received_vehicle_ms.get("BATTERY_STATUS"),
+                latest_wire_receive_ns=state.received_monotonic_ns.get("BATTERY_STATUS"),
+            )
         mode = hb.get("base_mode") if hb else None
         armed = type(mode) is int and bool(mode & 128)
         if hb is not None and not armed and self._armed_once:
@@ -1065,17 +1080,30 @@ printf '\nX1-VEHICLE-AFTER\n'
             self._bad_pack
             or counts != (0, -1)
             or row.get("current_battery") != -1
-            or sample is None
         ):
             return None
-        hrt, before, after, volts, previous_hrt = sample
+        # The worker may commit a publication newer than the captured pose.
+        # Use the latest poll that had completed and was published by this frame.
+        sample = next((item for item in reversed(self._battery_samples)
+                       if item[0] <= stamp.hrt_us and item[2] <= now_ns), None)
+        if sample is None:
+            return None
+        hrt, before, after, volts, generation_confirmed = sample
+        if diagnostics is not None:
+            diagnostics.update(
+                raw_source_us=hrt, raw_read_started_ns=before, raw_read_finished_ns=after,
+                raw_generation_confirmed=generation_confirmed,
+            )
         if (
-            previous_hrt is None
-            or after > now_ns
+            not generation_confirmed
             or stamp.age(source_us=hrt, received_us=before // 1000, timebase=stamp.timebase) is None
         ):
             return None
         wire_ms = state.received_vehicle_ms.get("BATTERY_STATUS")
+        if type(wire_ms) is int and wire_ms * 1000 > stamp.hrt_us and self.mc_battery:
+            wire_ms = self._prior_battery_wire_ms(state, stamp, now_ns, row)
+        if diagnostics is not None:
+            diagnostics["selected_wire_vehicle_ms"] = wire_ms
         if type(wire_ms) is not int or not 0 <= stamp.hrt_us - wire_ms * 1000 <= MAX_AGE_US:
             return None
         pack = row.get("voltages")
@@ -1116,6 +1144,29 @@ printf '\nX1-VEHICLE-AFTER\n'
             False,
             True,
         )
+
+    def _prior_battery_wire_ms(self, state, stamp, now_ns, latest):
+        # BATTERY_STATUS has no PX4 source time. A newer packet's receive clock
+        # can lead the pose because it was stamped by another MAVLink stream.
+        # Require an older packet with its original clocks and uninterrupted
+        # agreement on every field used for the raw-voltage proof.
+        fields = ("id", "voltages", "current_consumed", "energy_consumed",
+                  "current_battery", "charge_state", "fault_bitmask")
+        if not state.battery_history or state.battery_history[-1] != (
+            state.get("BATTERY_STATUS"), state.received_monotonic_ns["BATTERY_STATUS"],
+            state.received_vehicle_ms["BATTERY_STATUS"],
+        ):
+            return None
+        for message, ns, boot_ms in reversed(state.battery_history[:-1]):
+            row = MavlinkReader._mapping(message)
+            if ((row.get("_source_system"), row.get("_source_component")) != self.peer
+                    or any(row.get(key) != latest.get(key) for key in fields)
+                    or type(boot_ms) is not int or ns < self._battery_generation_started_ns
+                    or not 0 <= now_ns - ns <= MAX_AGE_US * 1000):
+                break
+            if 0 <= stamp.hrt_us - boot_ms * 1000 <= MAX_AGE_US:
+                return boot_ms
+        return None
 
     def _position(self, state, now_ns, stamp, point, hb, resets):
         fix, fix_us = _mav(state, "GPS_RAW_INT", self.peer, now_ns)
