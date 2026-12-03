@@ -9,7 +9,7 @@ index 3f89f3e7..c46199fa 100644
 +# X1 SITL electrical shadow pack: ESC V/I/P from the gz_bridge electrical model integrate into BAT2.
 +if param compare -s BAT2_SOURCE 2
 +then
-+	esc_battery start
++	px4-esc_battery start
 +fi
 +
  system_power_simulator start
