@@ -12,18 +12,26 @@ MC_BATTERY_PROFILE_ID = "x1-mission-first-mc-battery-v1"
 FL17_CPU_DECISION_MS = 15_000
 MC_LONG_RETURN_CASE = "mc-battery-drop-return-long-57"
 MC_LONG_RETURN_PROFILE = "x1-mission-first-mc-battery-return-long-v1"
+MC_SHORT_RETURN_CASE = "mc-battery-drop-return-short-57"
+MC_SHORT_RETURN_PROFILE = "x1-mission-first-mc-battery-return-short-v1"
+MC_RETURN_57_CASES = (MC_LONG_RETURN_CASE, MC_SHORT_RETURN_CASE)
+MC_RETURN_57_PROFILES = frozenset((MC_LONG_RETURN_PROFILE, MC_SHORT_RETURN_PROFILE))
+MC_SHORT_RETURN_ALTITUDE_AGL_M = 70.0
+MC_SHORT_RETURN_TRANSIT_AMSL_M = 388.23
 # The historical case/profile identifiers remain stable across floor changes.
 _MC_BATTERY_VARIANTS = (("return-40", 76), ("low-10", 10),
                         ("return-40-near", 76), ("return-40-far", 76))
 MC_BATTERY_CASE_PROFILES = MappingProxyType({
     "mc-battery-drop": MC_BATTERY_PROFILE_ID,
     MC_LONG_RETURN_CASE: MC_LONG_RETURN_PROFILE,
+    MC_SHORT_RETURN_CASE: MC_SHORT_RETURN_PROFILE,
     **{f"mc-battery-drop-{name}": f"x1-mission-first-mc-battery-{name}-v1"
        for name, _ in _MC_BATTERY_VARIANTS},
 })
 MC_BATTERY_FAULT_PCT = MappingProxyType({
     MC_BATTERY_PROFILE_ID: 17,
     MC_LONG_RETURN_PROFILE: 57,
+    MC_SHORT_RETURN_PROFILE: 57,
     **{MC_BATTERY_CASE_PROFILES[f"mc-battery-drop-{name}"]: pct
        for name, pct in _MC_BATTERY_VARIANTS},
 })

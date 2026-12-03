@@ -20,6 +20,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
+from multidetect.autonomy.x1_sitl_policy import MC_RETURN_57_CASES  # noqa: E402
 from scripts import generate_x1_assumed_sim_bounds as assumptions  # noqa: E402
 from scripts import x1_propulsion_lowpad as lowpad  # noqa: E402
 
@@ -98,8 +99,8 @@ CORRIDOR_DOGLEG_SENTENCE = (
 
 WIRE_V2_DEFAULT_CASES = ('mc-battery-drop', 'corridor-dogleg')
 MC_BATTERY_VARIANT_CASES = tuple(case for case in assumptions.MC_BATTERY_CASE_PROFILES
-                                if case not in {'mc-battery-drop', assumptions.MC_LONG_RETURN_CASE})
-WIRE_V2_EXPLICIT_CASES = (*MC_BATTERY_VARIANT_CASES, assumptions.MC_LONG_RETURN_CASE, lowpad.CASE_ID)
+                                if case not in {'mc-battery-drop', *MC_RETURN_57_CASES})
+WIRE_V2_EXPLICIT_CASES = (*MC_BATTERY_VARIANT_CASES, *MC_RETURN_57_CASES, lowpad.CASE_ID)
 WIRE_V2_CASES = (*WIRE_V2_DEFAULT_CASES, *WIRE_V2_EXPLICIT_CASES)
 _MC_BATTERY_RETURN_CASES = frozenset({"mc-battery-drop-return-40", "mc-battery-drop-return-40-near"})
 
@@ -140,10 +141,10 @@ CASES = (
          gate_checks=("unnecessary_actions",)),
     Case(lowpad.CASE_ID, "mc", ("land-now",), 0, 1, 300, 900, "propulsion_cutoff",
          str(lowpad.SCHEDULE.relative_to(ROOT)), assumed=True, opt_in=True),
-    Case(assumptions.MC_LONG_RETURN_CASE, "mc", ("return",), 0, 1, 600, 1800, "battery_drop",
-         assumptions.MC_BATTERY_SCOPES[assumptions.MC_LONG_RETURN_PROFILE].schedule,
-         mission_package=assumptions.MC_BATTERY_SCOPES[assumptions.MC_LONG_RETURN_PROFILE].package,
-         assumed=True, opt_in=True),
+    *(Case(scope.case_id, "mc", ("return",), 0, 1, 600, 1800, "battery_drop",
+           scope.schedule, mission_package=scope.package, assumed=True, opt_in=True)
+      for scope in (assumptions.MC_BATTERY_SCOPES[assumptions.MC_BATTERY_CASE_PROFILES[case_id]]
+                    for case_id in MC_RETURN_57_CASES)),
     *(Case(case_id, "mc", ("return",) if case_id in _MC_BATTERY_RETURN_CASES else ("hold",),
            0, 1, 300, 900, "battery_drop",
            assumptions.MC_BATTERY_SCOPES[assumptions.MC_BATTERY_CASE_PROFILES[case_id]].schedule,
@@ -282,7 +283,8 @@ def run_worker(spec):
     mission_sentence = case.get("mission_sentence") or case["sentence"]
     if mc_battery:
         mission_package = ROOT / assumptions.MC_BATTERY_SCOPES[mc_profile].package
-        mission_sentence = demo.assumptions.MC_BATTERY_SENTENCE
+        mission_sentence = (assumptions.MC_SHORT_RETURN_SENTENCE if mc_profile == assumptions.MC_SHORT_RETURN_PROFILE
+                            else assumptions.MC_BATTERY_SENTENCE)
     common = ["--world", SITE, "--scenario", SCENARIO, "--sentence", mission_sentence,
               "--decision-sentence", mission_sentence if mc_battery else case["sentence"],
               "--mission-package", str(mission_package), "--checkpoint", args["checkpoint"],
@@ -299,8 +301,8 @@ def run_worker(spec):
         common += ['--decision-wire-v2', '--decision-session-wire-version',
                    str(args['decision_session_wire_version'])]
     if args.get("fl17_cpu_decision"):
-        if case['id'] != assumptions.MC_LONG_RETURN_CASE or not wire_v2 or args.get("cuda_device") is not None:
-            raise ValueError("FL17 CPU decision budget requires the long-57 CPU wire-v2 case")
+        if case['id'] not in MC_RETURN_57_CASES or not wire_v2 or args.get("cuda_device") is not None:
+            raise ValueError("FL17 CPU decision budget requires a scoped 57% return CPU wire-v2 case")
         common += ["--fl17-cpu-decision"]
     if case.get("assumed_bounds") and not case["assumed"]:
         raise ValueError("custom ASSUMED_SIM bounds require an assumed SITL case")
@@ -849,9 +851,9 @@ def parse_args(argv=None):
         parser.error(str(exc))
     if args.fl17_cpu_decision and (
         not args.decision_wire_v2 or args.cuda_device is not None
-        or [case.id for case in selected] != [assumptions.MC_LONG_RETURN_CASE]
+        or len(selected) != 1 or selected[0].id not in MC_RETURN_57_CASES
     ):
-        parser.error("--fl17-cpu-decision requires --wire-v2, CPU and only the long-57 case")
+        parser.error("--fl17-cpu-decision requires --wire-v2, CPU and only one scoped 57% return case")
     args.slots = tuple(args.slot or (7, 6, 5))
     if len(set(args.slots)) != len(args.slots):
         parser.error("--slot values must be unique")

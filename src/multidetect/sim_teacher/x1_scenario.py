@@ -744,14 +744,14 @@ class CollectorScenario:
         self.target_peer = (connection.target_system, PX4_AUTOPILOT_COMPONENT_ID if component == 0 else component)
         self.markers = deque()
         wind = wind_baseline(world) if any(f.kind == "wind_step" for f in self.faults) else None
-        from multidetect.autonomy.x1_sitl_policy import MC_LONG_RETURN_PROFILE
+        from multidetect.autonomy.x1_sitl_policy import MC_RETURN_57_PROFILES
 
         capability = getattr(self.motion_evidence, "_visible_capability", None)
         self.transport = SitlScenarioTransport.in_container(
             docker, container, wind=wind, battery_sample=self.battery_pct,
             clearance=lambda: self.clearance(self.step, self.reader.state.get("LOCAL_POSITION_NED")),
             link_lock=self.heartbeat_lock, recovery_exempt=self._recovery_exempt,
-            battery_cut_until_boot_exit=getattr(capability, "profile_id", None) == MC_LONG_RETURN_PROFILE,
+            battery_cut_until_boot_exit=getattr(capability, "profile_id", None) in MC_RETURN_57_PROFILES,
         )
         if self.make_decision is not None:
             from .x1_native_handoff import reader_ack_waiter

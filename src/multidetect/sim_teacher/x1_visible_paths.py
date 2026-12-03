@@ -12,7 +12,7 @@ from multidetect.autonomy.x1_mission import MC_RETURN_SPEED_MPS
 from multidetect.autonomy.x1_mission_first import Clearance, Quality, _terrain
 from multidetect.autonomy.x1_motion_proof import LandingPad, SweptLeg
 from multidetect.autonomy.x1_sitl_policy import (
-    MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID, MC_LONG_RETURN_PROFILE,
+    MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID, MC_RETURN_57_PROFILES,
 )
 from multidetect.autonomy.x1_visible_battery import _scalar
 from multidetect.autonomy.x1_visible_calibration import BASIS, _digest
@@ -356,7 +356,7 @@ def _mc_continue_sweep(live, decision, frame, scope, readback, constants, nomina
     suffix_vmax = vmax
     command_speed = MC_RETURN_SPEED_MPS
     speed_certificate = None
-    if scope.capability.profile_id == MC_LONG_RETURN_PROFILE:
+    if scope.capability.profile_id in MC_RETURN_57_PROFILES:
         template = strict_json_loads(scope.template_bytes, name="long return bounds")
         limits = template["mc_continue_speed"]["value"]
         native = template["px4_native_parameters"]["value"]
@@ -735,7 +735,7 @@ def ticket_preview(
         # The near-entry scope can use the already checked sample-age expansion
         # for the same-frame pad exclusion. Keep the full fixed distance error
         # for resource estimates and all legacy candidate-set attestations.
-        pad_position_error = (horizontal if scope.capability.profile_id == MC_LONG_RETURN_PROFILE
+        pad_position_error = (horizontal if scope.capability.profile_id in MC_RETURN_57_PROFILES
                               and _digest(readback.position_truth_sha256)
                               else max(horizontal, _scalar(constants.distance_error_m)))
         outside_pad = dist(start[:2], live.pad.point[:2]) > live.pad.radius_m + pad_position_error

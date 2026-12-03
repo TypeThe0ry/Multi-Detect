@@ -559,15 +559,15 @@ class X1ContingencyExecutor:
                  capabilities: frozenset[str] = frozenset(),
                  sitl_transport: bool = False, session_wire_version: int = 1,
                  fl17_cpu_decision: bool = False):
-        from .x1_sitl_policy import MC_LONG_RETURN_PROFILE, matches_package
+        from .x1_sitl_policy import MC_RETURN_57_PROFILES, matches_package
 
         self.visible_wire_enabled = (
             sitl_transport is True and type(session_wire_version) is int and session_wire_version == 2
             and matches_package(getattr(envelope, '_mission_first_policy', None), package)
         )
         if fl17_cpu_decision and (not self.visible_wire_enabled
-                or envelope._mission_first_policy.profile_id != MC_LONG_RETURN_PROFILE):
-            raise ValueError("FL17 CPU decision budget requires the verified long-57 SITL scope")
+                or envelope._mission_first_policy.profile_id not in MC_RETURN_57_PROFILES):
+            raise ValueError("FL17 CPU decision budget requires the verified long-57 SITL scope or short-57 SITL scope")
         self.fl17_cpu_decision = fl17_cpu_decision
         self.mission = mission
         self.vehicle = vehicle

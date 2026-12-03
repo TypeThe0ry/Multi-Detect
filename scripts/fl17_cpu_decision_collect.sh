@@ -10,6 +10,15 @@ llama=/data/scratch/llama-b11998/build-cuda/bin/llama-server
 world=/data/scratch/cx-wc-sampling/.tmp/x1-iowa-world
 inventory=/data/scratch/cx-wc-sampling/.tmp/iowa-native-handoff.9E8AZ39D/bounds/iowa-obstacle-inventory.json
 historical_plan=/data/projects/Multi-Detect-env/mdwt/x1-mf-live2/.tmp/x1-l57a/mc-battery-drop-return-long-57/attempt-01/preflight/result.json
+case_id=${FL17_CASE:-mc-battery-drop-return-long-57}
+case "$case_id" in
+    mc-battery-drop-return-long-57) ;;
+    mc-battery-drop-return-short-57)
+        historical_plan=${FL17_SHORT_PLAN:?set FL17_SHORT_PLAN to the short-57 plan-only result.json}
+        export FL17_ELECTRICAL_BOUNDS=${FL17_ELECTRICAL_BOUNDS:-$source_tree/configs/simulation/x1-sitl-electrical-counter-return-short-57.json}
+        ;;
+    *) echo 'FL17_CASE must be a scoped 57% return case' >&2; exit 2 ;;
+esac
 slot=${FL17_SLOT:-7}
 port=${FL17_PORT:-9993}
 mode=${1:---check}
@@ -21,7 +30,7 @@ export X1_START_GIB=60 X1_STOP_GIB=60
 cd "$source_tree"
 # The suite requires a new directory below its own .tmp. --check never creates it.
 output="$source_tree/.tmp/fl17-return-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-args=(--wire-v2 --fl17-cpu-decision --case mc-battery-drop-return-long-57 --slot "$slot" --port "$port"
+args=(--wire-v2 --fl17-cpu-decision --case "$case_id" --slot "$slot" --port "$port"
       --checkpoint "$checkpoint" --llama-server "$llama" --world-root "$world"
       --site-inventory "$inventory" --retries 0 --output "$output")
 "$python_bin" - "$historical_plan" "$inventory" "${args[@]}" <<'PY'
@@ -38,13 +47,24 @@ if free <= 60 * 2**30:
     raise SystemExit(f'/data free {free / 2**30:.2f} GiB; requires >60 GiB')
 parsed, cases = parse_args(sys.argv[3:])
 plan, inventory = (json.loads(Path(p).read_bytes()) for p in sys.argv[1:3])
-bind_plan(plan, inventory)
+binding = bind_plan(plan, inventory)
 import os
-from scripts.generate_x1_assumed_sim_bounds import load_electrical_counter_bounds
+from scripts import generate_x1_assumed_sim_bounds as assumptions
+from scripts.run_x1_autonomy_demo import verified_assumed_mc_battery
 from multidetect.sim_teacher.x1_sitl_electrical_counter import ENV
 
+profile = assumptions.MC_BATTERY_CASE_PROFILES[cases[0].id]
+if profile == assumptions.MC_SHORT_RETURN_PROFILE:
+    scope = assumptions.MC_BATTERY_SCOPES[profile]
+    verified_assumed_mc_battery(Path(scope.template), mission_first_profile=profile)
+    if (plan["contingency_scenario"].get("mission_first_profile") != profile
+            or binding["scope_sha256"] != scope.motion_sha256
+            or binding["base_mission_sha256"] != scope.base_sha256):
+        raise SystemExit("short-57 preflight plan does not match the pinned scope")
 if counter_path := os.environ.get(ENV):
-    counter = load_electrical_counter_bounds(Path(counter_path))
+    counter = assumptions.load_electrical_counter_bounds(Path(counter_path), profile_id=profile)
+    if profile == assumptions.MC_SHORT_RETURN_PROFILE and counter.review_sha256 is not None:
+        raise SystemExit("short-57 collection requires a shadow companion")
     print(f'electrical_counter={"reviewed" if counter.review_sha256 else "shadow"} sha256={counter.sha256}')
 print(f'preflight=pass case={cases[0].id} slot={parsed.slots[0]} wire={parsed.decision_session_wire_version} '
       f'retries={parsed.retries} planner=cpu timing={parsed.fl17_cpu_decision} data_free_gib={free / 2**30:.2f} inventory_bind=pass')
