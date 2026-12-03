@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 
 from multidetect.autonomy.serialization import canonical_sha256
@@ -192,6 +192,7 @@ class LiveTruthSample:
     oldest_host_us: int
     frame_binding: tuple
     px4_pid: str | None
+    stream_number: int | None = None
 
     @classmethod
     def read(cls, text, begin_us, end_us, binding, *, px4_pid=None, require_header=True):
@@ -204,6 +205,15 @@ class LiveTruthSample:
         if not 0 < oldest_us <= begin_us <= end_us or end_us - oldest_us > MAX_AGE_US:
             raise ValueError("mc_truth_stale")
         return cls(row, sha256(text.encode()).hexdigest(), begin_us, end_us, oldest_us, binding, px4_pid)
+
+    @classmethod
+    def read_stream(cls, text, begin_us, end_us, binding, *, px4_pid, number):
+        clean = _ANSI.sub("", text)
+        headers = [line.strip() for line in clean.splitlines() if line.lstrip().startswith("TOPIC:")]
+        if headers != [f"TOPIC: {TOPIC} instance 0 #{number}"]:
+            raise ValueError("mc_truth_invalid_fields")
+        return replace(cls.read(text, begin_us, end_us, binding, px4_pid=px4_pid, require_header=False),
+                       stream_number=number)
 
 
 def dem_to_wgs84(dem: LocalDemGrid, ne: tuple[float, float]) -> tuple[float, float] | None:
@@ -563,13 +573,15 @@ def live_position_truth(position, path, previous, current, *, dem, seed, diagnos
                                                 ref_lon=dem.origin_longitude_deg,
                                                 ref_alt=dem.origin_elevation_m), SITE_REFERENCE)):
         return None, "mc_truth_scope_mismatch"
-    # A single listener burst assigns all its ordered notifications the same
-    # conservative host interval. Independent bursts may not overlap.
-    same_burst = (previous.host_begin_us, previous.host_end_us) == (
-        current.host_begin_us, current.host_end_us)
-    if ((not same_burst and (
-            not 0 <= current.host_begin_us - previous.host_end_us <= MAX_AGE_US
-            or not 0 < current.host_end_us - previous.host_end_us <= MAX_AGE_US))
+    # Archived bursts share one host interval. A streaming window shares
+    # only the start, so its next numbered notification needs a later commit.
+    streamed = previous.stream_number is not None and current.stream_number is not None
+    same_window = previous.host_begin_us == current.host_begin_us
+    same_burst = (not streamed and same_window and previous.host_end_us == current.host_end_us)
+    if ((streamed and same_window and current.stream_number != previous.stream_number + 1)
+            or (not same_burst and not 0 < current.host_end_us - previous.host_end_us <= MAX_AGE_US)
+            or (not same_burst and not (streamed and same_window)
+                and not 0 <= current.host_begin_us - previous.host_end_us <= MAX_AGE_US)
             or not 0 <= frame.received_us - current.host_end_us
             or frame.received_us - current.oldest_host_us > MAX_AGE_US):
         return None, "mc_truth_stale"
@@ -619,7 +631,8 @@ def live_position_truth(position, path, previous, current, *, dem, seed, diagnos
 def _live_sample_manifest(sample):
     return {"raw_sha256": sample.sha256, "fields": sample.row,
             "host_begin_us": sample.host_begin_us, "received_us": sample.host_end_us,
-            "oldest_host_us": sample.oldest_host_us, "px4_process_identity": sample.px4_pid}
+            "oldest_host_us": sample.oldest_host_us, "px4_process_identity": sample.px4_pid,
+            **({"stream_notification": sample.stream_number} if sample.stream_number is not None else {})}
 
 
 def position_truth_residual(

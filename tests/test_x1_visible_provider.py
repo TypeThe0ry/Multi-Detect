@@ -3,11 +3,13 @@
 
 import json
 import os
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import replace
 from fractions import Fraction
 import subprocess
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +25,7 @@ from multidetect.autonomy.x1_visible_evidence import evidence_from_request, sele
 from multidetect.autonomy.x1_visible_recovery import MCImmediateDescentEnvelope, MCRecoveryEnvelope, quantize
 from multidetect.sim_teacher import x1_visible_provider as adapter
 from multidetect.sim_teacher.streams import MavlinkState
+from multidetect.sim_teacher.x1_position_truth import live_listener_batch
 from scripts import run_x1_autonomy_demo as demo
 from scripts import x1_wire_parity as parity
 
@@ -697,57 +700,59 @@ def test_live_truth_on_off_preserves_control(scene, monkeypatch, fix_lat, expect
     assert stale[4:] == off[4:] and dispatched == []
 
 
-def test_truth_worker_fences_battery_change_and_boot(scene, monkeypatch):
+def _truth_notification(hrt, x, number, boot=b"100:10"):
     from test_x1_truth_probe import flight_sample
 
+    return (flight_sample(hrt, x).replace("#1", f"#{number}").encode().splitlines(keepends=True)
+            + [b"X1-SAMPLE " + boot + b"\n"])
+
+
+def test_truth_worker_fences_battery_change_and_boot(scene, monkeypatch):
     scenario, _, provider, _, params = scene
-    # Only the truth worker gets these reader calls. The first generation is in flight
-    # when the simulated battery write occurs; it cannot seed a new-generation pair.
-    calls = []
     records = []
     provider._truth_record = records.append
-    clock = iter((1400, 1500, 1600, 1780, 1880, 2120, 2220, 2230))
-    monkeypatch.setattr(adapter.time, "monotonic_ns", lambda: next(clock) * 1_000_000)
-    monkeypatch.setattr(provider.stop, "wait", lambda _: None)
-    def burst(hrt, x):
-        return "\n".join(flight_sample(hrt + i * 20_000, x + i * 0.144).replace("#1", f"#{i + 1}")
-                         for i in range(adapter._TRUTH_BURST))
+    clock_us = 10_000_000
+    monkeypatch.setattr(adapter.time, "monotonic_ns", lambda: clock_us * 1000)
+    control = BytesIO()
 
-    def run(argv, **kwargs):
-        calls.append(argv)
-        assert kwargs == {"capture_output": True, "timeout": 4, "check": False}
-        if len(calls) == 1:
-            with scenario.transport.visible_battery_change():
-                params.update(SIM_BAT_DRAIN=1, SIM_BAT_MIN_PCT=17)
-                assert provider.parameters is None
-            return subprocess.CompletedProcess(argv, 0, burst(95_196_000, 118.34430).encode()
-                                               + b"\nX1-PX4-BOOT 100:10\n", b"")
-        if len(calls) == 2:
-            assert provider._truth_samples == ()
-            return subprocess.CompletedProcess(argv, 0, burst(95_536_000, 120.79459).encode()
-                                               + b"\nX1-PX4-BOOT 100:10\n", b"")
-        assert len(provider._truth_samples) == adapter._TRUTH_BURST
-        assert provider._truth_samples[0].frame_binding[1] == 1
-        return subprocess.CompletedProcess(argv, 75, b"\nX1-PX4-BOOT-CHANGED\n", b"")
+    def lines():
+        nonlocal clock_us
+        yield b"X1-READY 100:10\n"
+        with scenario.transport.visible_battery_change():
+            params.update(SIM_BAT_DRAIN=1, SIM_BAT_MIN_PCT=17)
+            assert provider.parameters is None
+        clock_us += 20_000
+        yield from _truth_notification(95_196_000, 118.34430, 1)
+        assert provider._truth_samples == ()
+        yield b"X1-DONE 0\n"
+        yield b"X1-READY 100:10\n"
+        for number in (1, 2):
+            clock_us += 20_000
+            yield from _truth_notification(95_536_000 + (number - 1) * 20_000,
+                                           120.79459 + (number - 1) * 0.144, number)
+        assert len(provider._truth_samples) == 2
+        assert all(row.frame_binding[1] == 1 for row in provider._truth_samples)
+        yield b"X1-DONE 0\n"
+        yield b"X1-READY 101:11\n"
 
-    monkeypatch.setattr(adapter.subprocess, "run", run)
+    @contextmanager
+    def stream(argv):
+        assert argv[:6] == ["fake-docker", "exec", "-i", "fake-container", "/bin/sh", "-c"]
+        assert argv[-6:] == [adapter._PX4 + "-listener", adapter.TOPIC, "-i", "0", "-n",
+                            str(adapter._TRUTH_WINDOW)]
+        yield control, lines()
+
+    monkeypatch.setattr(provider, "_truth_stream", stream)
     provider._poll_truth("fake-docker", "fake-container")
-    assert len(calls) == 3
-    for argv in calls:
-        assert argv[:5] == ["fake-docker", "exec", "fake-container", "/bin/sh", "-c"]
-        assert argv[-6:] == [adapter._PX4 + "-listener", adapter.TOPIC, "-i", "0", "-n", str(adapter._TRUTH_BURST)]
+    assert control.getvalue() == b"X1-LISTEN\n" * 2
     assert provider._truth_samples == () and provider._truth_gap == "mc_truth_boot_changed"
-    start, first, second, third, end = records
+    start, first, second, end = records
     assert start["event"] == "started" and end["event"] == "exited"
     assert first["gap"] == "mc_truth_scope_mismatch" and first["cache_count"] == 0
-    assert second["parsed"] and second["cache_count"] == adapter._TRUTH_BURST and second["elapsed_us"] == 100_000
+    assert second["cache_count"] == 2 and second["elapsed_us"] == 40_000
     assert second["samples"][0]["sample_hrt_us"] == 95_536_000
-    raw = burst(95_536_000, 120.79459).encode()
-    assert second["stdout"] == {"bytes": len(raw), "sha256": sha256(raw).hexdigest(),
-                                 "prefix_hex": raw[:adapter._TRUTH_PREFIX_BYTES].hex()}
-    assert third["exit_code"] == 75 and not third["parsed"] and third["gap"] == "mc_truth_boot_changed"
-    assert end["thread"]["started_us"] == 1_400_000 and end["thread"]["exited_us"] == 2_230_000
-
+    assert second["samples"][0]["received_us"] == second["samples"][0]["cached_us"] == 10_040_000
+    assert second["samples"][0]["publication_to_cache_upper_us"] == 24_001
 
 
 @pytest.mark.parametrize('near,vx', [(True, 0.0), (False, -1.724)])
@@ -974,7 +979,7 @@ def test_phase_caps_scoped_cpu_replay(scene, inputs, latitude, expected_b, expec
     text = '\n'.join(flight_sample(pos.source_us + i * 20_000, pos.fix_ne_m[0] + i * 0.02,
                                    y=pos.fix_ne_m[1], z=318.23 - transit - 0.206, vx=1.0).replace('#1', f'#{i + 3}')
                      for i in range(-2, 2))
-    provider._truth_samples = adapter.live_listener_batch(text, pos.received_us - 100_000,
+    provider._truth_samples = live_listener_batch(text, pos.received_us - 100_000,
                                                           pos.received_us, binding, px4_pid='100', count=4)
     loop.executor = original_executor
     provider.producer = original_producer
@@ -1090,68 +1095,96 @@ def test_real_listener_replay_rejects_old_cache_and_joins_current_cache(scene):
     assert evidence.residual_m < position.fix_and_sync_bound_m
 
 
-def test_truth_poll_pair_is_available_before_ticket(scene, monkeypatch):
+@pytest.mark.parametrize("jitter_ms", [100, 150, 200])
+def test_truth_stream_pair_available_before_ticket_under_jitter(scene, monkeypatch, jitter_ms):
+    """Same 20 ms publisher and ticket, with host delay after the second notification."""
     from test_x1_truth_probe import flight_sample
 
     _, _, provider, _, _ = scene
     provider._mc_bounds_readback = None
     frame, *_ = snapshot(scene)
     capture = frame.mission_first_inputs.visible_proof.capture
-    estimate_us = 77_520_000
-    received_us = capture.scope.frame.received_us
+    estimate_us = 68_036_000
+    frame_us = capture.scope.frame.received_us
     stamp = replace(capture.scope.frame, hrt_us=estimate_us)
     position = replace(capture.scope.position, frame=stamp, source_us=estimate_us,
-                       received_us=received_us - 916, fix_ne_m=(125.9, 0.1))
+                       received_us=frame_us - 916, fix_ne_m=(125.9, 0.1))
     path = replace(capture.path, frame=stamp, source_us=estimate_us,
                    received_us=position.received_us, point_ne_amsl=(*position.fix_ne_m, 403.0))
     params = provider.parameters
     binding = (provider.identity, params.generation, params.parameter_sha256, params.generation)
 
-    def burst(first_us, count):
-        return "\n".join(flight_sample(first_us + i * 20_000, 125.4 + i * 0.144).replace("#1", f"#{i + 1}")
+    def burst(start, count):
+        return "\n".join(flight_sample(start + i * 20_000, 125.4 + i * 0.144).replace("#1", f"#{i + 1}")
                          for i in range(count))
 
-    # Reproduce the archived nearest candidate and its clock rejection.
-    provider._truth_samples = adapter.live_listener_batch(
-        burst(77_428_000, 2), received_us - 227_767, received_us - 68_687,
+    provider._truth_samples = live_listener_batch(
+        burst(67_912_000, 2), frame_us - 209_133, frame_us - 105_478,
         binding, px4_pid="100:10", count=2,
     )
-    old = {}
-    assert provider.mc_bounds_readback(position, path, diagnostics=old) == (None, "mc_position_truth_join_invalid")
-    assert old["candidates"][0]["frame_minus_truth_oldest_us"] == 231_768
-    assert old["candidates"][0]["clock_rejections"] == ["truth_estimate_hrt_delta_exceeded"]
+    archived = {}
+    assert provider.mc_bounds_readback(position, path, diagnostics=archived) == (None, "mc_position_truth_join_invalid")
+    assert archived["candidates"][0]["sample_minus_estimate_us"] == -104_000
+    assert archived["candidates"][0]["clock_rejections"] == ["truth_estimate_hrt_delta_exceeded"]
+    clock_us = frame_us - 100_000
+    observed = []
 
-    # Model a fresh guarded read with a 20 ms publication cadence. The second
-    # notification completes before this frame, while the fourth completes after it.
-    begin_us = received_us - 100_000
-    clock_us = begin_us
+    def at_ticket():
+        diagnostics = {}
+        evidence, reason = provider.mc_bounds_readback(position, path, diagnostics=diagnostics)
+        observed.append((evidence, reason, diagnostics))
 
-    def run(argv, **kwargs):
+    def lines():
         nonlocal clock_us
-        count = int(argv[-1])
-        clock_us = begin_us + 50_000 + (count - 1) * 20_000
+        yield b"X1-READY 100:10\n"
+        clock_us = frame_us - 50_000
+        yield from _truth_notification(67_988_000, 125.4, 1)
+        clock_us = frame_us - 30_000
+        yield from _truth_notification(68_008_000, 125.544, 2)
+        clock_us = frame_us
+        at_ticket()
+        clock_us = frame_us - 30_000 + jitter_ms * 1000
+        yield from _truth_notification(68_028_000, 125.688, 3)
+        yield b"X1-DONE 0\n"
+        # This sample is closer in HRT but its cache commit missed the ticket.
+        at_ticket()
         provider.stop.set()
-        return subprocess.CompletedProcess(argv, 0, burst(77_468_000, count).encode()
+
+    @contextmanager
+    def stream(_):
+        yield BytesIO(), lines()
+
+    def legacy_exec(argv, **kwargs):
+        nonlocal clock_us
+        clock_us = frame_us
+        at_ticket()
+        clock_us = frame_us - 30_000 + jitter_ms * 1000
+        provider.stop.set()
+        return subprocess.CompletedProcess(argv, 0, burst(67_988_000, 2).encode()
                                            + b"\nX1-PX4-BOOT 100:10\n", b"")
 
-    monkeypatch.setattr(adapter.subprocess, "run", run)
+    monkeypatch.setattr(provider, "_truth_stream", stream, raising=False)
+    monkeypatch.setattr(adapter.subprocess, "run", legacy_exec)
     monkeypatch.setattr(adapter.time, "monotonic_ns", lambda: clock_us * 1000)
     provider._poll_truth("fake-docker", "fake-container")
-    diagnostics = {}
-    evidence, reason = provider.mc_bounds_readback(position, path, diagnostics=diagnostics)
-    if evidence is None:
-        assert diagnostics["candidates"][0]["reason"] == "mc_truth_stale"
-    print(f"archived={old['candidates'][0]['reason']} "
-          f"fresh_pair={reason or 'joined'} batch_end_minus_frame_us={clock_us - received_us}")
-    assert reason is None
-    assert evidence.pair.truth_source_us == 77_488_000
+    if len(observed) == 1:
+        at_ticket()
+    evidence, reason, _ = observed[0]
+    after, after_reason, diagnostics = observed[1]
+    print(f"jitter_ms={jitter_ms} archived_delta_us=-104000 ticket={reason or 'joined'} "
+          f"after={after_reason or 'joined'} truth_hrt_us={getattr(getattr(evidence, 'pair', None), 'truth_source_us', None)}")
+    assert reason is None and after_reason is None
+    assert evidence.pair.truth_source_us == after.pair.truth_source_us == 68_008_000
+    assert diagnostics["candidates"][0]["sample_minus_estimate_us"] == -8_000
+    assert diagnostics["candidates"][0]["reason"] == "mc_truth_stale"
     assert evidence.manifest["basis"] == "ASSUMED_SIM"
     assert evidence.manifest["join_max_us"] == 50_000
     assert evidence.pair.publisher_status == "sim_publisher_unflagged"
     assert evidence.residual_m < position.fix_and_sync_bound_m
 
 
-def test_guarded_listener_exec_verifies_px4_process(tmp_path):
+@pytest.fixture
+def fake_px4(tmp_path):
     import shutil
     import sys
     from time import sleep
@@ -1171,51 +1204,97 @@ def test_guarded_listener_exec_verifies_px4_process(tmp_path):
                 sleep(0.01)
             else:
                 pytest.fail("stand-in PX4 process did not start")
-            cmd = ["/bin/sh", "-c", adapter._TRUTH_EXEC, "x1-truth", str(px4)]
-            result = subprocess.run([*cmd, "printf", "listener\n"], capture_output=True, check=True, timeout=3)
-            match = adapter._TRUTH_BOOT.search(result.stdout)
-            assert match is not None and match[1].decode() == (
-                f"{process.pid}:" + Path(f"/proc/{process.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
-            )
-            assert result.stdout[:match.start()] == b"listener\n"
-            fail = subprocess.run([*cmd, "/bin/sh", "-c", "exit 23"], capture_output=True, timeout=3)
-            assert fail.returncode == 23 and adapter._TRUTH_BOOT.search(fail.stdout)
-            boot_change = subprocess.run([*cmd, "kill", str(process.pid)], capture_output=True, timeout=3)
-            assert boot_change.returncode == 75 and boot_change.stdout.endswith(adapter._TRUTH_BOOT_CHANGED)
+            boot = f"{process.pid}:" + Path(f"/proc/{process.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+            yield px4, process, boot
         finally:
             if process.poll() is None:
                 process.terminate()
 
 
-@pytest.mark.parametrize("outcome,exit_code,kind", [
-    ("permission_denied", 126, None),
-    ("bad_text", 0, "ValueError"),
-    ("timeout", None, "TimeoutExpired"),
+def test_guarded_listener_exec_verifies_px4_process(fake_px4):
+    px4, process, boot = fake_px4
+    cmd = ["/bin/sh", "-c", adapter._TRUTH_EXEC, "x1-truth", str(px4)]
+    result = subprocess.run([*cmd, "printf", "listener\n"], capture_output=True, check=True, timeout=3)
+    match = adapter._TRUTH_BOOT.search(result.stdout)
+    assert match is not None and match[1].decode() == boot
+    assert result.stdout[:match.start()] == b"listener\n"
+    fail = subprocess.run([*cmd, "/bin/sh", "-c", "exit 23"], capture_output=True, timeout=3)
+    assert fail.returncode == 23 and adapter._TRUTH_BOOT.search(fail.stdout)
+    boot_change = subprocess.run([*cmd, "kill", str(process.pid)], capture_output=True, timeout=3)
+    assert boot_change.returncode == 75 and boot_change.stdout.endswith(adapter._TRUTH_BOOT_CHANGED)
+
+
+def test_stream_guard_releases_first_record_and_fences_boot(fake_px4, tmp_path):
+    from threading import Event
+
+    px4, process, boot = fake_px4
+    original = json.loads((Path(__file__).parent / "fixtures/x1_truth_probe1_listener.json").read_text())
+    sample = original["samples"][0]["stdout"].encode()
+    first = tmp_path / "first"
+    first.write_bytes(sample)
+    allow_second = tmp_path / "proceed"
+    listener = ('cat "$1"; i=0; while [ ! -e "$2" ] && [ "$i" -lt 300 ]; do '
+                'sleep .01; i=$((i+1)); done; cat "$1"')
+    cmd = ["/bin/sh", "-c", adapter._TRUTH_STREAM_EXEC, "x1-truth", str(px4),
+           "/bin/sh", "-c", listener, "fixture-listener", str(first), str(allow_second)]
+    provider = SimpleNamespace(stop=Event())
+    with adapter.SitlVisibleProvider._truth_stream(provider, cmd) as (control, lines):
+        assert next(lines) == f"X1-READY {boot}\n".encode()
+        control.write(b"X1-LISTEN\n")
+        received = bytearray()
+        for line in lines:
+            if line == f"X1-SAMPLE {boot}\n".encode():
+                break
+            assert line != b"X1-DONE 0\n"
+            received.extend(line)
+        assert received == sample
+        process.terminate()
+        process.wait(timeout=2)
+        allow_second.touch()
+        for line in lines:
+            if line == b"X1-PX4-BOOT-CHANGED\n":
+                break
+            assert not line.startswith((b"X1-SAMPLE", b"X1-DONE"))
+        else:
+            pytest.fail("missing boot-change marker")
+
+
+@pytest.mark.parametrize("outcome,reason", [
+    ("wrong_topic", "mc_truth_invalid_fields"),
+    ("timeout", "mc_truth_listener_unavailable"),
+    ("shell_boot_marker", "mc_truth_boot_changed"),
+    ("sample_boot_mismatch", "mc_truth_boot_changed"),
+    ("backwards_hrt", "mc_truth_hrt_not_increasing"),
 ])
-def test_truth_poll_failure_trace(scene, monkeypatch, outcome, exit_code, kind):
+def test_truth_stream_fails_closed(scene, monkeypatch, outcome, reason):
     _, _, provider, _, _ = scene
     records = []
     provider._truth_record = records.append
 
-    def run(argv, **kwargs):
-        provider.stop.set()
+    def lines():
+        yield b"X1-READY 100:10\n"
+        yield from _truth_notification(95_536_000, 120.8, 1)
+        assert len(provider._truth_samples) == 1
         if outcome == "timeout":
-            raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"partial\n")
-        if outcome == "bad_text":
-            return subprocess.CompletedProcess(argv, exit_code, b"partial\n\nX1-PX4-BOOT 100:10\n", b"")
-        return subprocess.CompletedProcess(argv, exit_code, b"", b"permission denied\n")
+            raise TimeoutError("truth stream idle")
+        if outcome == "wrong_topic":
+            for line in _truth_notification(95_556_000, 120.9, 2):
+                yield line.replace(adapter.TOPIC.encode(), b"vehicle_local_position")
+        elif outcome == "shell_boot_marker":
+            yield b"X1-PX4-BOOT-CHANGED\n"
+        elif outcome == "sample_boot_mismatch":
+            yield from _truth_notification(95_556_000, 120.9, 2, boot=b"101:11")
+        else:
+            yield from _truth_notification(95_516_000, 120.9, 2)
 
-    monkeypatch.setattr(adapter.subprocess, "run", run)
+    @contextmanager
+    def stream(_):
+        yield BytesIO(), lines()
+
+    monkeypatch.setattr(provider, "_truth_stream", stream)
     provider._poll_truth("fake-docker", "fake-container")
-    _, poll, end = records
-    assert poll["exit_code"] == exit_code and not poll["parsed"] and poll["cache_count"] == 0
-    assert poll["gap"] == ("mc_truth_invalid_fields" if outcome == "bad_text" else
-                           "mc_truth_listener_unavailable")
-    assert (poll["exception"] or {}).get("type") == kind
-    if outcome == "permission_denied":
-        assert bytes.fromhex(poll["stderr"]["prefix_hex"]) == b"permission denied\n"
-    else:
-        assert poll["stdout"]["sha256"] == sha256(b"partial\n").hexdigest()
+    assert not provider._truth_samples and provider._truth_gap == reason
+    end = records[-1]
     assert not end["thread"]["alive"] and end["thread"]["exited_us"] >= end["thread"]["started_us"]
     json.dumps(records, allow_nan=False)
 
@@ -1251,7 +1330,7 @@ def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch, entry_lat
     text = '\n'.join(flight_sample(pos.source_us + i * 20_000, pos.fix_ne_m[0] + i * 0.02,
                                    y=pos.fix_ne_m[1], z=318.23 - transit - 0.206, vx=1.0).replace('#1', f'#{i + 3}')
                      for i in range(-2, 2))
-    provider._truth_samples = adapter.live_listener_batch(text, pos.received_us - 100_000,
+    provider._truth_samples = live_listener_batch(text, pos.received_us - 100_000,
                                                           pos.received_us, binding, px4_pid='100', count=4)
     provider.producer = original_producer
     provider.sample = None
