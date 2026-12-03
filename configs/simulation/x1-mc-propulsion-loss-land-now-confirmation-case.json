@@ -1,0 +1,29 @@
+{
+  "attempts": 1,
+  "basis": "ASSUMED_SIM",
+  "case": "mc-propulsion-loss-land-now-confirmation",
+  "entry_enu_xy_m": [
+    0,
+    0
+  ],
+  "expected": [
+    "land-now",
+    0
+  ],
+  "landing_adapter": "PX4 AUTO.LAND at current XY",
+  "live_admission": "pending_evidence",
+  "max_contact_gap_m": 1.5,
+  "nominal_contact_gap_m": 1.25,
+  "nominal_horizontal_velocity_enu_mps": [
+    0,
+    0
+  ],
+  "opt_in": true,
+  "physical_pad_half_width_m": 6,
+  "retries": 0,
+  "schema": "x1.sitl.lowpad-confirmation-case.v1",
+  "scope": "SITL-only",
+  "seed": 91000,
+  "survey_radius_m": 16,
+  "wire_v": 2
+}
