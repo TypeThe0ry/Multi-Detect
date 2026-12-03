@@ -1,0 +1,40 @@
+{
+  "schema": "x1.sitl-electrical-counter.v1",
+  "basis": "ASSUMED_SIM",
+  "scope": "SITL-only",
+  "profile_id": "x1-mission-first-mc-battery-return-inside-v1",
+  "template_sha256": "cc416c8fabeced756ac9a2c8e303799b2a7fb11f91f58ad2680d027de4bcdb49",
+  "scope_sha256": "7e851e09798f7621761e197e2fe736007e3d8b334e32fe5aca2da7703eca7561",
+  "schedule_sha256": "f2362586f6e41a48637415c7c55295407515a0b21fa6e668cfb06d8b139767b3",
+  "image_id": "sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d",
+  "model": {
+    "basis": "ASSUMED_PARAMS_SWEEP",
+    "source": "REPORT-motor-assumed.md / PR #126 (699.6 W demand P95)",
+    "kv_rpm_per_v": 880,
+    "rm_ohm": 0.15,
+    "i0_a": 1,
+    "esc_eff": 0.9,
+    "pack_internal_resistance_ohm": 0.06,
+    "pack_max_discharge_c": 20,
+    "capacity_mah": 6600.0,
+    "pack_voltage_v": [
+      14.4,
+      16.2
+    ],
+    "motor_constant": 1.3388429752066115e-05,
+    "moment_constant_m": 0.025,
+    "auxiliary_upper_w": 100,
+    "command_upper_rad_s": 1100,
+    "esc_functions": [
+      101,
+      102,
+      103,
+      104
+    ],
+    "step_us": 4000,
+    "max_age_us": 500000,
+    "gap_policy": "full_command_ceiling",
+    "no_root_policy": "half_minimum_ocv_stress_proxy",
+    "soc_policy": "verified_same_generation_simulator_fault_floor"
+  }
+}

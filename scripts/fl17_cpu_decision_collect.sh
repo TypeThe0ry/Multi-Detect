@@ -21,6 +21,10 @@ case "$case_id" in
         historical_plan=${FL17_SHORT_EARLY_PLAN:?set FL17_SHORT_EARLY_PLAN to the early plan-only result.json}
         export FL17_ELECTRICAL_BOUNDS=${FL17_ELECTRICAL_BOUNDS:-$source_tree/configs/simulation/x1-sitl-electrical-counter-return-short-57-early.json}
         ;;
+    mc-battery-drop-return-inside-57)
+        historical_plan=${FL17_INSIDE_PLAN:?set FL17_INSIDE_PLAN to the inside-57 plan-only result.json}
+        export FL17_ELECTRICAL_BOUNDS=${FL17_ELECTRICAL_BOUNDS:-$source_tree/configs/simulation/x1-sitl-electrical-counter-return-inside-57.json}
+        ;;
     *) echo 'FL17_CASE must be a scoped 57% return case' >&2; exit 2 ;;
 esac
 slot=${FL17_SLOT:-7}
@@ -64,7 +68,7 @@ if profile in assumptions.MC_SHORT_RETURN_PROFILES:
     if (plan["contingency_scenario"].get("mission_first_profile") != profile
             or binding["scope_sha256"] != scope.motion_sha256
             or binding["base_mission_sha256"] != scope.base_sha256
-            or (profile == assumptions.MC_SHORT_RETURN_EARLY_PROFILE
+            or (profile in (assumptions.MC_SHORT_RETURN_EARLY_PROFILE, assumptions.MC_INSIDE_RETURN_PROFILE)
                 and plan["contingency_scenario"].get("sha256") != scope.schedule_sha256)):
         raise SystemExit("short return preflight plan does not match the pinned scope")
 if counter_path := os.environ.get(ENV):
