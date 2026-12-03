@@ -17,8 +17,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from multidetect.autonomy.x1_sitl_policy import (  # noqa: E402
     MC_BATTERY_CASE_PROFILES, MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID,
     MC_LONG_RETURN_CASE, MC_LONG_RETURN_PROFILE, MC_RETURN_57_PROFILES,
-    MC_SHORT_RETURN_CASE, MC_SHORT_RETURN_PROFILE,
+    MC_SHORT_RETURN_CASE, MC_SHORT_RETURN_EARLY_CASE, MC_SHORT_RETURN_PROFILES,
     MC_SHORT_RETURN_TRANSIT_AMSL_M,
+    MC_SHORT_RETURN_EARLY_PROFILE as MC_SHORT_RETURN_EARLY_PROFILE,
+    MC_SHORT_RETURN_PROFILE as MC_SHORT_RETURN_PROFILE,
 )
 from multidetect.sim_teacher.x1_fw_native_rtl import suffix_power_w  # noqa: E402
 from multidetect.sim_teacher.x1_native_handoff import IOWA_FW_AIRSPEED_PARAMETERS, IOWA_RTL_DESCEND_ALT_M  # noqa: E402
@@ -136,6 +138,20 @@ _MC_BATTERY_SCOPES = (
         6000,
         "75bb983863db539d8f606e5fb61646595afb64790cf8e1c8967f9dcc194aa7e8",
         "99c9f55e5cae8e4ad9bff82f0973feab60f0f32f25b0c7c016cdf47122c79984",
+        transit_amsl_m=MC_SHORT_RETURN_TRANSIT_AMSL_M,
+        duration_ms=890000,
+    ),
+    MCBatteryScope(
+        MC_SHORT_RETURN_EARLY_CASE,
+        "configs/simulation/x1-assumed-sim-bounds-iowa-mission-first-mc-battery-return-short-early.json",
+        "5f77dd93e83052bb1ff60337953f111ae2fbd0fae606736b8bfffedee32e8d07",
+        "configs/simulation/x1-iowa-mc-battery-return-short-early-mission.json",
+        "5230fcfded163a63893f2b90eb6f9b0977bb64d224bf4afd4921c5b483c05acc",
+        "configs/simulation/x1-mc-battery-faults-return-short-57-early-v1.json",
+        "2ac533fcfd48d15452ae7f2fa70825cccbde7be320d1fe06742be8f53f44298b",
+        5000,
+        "82abfd71ba4d05aafcc91ee1841b8d84492c834051496bd79830719a0b12b03b",
+        "86c6a868562a9c4ef90a716c32470d8dfd9bf7414c5e09d4200af82dce71f571",
         transit_amsl_m=MC_SHORT_RETURN_TRANSIT_AMSL_M,
         duration_ms=890000,
     ),
@@ -450,7 +466,7 @@ def generate_mission_first_mc_battery(*, mode, world, image, profile_path,
         px4_profile=MC_BATTERY_PX4_PROFILE, home_ne_amsl_m=[0.0, 0.0, 318.23],
     )
     if profile_id in MC_RETURN_57_PROFILES:
-        short = profile_id == MC_SHORT_RETURN_PROFILE
+        short = profile_id in MC_SHORT_RETURN_PROFILES
         doc["mc_battery"].update(at_ms=scope.at_ms, duration_ms=scope.duration_ms)
         doc["mc_continue_speed"] = assumed({
             "entry_radius_m": [25, 30] if short else [20, 30],
@@ -503,7 +519,7 @@ def generate_mission_first_mc_battery(*, mode, world, image, profile_path,
             "同帧分相 envelope 独立计算下降与触地的能量和时长。"
         )
     doc["px4_native_parameters"]["value"]["RTL_RETURN_ALT"] = IOWA_RTL_DESCEND_ALT_M
-    if profile_id == MC_SHORT_RETURN_PROFILE:
+    if profile_id in MC_SHORT_RETURN_PROFILES:
         # The same 73 m descend parameter is capped by the actual return plane.
         doc["px4_native_parameters"]["value"]["RTL_RETURN_ALT"] = 60
         doc["px4_native_parameters"]["justification"] += (

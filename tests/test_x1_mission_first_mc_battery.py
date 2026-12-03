@@ -31,7 +31,7 @@ WIRE = dict(goal='Visit the yard and return home', plan_version=1, report=[], st
 
 def plan_wire(profile):
     wire = deepcopy(WIRE)
-    if profile == A.MC_SHORT_RETURN_PROFILE:
+    if profile in A.MC_SHORT_RETURN_PROFILES:
         for step in wire["steps"][:2]:
             step["params"]["altitude_agl_m"] = MC_SHORT_RETURN_ALTITUDE_AGL_M
     return wire
@@ -110,8 +110,12 @@ def inputs(tmp_path, monkeypatch, request):
         scope_sha256=scope.motion_sha256, base_mission_sha256=scope.base_sha256,
         dem_sha256=A.DEM_SHA, obstacles=[], obstacle_coverage=[-1800, 1800, -1500, 1500, 200, 600],
     )))
-    reviewed_bounds = os.environ.get('X1_SHORT_RETURN_CPU_SITE_BOUNDS')
-    if profile == A.MC_SHORT_RETURN_PROFILE and reviewed_bounds:
+    bounds_env = {
+        A.MC_SHORT_RETURN_PROFILE: 'X1_SHORT_RETURN_CPU_SITE_BOUNDS',
+        A.MC_SHORT_RETURN_EARLY_PROFILE: 'X1_SHORT_EARLY_CPU_SITE_BOUNDS',
+    }.get(profile)
+    reviewed_bounds = os.environ.get(bounds_env) if bounds_env else None
+    if reviewed_bounds:
         bounds = Path(reviewed_bounds)
     else:
         # The portable CPU fixture verifies the rest of the sealed input with empty geometry.
@@ -119,7 +123,7 @@ def inputs(tmp_path, monkeypatch, request):
                             lambda path, **_: demo.read_object(path))
     package = demo.ROOT / scope.package
     args = SimpleNamespace(output=tmp_path / 'demo', world=suite.SITE, scenario=scenario,
-                           sentence=(A.MC_SHORT_RETURN_SENTENCE if profile == A.MC_SHORT_RETURN_PROFILE
+                           sentence=(A.MC_SHORT_RETURN_SENTENCE if profile in A.MC_SHORT_RETURN_PROFILES
                                      else A.MC_BATTERY_SENTENCE), plan_only=False, slot=7,
                            mission_package=package, mission_first_profile=profile,
                            assumed_sim_bounds=demo.ROOT / scope.template, live_evidence_bounds=bounds,
@@ -370,3 +374,61 @@ def test_phase_factor_requires_a_matching_template_pin(tmp_path, monkeypatch):
         **A.MC_BATTERY_SCOPES, profile: replace(scope, template_sha256=sha256(data).hexdigest()),
     })
     demo.verified_assumed_mc_battery(path, mission_first_profile=profile)
+
+
+def test_early_return_files_and_cross_scope_pins():
+    from multidetect.sim_teacher.x1_sitl_electrical_counter import manifest_bytes
+
+    early = A.MC_SHORT_RETURN_EARLY_PROFILE
+    original = A.MC_SHORT_RETURN_PROFILE
+    scope, short = (A.MC_BATTERY_SCOPES[p] for p in (early, original))
+    assert (scope.at_ms, scope.duration_ms) == (5000, 890000)
+    args, (case,) = suite.parse_args([
+        '--list-cases', '--wire-v2', '--case', scope.case_id, '--fl17-cpu-decision',
+    ])
+    assert args.fl17_cpu_decision and case.opt_in
+    assert (case.schedule, case.mission_package, case.sentence) == (
+        scope.schedule, scope.package, A.MC_SHORT_RETURN_SENTENCE,
+    )
+    for field in ('case_id', 'template', 'template_sha256', 'package', 'package_sha256',
+                  'schedule', 'schedule_sha256', 'base_sha256', 'motion_sha256'):
+        assert getattr(scope, field) != getattr(short, field)
+    assert not demo.matches_assumed_mc_battery_plan(
+        scope=short.motion_sha256, base_digest=scope.base_sha256, mission_first_profile=early,
+    )
+    assert not demo.matches_assumed_mc_battery_plan(
+        scope=scope.motion_sha256, base_digest=short.base_sha256, mission_first_profile=early,
+    )
+    opts = dict(mode='sim', world=A.WORLD, image=A.IMAGE, profile_path=demo.PROFILE)
+    generated = A.generate_mission_first_mc_battery(**opts, profile_id=early)
+    generated_bytes = (json.dumps(generated, ensure_ascii=False, indent=2) + '\n').encode()
+    assert generated_bytes == (demo.ROOT / scope.template).read_bytes()
+    demo.verified_assumed_mc_battery(demo.ROOT / scope.template, mission_first_profile=early)
+    for profile in (original, A.MC_LONG_RETURN_PROFILE):
+        with pytest.raises(ValueError):
+            demo.verified_assumed_mc_battery(demo.ROOT / scope.template, mission_first_profile=profile)
+    old = A.generate_mission_first_mc_battery(**opts, profile_id=original)
+    assert generated['mc_continue_speed'] == old['mc_continue_speed']
+    assert generated['native'] == old['native']
+    assert generated['battery'] == old['battery']
+    assert generated['px4_native_parameters'] == old['px4_native_parameters']
+    path = demo.ROOT / 'configs/simulation/x1-sitl-electrical-counter-return-short-57-early.json'
+    assert path.read_bytes() == manifest_bytes(A.generate_electrical_counter_bounds(**opts, profile_id=early))
+    assert A.load_electrical_counter_bounds(path, profile_id=early).review_sha256 is None
+    with pytest.raises(ValueError, match='manifest'):
+        A.load_electrical_counter_bounds(path, profile_id=original)
+    old_path = demo.ROOT / 'configs/simulation/x1-sitl-electrical-counter-return-short-57.json'
+    with pytest.raises(ValueError, match='manifest'):
+        A.load_electrical_counter_bounds(old_path, profile_id=early)
+
+
+@pytest.mark.parametrize('inputs', [A.MC_SHORT_RETURN_EARLY_PROFILE], indirect=True)
+@pytest.mark.parametrize('field', ['mission_package', 'contingency_scenario', 'assumed_sim_bounds'])
+def test_early_demo_rejects_original_short_input(inputs, field):
+    original = A.MC_BATTERY_SCOPES[A.MC_SHORT_RETURN_PROFILE]
+    old = {'mission_package': original.package, 'contingency_scenario': original.schedule,
+           'assumed_sim_bounds': original.template}
+    setattr(inputs, field, demo.ROOT / old[field])
+    assert demo.run(inputs, post=lambda *_: pytest.fail('planner reached with wrong pins'),
+                    launch=lambda *_: pytest.fail('collector reached with wrong pins')) == 1
+    assert demo.read_object(inputs.output / 'result.json')['validator']['verdict'] == 'rejected'

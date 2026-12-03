@@ -142,7 +142,9 @@ CASES = (
     Case(lowpad.CASE_ID, "mc", ("land-now",), 0, 1, 300, 900, "propulsion_cutoff",
          str(lowpad.SCHEDULE.relative_to(ROOT)), assumed=True, opt_in=True),
     *(Case(scope.case_id, "mc", ("return",), 0, 1, 600, 1800, "battery_drop",
-           scope.schedule, mission_package=scope.package, assumed=True, opt_in=True)
+           scope.schedule, mission_package=scope.package, assumed=True, opt_in=True,
+           sentence=(assumptions.MC_SHORT_RETURN_SENTENCE
+                     if scope.case_id == assumptions.MC_SHORT_RETURN_EARLY_CASE else SENTENCE))
       for scope in (assumptions.MC_BATTERY_SCOPES[assumptions.MC_BATTERY_CASE_PROFILES[case_id]]
                     for case_id in MC_RETURN_57_CASES)),
     *(Case(case_id, "mc", ("return",) if case_id in _MC_BATTERY_RETURN_CASES else ("hold",),
@@ -283,7 +285,7 @@ def run_worker(spec):
     mission_sentence = case.get("mission_sentence") or case["sentence"]
     if mc_battery:
         mission_package = ROOT / assumptions.MC_BATTERY_SCOPES[mc_profile].package
-        mission_sentence = (assumptions.MC_SHORT_RETURN_SENTENCE if mc_profile == assumptions.MC_SHORT_RETURN_PROFILE
+        mission_sentence = (assumptions.MC_SHORT_RETURN_SENTENCE if mc_profile in assumptions.MC_SHORT_RETURN_PROFILES
                             else assumptions.MC_BATTERY_SENTENCE)
     common = ["--world", SITE, "--scenario", SCENARIO, "--sentence", mission_sentence,
               "--decision-sentence", mission_sentence if mc_battery else case["sentence"],

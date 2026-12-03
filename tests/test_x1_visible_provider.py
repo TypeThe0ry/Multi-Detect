@@ -1164,6 +1164,8 @@ def test_truth_poll_failure_trace(scene, monkeypatch, outcome, exit_code, kind):
     (demo.assumptions.MC_LONG_RETURN_PROFILE, 0),
     (demo.assumptions.MC_SHORT_RETURN_PROFILE, 0),
     (demo.assumptions.MC_SHORT_RETURN_PROFILE, 500),
+    (demo.assumptions.MC_SHORT_RETURN_EARLY_PROFILE, 0),
+    (demo.assumptions.MC_SHORT_RETURN_EARLY_PROFILE, 500),
 ], indirect=['inputs'])
 def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch, entry_lat_delta):
     from test_x1_truth_probe import flight_sample
@@ -1172,7 +1174,7 @@ def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch, entry_lat
     provider._mc_bounds_readback = None
     original_producer = copy(provider.producer)
     transit = live.builder.home_arrival[2]
-    short_return = provider.cap.profile_id == demo.assumptions.MC_SHORT_RETURN_PROFILE
+    short_return = provider.cap.profile_id in demo.assumptions.MC_SHORT_RETURN_PROFILES
     return_57 = provider.cap.profile_id in demo.assumptions.MC_RETURN_57_PROFILES
     entry_lat, entry_lon = (420152251, -937098039) if return_57 else (420178800, -937100000)
     opts = dict(fault=True, voltage=14.4 + 1.8 * provider.fault_pct / 100, edits={
@@ -1224,6 +1226,7 @@ def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch, entry_lat
         assert 25 <= phase['entry']['nominal_radius_m'] <= 30
         assert rec['s'] == [1, 2] and rec['f'] == 51, (rec, preview.gaps, frame.position_ne_amsl)
         assert rec['c'][0] - rec['b'][1] >= 2.5
+        assert rec['b'][0] - rec['l'][0][4] - rec['q'][0] >= 2.5
         assert rec['l'][0][4] <= 32.0
         assert select_v2(req).key == (Action.RETURN, 0)
         _check_short_executor(scene, frame, req, preview, tmp_path, monkeypatch)
@@ -1321,8 +1324,9 @@ def _check_short_executor(scene, frame, req, preview, tmp_path, monkeypatch):
     _, live, provider, loop, _ = scene
     path = tmp_path / 'counter.json'
     A = demo.assumptions
-    profile = A.MC_SHORT_RETURN_PROFILE
-    path.write_bytes((demo.ROOT / 'configs/simulation/x1-sitl-electrical-counter-return-short-57.json').read_bytes())
+    profile = provider.cap.profile_id
+    companion = A.MC_BATTERY_SCOPES[profile].case_id.removeprefix('mc-battery-drop-')
+    path.write_bytes((demo.ROOT / f'configs/simulation/x1-sitl-electrical-counter-{companion}.json').read_bytes())
     with pytest.raises(ValueError, match='manifest'):
         A.load_electrical_counter_bounds(path, profile_id=A.MC_LONG_RETURN_PROFILE)
     provider.electrical_bounds = A.load_electrical_counter_bounds(path, profile_id=profile)
@@ -1393,6 +1397,7 @@ def _check_short_executor(scene, frame, req, preview, tmp_path, monkeypatch):
     assert motion.required_energy_wh == pytest.approx((22 * 1329 + 67 * 1249) / 3600)
     assert motion.required_time_s == 89
     assert available - motion.required_energy_wh - 19.536 >= 2.5
+    assert min(95.04 - 41.637, 95.04 * 0.57, available) - motion.required_energy_wh - 19.536 >= 2.5
     audit = executor.preview_visible_admission(req, build_proof=loop.build_proof)
     # The existing native MotionInputs path does not carry the wire's clock certificate.
     assert audit['effective'] is None and audit['reason'] == Code.TIME_UNKNOWN.value
