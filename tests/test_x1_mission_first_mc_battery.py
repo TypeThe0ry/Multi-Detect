@@ -123,6 +123,7 @@ def inputs(tmp_path, monkeypatch, request):
     bounds_env = {
         A.MC_SHORT_RETURN_PROFILE: 'X1_SHORT_RETURN_CPU_SITE_BOUNDS',
         A.MC_SHORT_RETURN_EARLY_PROFILE: 'X1_SHORT_EARLY_CPU_SITE_BOUNDS',
+        A.MC_INSIDE_RETURN_PROFILE: 'X1_INSIDE_CPU_SITE_BOUNDS',
     }.get(profile)
     reviewed_bounds = os.environ.get(bounds_env) if bounds_env else None
     if reviewed_bounds:

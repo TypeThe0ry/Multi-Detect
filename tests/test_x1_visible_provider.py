@@ -2,6 +2,7 @@
 """CPU vectors using the real sealed MC demo entry, no SITL or model process."""
 
 import json
+import math
 import os
 from contextlib import contextmanager
 from copy import copy
@@ -1389,6 +1390,9 @@ def test_truth_stream_fails_closed(scene, monkeypatch, outcome, reason):
     (demo.assumptions.MC_SHORT_RETURN_PROFILE, 500),
     (demo.assumptions.MC_SHORT_RETURN_EARLY_PROFILE, 0),
     (demo.assumptions.MC_SHORT_RETURN_EARLY_PROFILE, 500),
+    (demo.assumptions.MC_INSIDE_RETURN_PROFILE, 0),
+    (demo.assumptions.MC_INSIDE_RETURN_PROFILE, 360),
+    (demo.assumptions.MC_INSIDE_RETURN_PROFILE, 1360),
 ], indirect=['inputs'])
 def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch, entry_lat_delta):
     from test_x1_truth_probe import flight_sample
@@ -1399,7 +1403,10 @@ def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch, entry_lat
     transit = live.builder.home_arrival[2]
     short_return = provider.cap.profile_id in demo.assumptions.MC_SHORT_RETURN_PROFILES
     return_57 = provider.cap.profile_id in demo.assumptions.MC_RETURN_57_PROFILES
+    inside = provider.cap.profile_id == demo.assumptions.MC_INSIDE_RETURN_PROFILE
     entry_lat, entry_lon = (420152251, -937098039) if return_57 else (420178800, -937100000)
+    if inside:
+        entry_lat, entry_lon = 420150000, -937099638 if entry_lat_delta else -937100000
     opts = dict(fault=True, voltage=14.4 + 1.8 * provider.fault_pct / 100, edits={
         'GLOBAL_POSITION_INT': {'lat': entry_lat + entry_lat_delta, 'lon': entry_lon, 'alt': round(transit * 1000),
                                 'relative_alt': round(transit * 1000) - 318641},
@@ -1436,9 +1443,10 @@ def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch, entry_lat
         assert rec['b'] == [54.1, 54.3]
         capture = proof.capture
         phase = capture.diagnostics['mc_phase_inputs']
-        assert phase['entry']['required_nominal_radius_m'] == [25, 30]
-        if entry_lat_delta:
-            assert phase['entry']['nominal_radius_m'] > 30
+        radius_min, radius_max = (0, 8) if inside else (25, 30)
+        assert phase['entry']['required_nominal_radius_m'] == [radius_min, radius_max]
+        if entry_lat_delta and (not inside or entry_lat_delta > 360):
+            assert phase['entry']['nominal_radius_m'] > radius_max
             assert phase['long_return_rejections'] == ['entry_outside_near_home_band']
             assert capture.scope.position_truth is not None
             assert capture.path.mc_recovery is None and capture.path.mc_descent is None
@@ -1446,8 +1454,29 @@ def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch, entry_lat
             assert 'c' not in rec and 'n' not in rec
             assert select_v2(req).key is None
             return
-        assert 25 <= phase['entry']['nominal_radius_m'] <= 30
-        if provider.cap.profile_id == demo.assumptions.MC_SHORT_RETURN_EARLY_PROFILE:
+        assert radius_min <= phase['entry']['nominal_radius_m'] <= radius_max
+        if inside:
+            from multidetect.sim_teacher.x1_return_inside import ReturnInsideScenario
+
+            assert isinstance(scenario, ReturnInsideScenario)
+            assert phase['entry']['ground_speed_upper_mps'] <= 2
+            assert capture.path.mc_recovery is not None and capture.path.mc_descent is not None
+            assert math.hypot(*capture.position_truth_manifest['truth_ne_amsl'][:2]) <= 16
+            if entry_lat_delta:
+                assert rec['f'] == 19 and rec['s'] == [1, 2]
+                assert rec['c'][0] - rec['b'][1] >= 2.5
+                assert rec['l'][0][-1] == 15 and 'n' not in rec
+                assert ('land-now', 'immediate_contact_or_clearance_unproven') in preview.gaps
+                selection = select_v2(req)
+                assert selection.key is None
+                assert Code.AUTHORIZATION in {r.code for r in selection.diagnoses[('return', 0)].reasons}
+                print('CPU_RETURN_INSIDE_PAD_GAP', json.dumps(dict(entry=frame.position_ne_amsl,
+                                                                   recovery=rec, gaps=preview.gaps)))
+                return
+            assert rec['n'][-1] & 128
+            assert select_v2({**req, 'recovery': {k: v for k, v in rec.items() if k != 'c'}}).key is None
+            assert select_v2({**req, 'recovery': {k: v for k, v in rec.items() if k != 'b'}}).key is None
+        if inside or provider.cap.profile_id == demo.assumptions.MC_SHORT_RETURN_EARLY_PROFILE:
             from multidetect.sim_teacher.x1_mc_stress import sign_mc_stress
 
             assert capture.path.mc_descent is not None
@@ -1666,7 +1695,7 @@ def _check_short_executor(scene, frame, req, preview, tmp_path, monkeypatch):
     assert calls == ['claim', 'rtl']
     assert executor.apply(wire, source, now_ms=source.t_ms).reason == 'unmatched_or_consumed_request'
     assert calls == ['claim', 'rtl']
-    print('CPU_SHORT_RETURN', json.dumps(dict(
+    print('CPU_RETURN_INSIDE' if profile == A.MC_INSIDE_RETURN_PROFILE else 'CPU_SHORT_RETURN', json.dumps(dict(
         entry=source.position_ne_amsl, recovery=req['recovery'], wire_gaps=preview.gaps,
         shadow=shadow['reason'], reviewed_without_clock=no_clock_reason,
         reviewed_with_cpu_hard_clock=audit['reason'], dispatch=result.status,

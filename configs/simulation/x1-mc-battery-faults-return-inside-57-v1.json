@@ -1,0 +1,6 @@
+{
+  "schema": "x1.contingency.faults.v1",
+  "faults": [
+    {"at_ms": 0, "duration_ms": 890000, "type": "battery_drop", "values": {"pct": 57}}
+  ]
+}

@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from multidetect.autonomy.x1_sitl_policy import (  # noqa: E402
     MC_BATTERY_CASE_PROFILES, MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID,
+    MC_INSIDE_RETURN_CASE, MC_INSIDE_RETURN_PROFILE,
     MC_LONG_RETURN_CASE, MC_LONG_RETURN_PROFILE, MC_RETURN_57_PROFILES,
     MC_SHORT_RETURN_CASE, MC_SHORT_RETURN_EARLY_CASE, MC_SHORT_RETURN_PROFILES,
     MC_SHORT_RETURN_TRANSIT_AMSL_M,
@@ -152,6 +153,20 @@ _MC_BATTERY_SCOPES = (
         5000,
         "82abfd71ba4d05aafcc91ee1841b8d84492c834051496bd79830719a0b12b03b",
         "86c6a868562a9c4ef90a716c32470d8dfd9bf7414c5e09d4200af82dce71f571",
+        transit_amsl_m=MC_SHORT_RETURN_TRANSIT_AMSL_M,
+        duration_ms=890000,
+    ),
+    MCBatteryScope(
+        MC_INSIDE_RETURN_CASE,
+        "configs/simulation/x1-assumed-sim-bounds-iowa-mission-first-mc-battery-return-inside.json",
+        "cc416c8fabeced756ac9a2c8e303799b2a7fb11f91f58ad2680d027de4bcdb49",
+        "configs/simulation/x1-iowa-mc-battery-return-inside-mission.json",
+        "e09f2c2433906df18bb606ce9da9499007ad9c0170b3271e4ba2355a07034806",
+        "configs/simulation/x1-mc-battery-faults-return-inside-57-v1.json",
+        "f2362586f6e41a48637415c7c55295407515a0b21fa6e668cfb06d8b139767b3",
+        0,
+        "4bf9214599ab6751a9b0b4bb03a6af4ba1b92274f81ad1d5818efbfd162f42d1",
+        "7e851e09798f7621761e197e2fe736007e3d8b334e32fe5aca2da7703eca7561",
         transit_amsl_m=MC_SHORT_RETURN_TRANSIT_AMSL_M,
         duration_ms=890000,
     ),
@@ -477,6 +492,12 @@ def generate_mission_first_mc_battery(*, mode, world, image, profile_path,
             "min_progress_mps": 5, "max_capture_s": 5, "physics_step_ms": 4,
             "fault_floor_persists_to_boot_exit": True,
         }, "仅限已 ACK 的纯 MC 后缀。假设固定控制器、零风下各相实际地速至多比 5.5 m/s 设定限幅高 0.5 m/s，含瞬态及已钉世界的 4 ms 锁步采样间隙。保持 5 m/s 进度和 5 s 捕获须经 SITL 复核。")
+        if profile_id == MC_INSIDE_RETURN_PROFILE:
+            limits = doc["mc_continue_speed"]["value"]
+            limits.update(entry_radius_m=[0, 8], entry_speed_upper_mps=2)
+            doc["mc_continue_speed"]["justification"] += (
+                " 圆内格在已起飞的 home 悬停段注入；首票须在原航点 ACK 后以本帧速度、位置和进度取证。"
+            )
         doc["px4_native_parameters"]["value"].update(
             MPC_XY_VEL_MAX=5.5, MPC_ACC_HOR=3.0, MPC_ACC_HOR_MAX=5.0,
             MPC_JERK_AUTO=4.0, MPC_TILTMAX_AIR=45.0,

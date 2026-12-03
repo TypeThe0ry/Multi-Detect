@@ -936,10 +936,15 @@ def make_scenario(args, mission, steps, record):
                                 native_port=native,
                                 replace_remaining=replace_remaining, **extra)
 
-    return CollectorScenario(faults, clearance=forward_clearance(steps, mission["terrain"]),
-                             make_decision=make_decision, terrain=mission["terrain"],
-                             motion_evidence=motion_evidence, cadence_steps=steps if cadence_s or mc_battery else (),
-                             perception_tick=perception_tick)
+    scenario_type = CollectorScenario
+    if capability is not None and capability.profile_id == assumptions.MC_INSIDE_RETURN_PROFILE:
+        from multidetect.sim_teacher.x1_return_inside import ReturnInsideScenario
+
+        scenario_type = ReturnInsideScenario
+    return scenario_type(faults, clearance=forward_clearance(steps, mission["terrain"]),
+                         make_decision=make_decision, terrain=mission["terrain"],
+                         motion_evidence=motion_evidence, cadence_steps=steps if cadence_s or mc_battery else (),
+                         perception_tick=perception_tick)
 
 
 def _restore_env(name, previous):
