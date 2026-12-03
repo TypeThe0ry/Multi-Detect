@@ -518,6 +518,22 @@ class LiveContinueEvidence:
                           and stamp.parameter_sha256 == previous.parameter_sha256
                           and stamp.fault_generation == previous.fault_generation
                           and stamp.hrt_us > previous.hrt_us and stamp.received_us > previous.received_us)))
+        if not continuous:
+            # Diagnostic only: record which continuity condition failed. The decision is unchanged.
+            reasons = []
+            if type(boot_ms) is not int:
+                reasons.append("boot_ms_not_int")
+            elif abs(stamp.hrt_us // 1000 - boot_ms) > MOTION_SAMPLE_MAX_AGE_MS:
+                reasons.append(f"frame_hrt_minus_boot_ms={stamp.hrt_us // 1000 - boot_ms}")
+            if previous is not None:
+                for name in ("identity", "parameter_generation", "parameter_sha256", "fault_generation"):
+                    if getattr(stamp, name) != getattr(previous, name):
+                        reasons.append(f"{name}_changed")
+                if not stamp.hrt_us > previous.hrt_us:
+                    reasons.append(f"hrt_not_increasing={stamp.hrt_us - previous.hrt_us}us")
+                if not stamp.received_us > previous.received_us:
+                    reasons.append(f"received_not_increasing={stamp.received_us - previous.received_us}us")
+            capture = replace(capture, gaps=(*capture.gaps, ("clock_continuity", ",".join(reasons) or "unknown")))
         if (previous is None or stamp.identity != previous.identity
                 or (stamp.hrt_us > previous.hrt_us and stamp.received_us > previous.received_us)):
             self._visible_clock_stamp = stamp
