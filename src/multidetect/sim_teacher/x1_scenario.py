@@ -1300,7 +1300,14 @@ class CollectorScenario:
                     global_boot_ms=global_boot, index=index)
             provider = getattr(self.motion_evidence, "visible_provider", None)
             if getattr(provider, "electrical_bounds", None) is not None:
-                reviewed_electrical, electrical = provider.electrical_evidence(battery, visible.get("visible_proof"))
+                proof = visible.get("visible_proof")
+                diagnostics = {}
+                reviewed_electrical, electrical = provider.electrical_evidence(
+                    battery, proof, diagnostics=diagnostics)
+                if proof is not None and diagnostics:
+                    capture = proof.capture
+                    visible["visible_proof"] = replace(proof, capture=replace(
+                        capture, diagnostics={**(capture.diagnostics or {}), **diagnostics}))
             sidecar = (self.motion_evidence.mission_first_inputs(
                 battery, battery_quality=battery_quality, clock_quality=clock_quality,
                 boot_ms=max(local_boot, boot_ms) if clock_valid else None, **visible),)
