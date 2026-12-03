@@ -1,0 +1,29 @@
+{
+  "basis": "ASSUMED_SIM",
+  "case": "mc-propulsion-loss-land-now-confirmation",
+  "raw_external": [
+    "px4_hrt_host_pairing",
+    "native_commands_ack_mode",
+    "contact_topic",
+    "pack_power_provenance",
+    "hard_clock"
+  ],
+  "raw_gz_topics": {
+    "cutoff": "/multidetect/x1/propulsion_lowpad/readback",
+    "pack_power": "/multidetect/x1/propulsion_lowpad/pack_power_w",
+    "sim_clock": "/world/x1_iowa_mc_propulsion_lowpad/stats"
+  },
+  "required": [
+    "same_frame_battery",
+    "physics_step_pack_power",
+    "independent_hard_clock",
+    "same_boot_contact",
+    "independent_cutoff_sweep",
+    "one_shot_land_delay_audit"
+  ],
+  "review_sha256": null,
+  "schema": "x1.sitl.lowpad-confirmation-evidence.v1",
+  "scope": "SITL-only",
+  "scope_sha256": "096d750c1ddcd7a9a8cd8550e903e8152516cc37e0b82177f5b3847a63a7b017",
+  "status": "shadow"
+}

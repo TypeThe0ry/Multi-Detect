@@ -1,0 +1,23 @@
+{
+  "basis": "ASSUMED_SIM",
+  "case": "mc-propulsion-loss-land-now-confirmation",
+  "earliest_next_land_s": 18,
+  "energy_wh": [
+    3.9,
+    4.0
+  ],
+  "fault_generation": 1,
+  "kind": "propulsion_cutoff",
+  "motors": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "parent_schedule_sha256": "1fd48fcb212a0d5464895f21f32f69e7ee686e1c0649381a3fc8b86624178c80",
+  "rearm_before_contact": false,
+  "schema": "x1.sitl.lowpad-confirmation-fault.v1",
+  "scope": "SITL-only",
+  "seed": 91000,
+  "trigger": "first_armed_airborne_mc_hold_at_pad_centre_with_qualified_sweep"
+}
