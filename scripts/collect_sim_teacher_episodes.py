@@ -163,6 +163,7 @@ DEFAULT_TIMEOUT_S = 300.0
 SIM_PRE_ABORT_DESCENT_TIMEOUT_S = 45.0
 SIM_PRE_ABORT_DESCENT_HARD_WALL_CEILING_S = 900.0
 SENSOR_FRAME_WAIT_S = 15.0
+FW_OFFBOARD_FRAME_WAIT_S = 2.0
 # Delivered frames match PX4 pose time exactly, but under heavy host load the frame
 # server's callbacks have been seen 7-14 sim seconds behind.  At the delta smoke's
 # 0.15-0.2x real time that backlog takes over a minute of wall time to clear.  The
@@ -6801,6 +6802,7 @@ def _fresh_sensor_snapshot(
     poll_interval_s: float = 0.02,
     reconnect: Callable[[], SensorStreamReader | None] | None = None,
     max_reconnects: int = 0,
+    offboard_path_active: bool = False,
 ):
     """Wait for a fresh frame at or beyond a requested simulation timestamp.
 
@@ -6811,6 +6813,10 @@ def _fresh_sensor_snapshot(
     frame captured before the pose used for this observation. The requested
     simulation watermark is fixed for this wait, even while PX4 advances.
     """
+    if offboard_path_active:
+        # The wing keeps flying its previous tangent between primitives. Reconnect
+        # before a normal frame timeout consumes the next waypoint approach.
+        timeout_s = min(timeout_s, FW_OFFBOARD_FRAME_WAIT_S)
     reconnects = 0
     reconnect_error: str | None = None
     while True:
@@ -7686,6 +7692,8 @@ def run_episode(
                 pose_state: MavlinkState,
                 min_sensor_stamp_ns: int | None,
                 primitive_end_ns: int | None = None,
+                *,
+                offboard_path_active: bool = False,
             ) -> Any:
                 reader = sensor_reader
                 if reader is None:
@@ -7715,6 +7723,7 @@ def run_episode(
                         poll_interval_s=plan.sensor_poll_interval_s,
                         reconnect=_reconnect_sensor_stream,
                         max_reconnects=1,
+                        offboard_path_active=offboard_path_active,
                     )
                 except BaseException as error:
                     current_reader = sensor_reader or reader
@@ -9126,6 +9135,7 @@ def run_episode(
             retask_landing = None
             retask_landing_timeout_s = 85.0
             indices = count() if x1_scenario is not None else range(step_end)
+            offboard_path_active = False
             for index in indices:
                 if index >= step_end:
                     break
@@ -9183,6 +9193,7 @@ def run_episode(
                     "obs_before",
                     before_state,
                     pose_sim_stamp_ns,
+                    offboard_path_active=offboard_path_active,
                 )
                 timing["pre_frame_wait_ms"] = round((time.perf_counter_ns() - t) / 1e6, 3)
                 before_state = mav_reader.aligned_state(before_sample.sensor_stamp_ns)
@@ -9934,6 +9945,11 @@ def run_episode(
                     "primitive_end", step=index, status=result.status, elapsed_s=result.elapsed_s
                 )
                 mav_reader.raise_if_failed()
+                offboard_path_active = (
+                    result.status == "success"
+                    and getattr(executor, "has_fw_end_plane", False)
+                    and result.ack.get("offboard_path") is not None
+                )
                 # obs_after must be rendered after the primitive completed, not mid-motion.
                 after_state = _snapshot_mavlink_state(mav_reader.state)
                 after_pose_sim_stamp_ns = _pose_sim_stamp_ns(after_state)
@@ -9943,6 +9959,7 @@ def run_episode(
                     after_state,
                     after_pose_sim_stamp_ns,
                     primitive_end_ns,
+                    offboard_path_active=offboard_path_active,
                 )
                 timing["post_frame_wait_ms"] = round((time.perf_counter_ns() - t) / 1e6, 3)
                 after_state = mav_reader.aligned_state(after_sample.sensor_stamp_ns)

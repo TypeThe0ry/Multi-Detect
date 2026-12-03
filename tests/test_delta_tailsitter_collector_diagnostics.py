@@ -582,3 +582,64 @@ def test_gimbal_snapshot_keeps_attitude_device_and_aligned_joint_timestamps():
     assert result["gimbal_device_attitude_status"]["flags"] == 64
     assert result["gimbal_device_receive_monotonic_ns"] == 987654321
     assert result["gimbal_joint_state"] == joint_state
+
+
+@pytest.mark.parametrize("offboard_path_active, expected_s", [(True, 2.0), (False, 15.0)])
+def test_frame_stall_reconnects_before_offboard_handoff(monkeypatch, offboard_path_active, expected_s):
+    now = [0.0]
+    monkeypatch.setattr(collector, "time", SimpleNamespace(
+        monotonic=lambda: now[0], monotonic_ns=lambda: round(now[0] * 1e9),
+        sleep=lambda delay: now.__setitem__(0, now[0] + delay),
+    ))
+    requests = []
+    stale = SimpleNamespace(received_monotonic_ns=101, sensor_stamp_ns=199)
+    fresh = SimpleNamespace(received_monotonic_ns=102, sensor_stamp_ns=200)
+
+    def reader(sample):
+        return SimpleNamespace(
+            latest=sample, request=requests.append, raise_if_failed=lambda: None,
+        )
+
+    reconnect_times = []
+
+    def reconnect():
+        reconnect_times.append(now[0])
+        return reader(fresh)
+
+    assert collector._fresh_sensor_snapshot(
+        reader(stale), 100, 15.0, min_sensor_stamp_ns=200,
+        poll_interval_s=0.25, reconnect=reconnect, max_reconnects=1,
+        offboard_path_active=offboard_path_active,
+    ) is fresh
+    assert reconnect_times == [expected_s]
+    assert requests == [200, 200]
+    # Model the observed 255.81 m approach at the reported groundspeed.
+    # The old 15 s wait plus 1 s of reconnect and 1 s of other work misses it.
+    assert (now[0] + 2.0 < 255.81 / 15.25) == offboard_path_active
+
+
+@pytest.mark.parametrize("received_ns, sensor_ns", [(100, 200), (101, 199)])
+def test_offboard_frame_reconnect_keeps_both_watermarks(monkeypatch, received_ns, sensor_ns):
+    now = [0.0]
+    monkeypatch.setattr(collector, "time", SimpleNamespace(
+        monotonic=lambda: now[0], monotonic_ns=lambda: round(now[0] * 1e9),
+        sleep=lambda delay: now.__setitem__(0, now[0] + delay),
+    ))
+    reader = SimpleNamespace(
+        latest=SimpleNamespace(received_monotonic_ns=received_ns, sensor_stamp_ns=sensor_ns),
+        request=lambda stamp: None, raise_if_failed=lambda: None,
+    )
+    reconnect_times = []
+
+    def reconnect():
+        reconnect_times.append(now[0])
+        return reader
+
+    with pytest.raises(TimeoutError, match='"reconnect_attempts": 1'):
+        collector._fresh_sensor_snapshot(
+            reader, 100, 15.0, min_sensor_stamp_ns=200,
+            poll_interval_s=0.25, reconnect=reconnect, max_reconnects=1,
+            offboard_path_active=True,
+        )
+    assert reconnect_times == [2.0]
+    assert now[0] == 4.0
