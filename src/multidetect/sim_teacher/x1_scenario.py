@@ -1283,6 +1283,8 @@ class CollectorScenario:
                 if abs(wire_boot - route_boot) > age or not 0 <= max(wire_boot, route_boot) - stamp <= age:
                     battery = None
         sidecar = ()
+        reviewed_electrical = False
+        electrical = None
         if include_mission_first:
             if battery is None and battery_quality is Quality.VERIFIED:
                 # Too old or out of order is unknown; only an invalid clock invalidates it.
@@ -1296,10 +1298,18 @@ class CollectorScenario:
                 visible["visible_proof"] = self.motion_evidence.capture_visible_proof(
                     state=state, now_ns=now_ns, boot_ms=max(local_boot, boot_ms), point=preview_point,
                     global_boot_ms=global_boot, index=index)
+            provider = getattr(self.motion_evidence, "visible_provider", None)
+            if getattr(provider, "electrical_bounds", None) is not None:
+                reviewed_electrical, electrical = provider.electrical_evidence(battery, visible.get("visible_proof"))
             sidecar = (self.motion_evidence.mission_first_inputs(
                 battery, battery_quality=battery_quality, clock_quality=clock_quality,
                 boot_ms=max(local_boot, boot_ms) if clock_valid else None, **visible),)
-        return point, self.motion_evidence.remaining_energy_wh(battery), remaining_time, *sidecar
+        if reviewed_electrical:
+            energy = (self.motion_evidence.remaining_energy_wh(battery, electrical=electrical)
+                      if electrical is not None else None)
+        else:
+            energy = self.motion_evidence.remaining_energy_wh(battery)
+        return point, energy, remaining_time, *sidecar
 
     def _motion_position(self, row):
         if self.terrain is None or row is None:

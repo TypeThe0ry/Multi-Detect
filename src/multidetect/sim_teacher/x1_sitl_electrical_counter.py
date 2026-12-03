@@ -1,0 +1,263 @@
+"""Upper discharge counters for the owned X1 long-57 simulator only."""
+from __future__ import annotations
+
+import json
+import re
+from collections import deque
+from dataclasses import dataclass
+from hashlib import sha256
+from math import ceil, inf, nextafter, sqrt
+from pathlib import Path
+
+from multidetect.autonomy.serialization import strict_json_loads
+from multidetect.autonomy.x1_sitl_policy import MC_LONG_RETURN_PROFILE
+from .x1_motor_electrical import (
+    GAZEBO_MOMENT_CONSTANT, GAZEBO_MOTOR_CONSTANT, SWEEP_BASIS,
+    MotorElectricalParams, PackParams, bus_state_from_speeds,
+)
+
+BASIS = "ASSUMED_SIM"
+SCHEMA = "x1.sitl-electrical-counter.v1"
+REVIEW_SCHEMA = "x1.sitl-electrical-counter-review.v1"
+ENV = "FL17_ELECTRICAL_BOUNDS"
+STEP_US = 4000
+MAX_AGE_US = 500_000
+MAX_SPEED = 1100
+AUX_W = 100
+MIN_V, MAX_V = 14.4, 16.2
+RESISTANCE_OHM = 0.06
+# REPORT-motor-assumed.md: same demand point as the 699.6 W FW P95.
+PACK = PackParams(empty_cell_v=3.6, full_cell_v=4.05)
+DEMAND = MotorElectricalParams(kv_rpm_per_v=880, rm_ohm=.15, i0_a=1, esc_eff=.9,
+                               pack_internal_resistance_ohm=0, pack_max_discharge_c=20, pack=PACK)
+
+
+def manifest(*, template_sha256, scope_sha256, schedule_sha256, image_id):
+    return {
+        "schema": SCHEMA, "basis": BASIS, "scope": "SITL-only",
+        "profile_id": MC_LONG_RETURN_PROFILE, "template_sha256": template_sha256,
+        "scope_sha256": scope_sha256, "schedule_sha256": schedule_sha256, "image_id": image_id,
+        "model": {
+            "basis": SWEEP_BASIS, "source": "REPORT-motor-assumed.md / PR #126 (699.6 W demand P95)",
+            "kv_rpm_per_v": DEMAND.kv_rpm_per_v, "rm_ohm": DEMAND.rm_ohm, "i0_a": DEMAND.i0_a,
+            "esc_eff": DEMAND.esc_eff, "pack_internal_resistance_ohm": RESISTANCE_OHM,
+            "pack_max_discharge_c": DEMAND.pack_max_discharge_c, "capacity_mah": PACK.total_capacity_mah,
+            "pack_voltage_v": [MIN_V, MAX_V], "motor_constant": GAZEBO_MOTOR_CONSTANT,
+            "moment_constant_m": GAZEBO_MOMENT_CONSTANT, "auxiliary_upper_w": AUX_W,
+            "command_upper_rad_s": MAX_SPEED, "esc_functions": [101, 102, 103, 104],
+            "step_us": STEP_US, "max_age_us": MAX_AGE_US,
+            "gap_policy": "full_command_ceiling", "no_root_policy": "half_minimum_ocv_stress_proxy",
+            "soc_policy": "verified_same_generation_simulator_fault_floor",
+        },
+    }
+
+
+@dataclass(frozen=True)
+class CounterBounds:
+    sha256: str
+    template_sha256: str
+    scope_sha256: str
+    image_id: str
+    review_sha256: str | None
+
+
+def load_bounds(path: Path, expected: dict) -> CounterBounds:
+    data = path.read_bytes()
+    digest = sha256(data).hexdigest()
+    if data != manifest_bytes(expected):
+        raise ValueError("electrical counter bounds differ from the generated long-57 manifest")
+    review = path.with_suffix(".validation.json")
+    try:
+        review_data = review.read_bytes()
+    except FileNotFoundError:
+        review_digest = None  # A generated but unreviewed manifest is diagnostic only.
+    else:
+        verdict = strict_json_loads(review_data, name=str(review))
+        if verdict != {"schema": REVIEW_SCHEMA, "basis": BASIS, "scope": "SITL-only",
+                       "bounds_sha256": digest, "decision": "approved"}:
+            raise ValueError("electrical counter review does not approve the generated manifest digest")
+        review_digest = sha256(review_data).hexdigest()
+    return CounterBounds(digest, expected["template_sha256"], expected["scope_sha256"],
+                         expected["image_id"], review_digest)
+
+
+def manifest_bytes(document: dict) -> bytes:
+    return (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode()
+
+
+@dataclass(frozen=True)
+class EscSample:
+    hrt_us: int
+    speed_rad_s: tuple[int, ...]
+
+
+_ESC_TOPIC = re.compile(r"(?m)^TOPIC: esc_status instance 0 #[0-9]+\s*$")
+_ESC_REPORT = re.compile(r"(?m)^  esc\[([0-9]+)\] \(esc_report\):$")
+
+
+def parse_esc_batch(text: str) -> tuple[EscSample, ...]:
+    rows = _ESC_TOPIC.split(text)[1:]
+    if not rows or len(rows) > 12:
+        raise ValueError("missing instance-0 ESC samples")
+    samples = []
+    for row in rows:
+        header, *reports = _ESC_REPORT.split(row)
+        # Some instances publish before the bridge populates all four outputs.
+        if _field(header, "esc_count") != 4 or _field(header, "esc_online_flags") != 15:
+            raise ValueError("incomplete X1 ESC publication")
+        hrt = _field(header, "timestamp")
+        motors = {}
+        for index, report in zip(reports[::2], reports[1::2], strict=True):
+            index = int(index)
+            if index >= 4:
+                continue  # EscStatus has fixed-size storage for unused channels.
+            function = _field(report, "actuator_function")
+            rpm_echo = _field(report, "esc_rpm")
+            if (function != 101 + index or function in motors or not 0 <= rpm_echo <= MAX_SPEED
+                    or not 0 <= hrt - _field(report, "timestamp") < STEP_US):
+                raise ValueError("ESC command mapping, clock or range mismatch")
+            motors[function] = rpm_echo
+        if set(motors) != {101, 102, 103, 104}:
+            raise ValueError("missing X1 ESC command channels")
+        samples.append(EscSample(hrt, tuple(motors[i] for i in range(101, 105))))
+    return tuple(samples)
+
+
+def _field(text, field):
+    hits = re.findall(rf"(?m)^ +{field}: ([0-9]+)(?:\s|$)", text)
+    if len(hits) != 1:
+        raise ValueError(f"missing or ambiguous uORB {field}")
+    return int(hits[0])
+
+
+def parse_vehicle_status(text):
+    return tuple(_field(text, key) for key in ("timestamp", "arming_state", "armed_time"))
+
+
+@dataclass(frozen=True)
+class CounterReading:
+    source_us: int
+    host_us: int
+    arm_us: int
+    used_hj_upper: int
+    used_mah_upper: int
+    uncovered_us: int
+    no_root_samples: int
+    samples: int
+    sample_sha256: str
+    process_boot_sha256: str
+
+    @property
+    def used_wh_upper(self):
+        return self.used_hj_upper / 36.0
+
+
+@dataclass(frozen=True)
+class ElectricalBatteryEvidence:
+    bounds: CounterBounds
+    reading: CounterReading
+    soc_error_pct: int
+    wire_lower_wh: float
+
+
+def _load(speed):
+    # Pack resistance does not enter actuator demand. Evaluate that demand even
+    # when the original 60 mΩ point has no physical bus-current solution.
+    power = bus_state_from_speeds(speed, soc=0, params=DEMAND).bus_power_w + AUX_W
+    root = MIN_V**2 - 4 * RESISTANCE_OHM * power
+    # Across the entire SOC range the high-voltage root, when feasible,
+    # never goes below MIN_V/2. Beyond feasibility this is a stress charge
+    # proxy, not a solved or measured terminal current.
+    volts = (MIN_V + sqrt(root)) / 2 if root >= 0 else MIN_V / 2
+    fault_floor_v = MIN_V + .57 * (MAX_V - MIN_V)
+    no_root_at_floor = fault_floor_v**2 < 4 * RESISTANCE_OHM * power
+    return power, power / volts, no_root_at_floor
+
+
+class ElectricalCounter:
+    """Single boot and single pre-arm-observed epoch. Totals never reset on fault edges."""
+
+    def __init__(self):
+        self._ceiling = _load((MAX_SPEED,) * 4)
+        self._boot = self._arm = self._last = None
+        self._prearm = False
+        self._invalid = False
+        self._integral = [0., 0.]
+        self._missing_us = 0
+        self._no_root = 0
+        self._samples = 0
+        self._high = [0, 0]
+        self._trace = sha256()
+        self._history = deque(maxlen=256)
+
+    def invalidate(self):
+        self._invalid = True
+
+    def update(self, boot, status, samples, host_us):
+        if self._invalid:
+            return
+        status_us, arming_state, arm_us = status
+        if self._boot is None:
+            self._boot = boot
+        if boot != self._boot or not 0 < status_us < 2**32 * 1000:
+            self.invalidate()
+            return
+        if arming_state != 2:
+            if self._arm is not None:
+                self.invalidate()
+            elif arming_state == 1 and arm_us == 0:
+                self._prearm = True
+            return
+        if (not self._prearm or not 0 < arm_us <= status_us
+                or self._arm not in (None, arm_us)):
+            self.invalidate()
+            return
+        self._arm = arm_us
+        for sample in samples:
+            if (type(sample.hrt_us) is not int or not 0 < sample.hrt_us < 2**32 * 1000
+                    or len(sample.speed_rad_s) != 4 or any(type(speed) is not int
+                    or not 0 <= speed <= MAX_SPEED for speed in sample.speed_rad_s)):
+                self.invalidate()
+                return
+            if sample.hrt_us < arm_us:
+                continue
+            previous = self._last
+            if previous is not None and sample.hrt_us <= previous[0].hrt_us:
+                if sample == previous[0]:  # first read of the next burst can repeat
+                    continue
+                self.invalidate()
+                return
+            # The bridge truncates Gazebo's floating-point command into int32.
+            speed_upper = tuple(min(x + 1, MAX_SPEED) for x in sample.speed_rad_s)
+            demand = _load(speed_upper)
+            dt_us = sample.hrt_us - (previous[0].hrt_us if previous else arm_us)
+            if previous is not None and dt_us == STEP_US:
+                power, current = (max(a, b) for a, b in zip(previous[1][:2], demand[:2], strict=True))
+            else:
+                power, current, _ = self._ceiling
+                self._missing_us += dt_us
+            self._integral[0] = nextafter(self._integral[0] + power * dt_us, inf)
+            self._integral[1] = nextafter(self._integral[1] + current * dt_us, inf)
+            self._trace.update(f"{sample.hrt_us}:{sample.speed_rad_s}\n".encode())
+            self._no_root += demand[2]
+            self._samples += 1
+            self._last = sample, demand
+            self._history.append((sample.hrt_us, host_us, tuple(self._integral), self._missing_us,
+                                  self._no_root, self._samples, self._trace.hexdigest()))
+
+    def reading(self, frame_us, host_us):
+        if self._invalid or self._last is None:
+            return None
+        entry = next((x for x in reversed(self._history) if x[0] <= frame_us and x[1] <= host_us), None)
+        if entry is None:
+            return None
+        hrt, received_us, integral, missing_us, no_root, samples, trace = entry
+        dt = frame_us - hrt
+        if dt > MAX_AGE_US or host_us - received_us > MAX_AGE_US:
+            return None
+        # hJ = (W·us) / 10^8. mAh = (A·us) / (3.6·10^6).
+        for i, divisor in enumerate((100_000_000, 3_600_000)):
+            candidate = ceil(nextafter((integral[i] + self._ceiling[i] * dt) / divisor, inf))
+            self._high[i] = max(self._high[i], candidate)
+        return CounterReading(hrt, received_us, self._arm, *self._high, missing_us + dt,
+                              no_root, samples, trace, sha256(self._boot.encode()).hexdigest())
