@@ -24,7 +24,7 @@ from multidetect.autonomy.x1_visible_calibration import PX4_PIN, PositionTruthPa
 from multidetect.autonomy.x1_visible_evidence import evidence_from_request, select_v2
 from multidetect.autonomy.x1_visible_recovery import MCImmediateDescentEnvelope, MCRecoveryEnvelope, quantize
 from multidetect.sim_teacher import x1_visible_provider as adapter
-from multidetect.sim_teacher.streams import MavlinkState
+from multidetect.sim_teacher.streams import MavlinkReader, MavlinkState
 from multidetect.sim_teacher.x1_position_truth import live_listener_batch
 from scripts import run_x1_autonomy_demo as demo
 from scripts import x1_wire_parity as parity
@@ -214,6 +214,89 @@ def render(scene, frame, **context):
     ]
     assert recovered == req
     return req, proof, preview
+
+
+def test_same_frame_battery_history_freezes_wire_clocks():
+    events = iter([
+        {"type": "ATTITUDE", "time_boot_ms": 77156},
+        {"type": "BATTERY_STATUS", "battery_remaining": 60},
+        {"type": "ATTITUDE", "time_boot_ms": 77356},
+        {"type": "BATTERY_STATUS", "battery_remaining": 59},
+    ])
+
+    def receive():
+        message = next(events, None)
+        if message is None:
+            reader._stop.set()
+        return message
+
+    reader = MavlinkReader(SimpleNamespace(recv_msg=receive), clock=iter(range(100, 104)).__next__)
+    reader._run()
+    assert reader.error is None
+    state = reader.latest_control_state()
+    observed = [(row["battery_remaining"], receive_ns, boot_ms)
+                for row, receive_ns, boot_ms in state.battery_history]
+    assert observed == [(60, 101, 77156), (59, 103, 77356)]
+    assert state.received_vehicle_ms["BATTERY_STATUS"] == 77356
+    reader._battery_history.clear()
+    assert len(state.battery_history) == 2
+
+
+@pytest.mark.parametrize("inputs", [demo.assumptions.MC_SHORT_RETURN_EARLY_PROFILE], indirect=True)
+@pytest.mark.parametrize("case", [
+    "join", "raw_hrt_ahead", "raw_poll_ahead", "wire_stale_hrt", "wire_stale_host",
+    "wire_conflict", "wrong_peer", "generation", "rollback", "new_wire_fault", "wire_generation",
+])
+def test_same_frame_battery_early_ticket(scene, case):
+    _, live, provider, _, _ = scene
+    frame, _, state, boot = snapshot(scene, fault=True, voltage=15.426,
+                                    edits={"BATTERY_STATUS": {"battery_remaining": 59}})
+    now_ns = frame.frame_id
+    generation_age_ns = 100_000_000 if case == "wire_generation" else 4_000_000_000
+    provider._battery_generation_started_ns = now_ns - generation_age_ns
+    latest = state.get("BATTERY_STATUS")
+    prior = {**latest, "battery_remaining": latest["battery_remaining"] + 1}
+    latest_wire_ns = now_ns - 5_880_000
+    prior_wire_ns = now_ns - (501_000_000 if case == "wire_stale_host" else 204_987_000)
+    prior_boot_ms = boot - (501 if case == "wire_stale_hrt" else 188)
+    if case == "wire_conflict":
+        prior["voltages"] = [16200] + [65535] * 9
+    if case == "wrong_peer":
+        prior["_source_system"] = 2
+    if case == "new_wire_fault":
+        latest["fault_bitmask"] = 1
+    state.received_vehicle_ms["BATTERY_STATUS"] = boot + 12
+    state.received_monotonic_ns["BATTERY_STATUS"] = latest_wire_ns
+    state.battery_history = (
+        (prior, prior_wire_ns, prior_boot_ms), (latest, latest_wire_ns, boot + 12),
+    )
+    if case == "raw_hrt_ahead":
+        provider._store_battery(
+            provider.parameters, (boot + 1) * 1000, now_ns - 3000, now_ns - 2000, 14.9,
+        )
+    if case == "raw_poll_ahead":
+        provider._store_battery(
+            provider.parameters, (boot - 1) * 1000, now_ns - 1000, now_ns + 1000, 14.9,
+        )
+    if case == "rollback":
+        provider._store_battery(
+            provider.parameters, (boot - 11) * 1000, now_ns - 3000, now_ns - 2000, 15.426,
+        )
+    if case == "generation":
+        provider._battery_samples.clear()
+        provider._store_battery(
+            provider.parameters, (boot - 10) * 1000, now_ns - 3000, now_ns - 2000, 15.426,
+        )
+    proof = live.capture_visible_proof(
+        state=state, now_ns=now_ns, boot_ms=boot, point=frame.position_ne_amsl,
+        global_boot_ms=boot - 10, index=0,
+    )
+    if case in {"join", "raw_hrt_ahead", "raw_poll_ahead"}:
+        assert proof.capture.raw_battery.source_us == (boot - 10) * 1000
+        assert proof.battery_proof.b == (54.1, 54.3)
+    else:
+        assert proof.capture.raw_battery is None
+        assert proof.battery_proof.reason == "no_raw_voltage"
 
 
 @pytest.mark.parametrize("near", [True, False])
@@ -462,7 +545,7 @@ def test_generation_fence_and_stale_readback(scene):
         )
         params.update(SIM_BAT_DRAIN=1, SIM_BAT_MIN_PCT=17)
     provider._store_battery(old, boot * 1000, frame.frame_id - 4, frame.frame_id - 2, 16.1)
-    assert provider.sample is None
+    assert not provider._battery_samples
     current = live.capture_visible_proof(
         state=state,
         now_ns=frame.frame_id + 501_000_000,
@@ -637,7 +720,7 @@ def test_live_truth_on_off_preserves_control(scene, monkeypatch, fix_lat, expect
     def run():
         loop.executor = copy(initial_executor)  # Independent consumers of the same input frame.
         provider.producer = copy(initial_producer)
-        provider.sample = None
+        provider._battery_samples.clear()
         live._visible_clock_stamp = live._visible_battery_producer = None
         frame, *_ = snapshot(scene, **kwargs)
         req, proof, preview = render(scene, frame)
@@ -790,7 +873,7 @@ def test_stress_cap_q2_replay(scene, near, vx):
     # The best same-frame sample is inside the buffer, not the latest notification.
     loop.executor = initial_executor
     provider.producer = initial_producer
-    provider.sample = None
+    provider._battery_samples.clear()
     live._visible_clock_stamp = live._visible_battery_producer = None
     frame, *_ = snapshot(scene, **opts)
     after, proof, preview = render(scene, frame)
@@ -983,7 +1066,7 @@ def test_phase_caps_scoped_cpu_replay(scene, inputs, latitude, expected_b, expec
                                                           pos.received_us, binding, px4_pid='100', count=4)
     loop.executor = original_executor
     provider.producer = original_producer
-    provider.sample = None
+    provider._battery_samples.clear()
     live._visible_clock_stamp = live._visible_battery_producer = None
     frame, *_ = snapshot(scene, **opts)
     request, proof, _ = render(scene, frame)
@@ -1333,7 +1416,7 @@ def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch, entry_lat
     provider._truth_samples = live_listener_batch(text, pos.received_us - 100_000,
                                                           pos.received_us, binding, px4_pid='100', count=4)
     provider.producer = original_producer
-    provider.sample = None
+    provider._battery_samples.clear()
     live._visible_clock_stamp = live._visible_battery_producer = None
     frame, *_ = snapshot(scene, **opts)
     slot = scenario.retask
@@ -1364,6 +1447,28 @@ def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch, entry_lat
             assert select_v2(req).key is None
             return
         assert 25 <= phase['entry']['nominal_radius_m'] <= 30
+        if provider.cap.profile_id == demo.assumptions.MC_SHORT_RETURN_EARLY_PROFILE:
+            from multidetect.sim_teacher.x1_mc_stress import sign_mc_stress
+
+            assert capture.path.mc_descent is not None
+            power = capture.mc_stress_manifest["phase_caps_w"]
+            assert capture.path.mc_descent.pack_power_upper_w == max(
+                power["descent"], power["touchdown"],
+            )
+            diagnostic = {}
+            fast = replace(capture.path, ground_speed_upper_mps=4.849686270035609)
+            rtl, descent, manifest = sign_mc_stress(
+                capture.scope, fast, home=provider.home, dem_sha256=provider.cap.dem_sha256,
+                native=provider.native, guards=provider.guards, seed=91000,
+                truth_altitude_m=capture.position_truth_manifest["truth_ne_amsl"][2],
+                diagnostics=diagnostic,
+            )
+            assert rtl is not None and descent is None and "land_now" not in manifest
+            assert diagnostic["land_now_rejections"] == ["land_now_entry_speed_exceeded"]
+            assert diagnostic["entry"]["land_now_ground_speed_limit_mps"] == 2
+            assert diagnostic["land_now_phase_caps_w"] == {
+                phase: power[phase] for phase in ("descent", "touchdown")
+            }
         assert rec['s'] == [1, 2] and rec['f'] == 51, (rec, preview.gaps, frame.position_ne_amsl)
         assert rec['c'][0] - rec['b'][1] >= 2.5
         assert rec['b'][0] - rec['l'][0][4] - rec['q'][0] >= 2.5

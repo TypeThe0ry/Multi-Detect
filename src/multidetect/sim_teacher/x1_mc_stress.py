@@ -168,6 +168,7 @@ def sign_mc_stress(
     if diagnostics is not None:
         diagnostics["entry"] = {"ground_speed_upper_mps": path.ground_speed_upper_mps,
                                 "ground_speed_limit_mps": ENTRY_SPEED_MPS,
+                                "land_now_ground_speed_limit_mps": LAND_ENTRY_SPEED_MPS,
                                 "radius_upper_m": radius, "radius_limit_m": RADIUS_M,
                                 "altitude_error_m": altitude_error, "altitude_error_limit_m": 3,
                                 "truth_vertical_error_m": abs(entry[2] - truth_altitude_m),
@@ -243,6 +244,8 @@ def sign_mc_stress(
             "entry_agl_upper_m": entry_agl_hi, "terminal_phase_seconds": landing,
             "terminal_equivalent_cap_w": terminal_w, "cap_w": max(caps.values()),
         }
+        if diagnostics is not None:
+            diagnostics["land_now_phase_caps_w"] = {phase: caps[phase] for phase in landing}
     common = manifest = {
         "provenance": provenance,
         "frame": asdict(frame),

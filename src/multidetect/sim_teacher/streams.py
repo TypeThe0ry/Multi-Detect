@@ -486,6 +486,8 @@ class MavlinkState:
     # commands sent back to back (e.g. RTL then VTOL transition) arrive within
     # milliseconds; the single latest COMMAND_ACK would hide the earlier one.
     command_acks: dict[int, tuple[Any, int]] = field(default_factory=dict)
+    # Receive order, with the original host and vehicle clocks for each packet.
+    battery_history: tuple[tuple[Any, int, int | None], ...] = ()
 
     def get(self, name: str) -> Any | None:
         return self.messages.get(name)
@@ -585,6 +587,7 @@ class MavlinkReader:
         self._thread = None
         self._vehicle_newest_ms: int | None = None
         self._gimbal_events = deque(maxlen=4096)
+        self._battery_history = deque(maxlen=8)
         self._gimbal_event_sequence = 0
         self.progress = progress
         self._health_check: Callable[[], None] | None = None
@@ -607,7 +610,8 @@ class MavlinkReader:
             return MavlinkState(messages=dict(self.state.messages),
                                 received_monotonic_ns=dict(self.state.received_monotonic_ns),
                                 received_vehicle_ms=dict(self.state.received_vehicle_ms),
-                                vehicle_time_boot_ms=self.state.vehicle_time_boot_ms)
+                                vehicle_time_boot_ms=self.state.vehicle_time_boot_ms,
+                                battery_history=tuple(self._battery_history))
 
     def gimbal_events_cursor(self) -> int:
         with self._pose_condition:
@@ -915,6 +919,10 @@ class MavlinkReader:
                         self.state.received_wall_time[name] = wall
                         if self.state.vehicle_time_boot_ms is not None:
                             self.state.received_vehicle_ms[name] = self.state.vehicle_time_boot_ms
+                        if name == "BATTERY_STATUS":
+                            self._battery_history.append(
+                                (message, mono, self.state.vehicle_time_boot_ms)
+                            )
                         if (
                             name == "STATUSTEXT"
                             and "preflight fail" in str(_field(message, "text", "")).lower()
