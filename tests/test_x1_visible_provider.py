@@ -1159,10 +1159,13 @@ def test_truth_poll_failure_trace(scene, monkeypatch, outcome, exit_code, kind):
     json.dumps(records, allow_nan=False)
 
 
-@pytest.mark.parametrize('inputs', ['x1-mission-first-mc-battery-return-40-v1',
-                                   demo.assumptions.MC_LONG_RETURN_PROFILE,
-                                   demo.assumptions.MC_SHORT_RETURN_PROFILE], indirect=True)
-def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch):
+@pytest.mark.parametrize('inputs,entry_lat_delta', [
+    ('x1-mission-first-mc-battery-return-40-v1', 0),
+    (demo.assumptions.MC_LONG_RETURN_PROFILE, 0),
+    (demo.assumptions.MC_SHORT_RETURN_PROFILE, 0),
+    (demo.assumptions.MC_SHORT_RETURN_PROFILE, 500),
+], indirect=['inputs'])
+def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch, entry_lat_delta):
     from test_x1_truth_probe import flight_sample
 
     scenario, live, provider, loop, _ = scene
@@ -1173,7 +1176,7 @@ def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch):
     return_57 = provider.cap.profile_id in demo.assumptions.MC_RETURN_57_PROFILES
     entry_lat, entry_lon = (420152251, -937098039) if return_57 else (420178800, -937100000)
     opts = dict(fault=True, voltage=14.4 + 1.8 * provider.fault_pct / 100, edits={
-        'GLOBAL_POSITION_INT': {'lat': entry_lat, 'lon': entry_lon, 'alt': round(transit * 1000),
+        'GLOBAL_POSITION_INT': {'lat': entry_lat + entry_lat_delta, 'lon': entry_lon, 'alt': round(transit * 1000),
                                 'relative_alt': round(transit * 1000) - 318641},
         'LOCAL_POSITION_NED': {'vx': 1.0},
         **({'BATTERY_STATUS': {'battery_remaining': 59}} if short_return else {}),
@@ -1202,10 +1205,23 @@ def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch):
     assert slot.nominal_mc_progress(frame, 0, command) is None
     del future_command.metadata['test']
     nominal = slot.nominal_mc_progress(frame, 0, command)
-    req, _, preview = render(scene, frame, nominal_mc=nominal, mc_retask_unavailable=True)
+    req, proof, preview = render(scene, frame, nominal_mc=nominal, mc_retask_unavailable=True)
     rec = req['recovery']
     if short_return:
         assert rec['b'] == [54.1, 54.3]
+        capture = proof.capture
+        phase = capture.diagnostics['mc_phase_inputs']
+        assert phase['entry']['required_nominal_radius_m'] == [25, 30]
+        if entry_lat_delta:
+            assert phase['entry']['nominal_radius_m'] > 30
+            assert phase['long_return_rejections'] == ['entry_outside_near_home_band']
+            assert capture.scope.position_truth is not None
+            assert capture.path.mc_recovery is None and capture.path.mc_descent is None
+            assert rec['h'] == [] and rec['l'][0][3:5] == [None, None]
+            assert 'c' not in rec and 'n' not in rec
+            assert select_v2(req).key is None
+            return
+        assert 25 <= phase['entry']['nominal_radius_m'] <= 30
         assert rec['s'] == [1, 2] and rec['f'] == 51, (rec, preview.gaps, frame.position_ne_amsl)
         assert rec['c'][0] - rec['b'][1] >= 2.5
         assert rec['l'][0][4] <= 32.0
@@ -1331,6 +1347,23 @@ def _check_short_executor(scene, frame, req, preview, tmp_path, monkeypatch):
                current_battery=-1, energy_consumed=-1, current_consumed=0)
     reviewed, electrical = provider.electrical_evidence(row, visible)
     assert not reviewed and electrical is not None and records[-1]['applies'] is False
+    exact = {}
+    reviewed_again, same_reading = provider.electrical_evidence(row, visible, diagnostics=exact)
+    assert not reviewed_again and same_reading == electrical
+    assert len(records) == 1  # The per-ticket copy does not bypass the MAVLink log throttle.
+    key = 'scenario_sitl_electrical_counter'
+    assert exact[key] == records[0]
+    assert exact[key]['frame_id'] == stamp.frame_id
+    assert exact[key]['frame_received_us'] == stamp.received_us
+    diagnostic_marker = dict(message_type='scenario_decision_evidence_gaps',
+                             frame_id=stamp.frame_id, request_sha256='c' * 64, **exact)
+    unrelated_marker = {**diagnostic_marker, 'frame_id': 'different'}
+    summary = demo._electrical_counter_summary([*records, unrelated_marker, diagnostic_marker])
+    assert summary['periodic_status_counts'] == {'bound': 1}
+    assert summary['tickets'] == [{**exact[key], 'request_sha256': 'c' * 64, 'coverage_fraction': 1.0}]
+    periodic_only = demo._electrical_counter_summary(records)
+    assert periodic_only['tickets'] == []
+    assert periodic_only['latest_periodic_bound']['counter']['used_wh_upper'] == 28
     assert frame.remaining_energy_wh == pytest.approx(live.remaining_energy_wh(row)) == pytest.approx(4.752)
     executor = loop.executor
     wire = json.dumps(dict(schema=DECISION_SCHEMA, request_id=req['request_id'], event_id=req['event_id'],

@@ -163,7 +163,8 @@ def sign_mc_stress(
         return None, None, None
     altitude_error = path.altitude_error_m
     height = entry[2] - home[2]
-    radius = hypot(entry[0] - home[0], entry[1] - home[1]) + entry_error
+    nominal_radius = hypot(entry[0] - home[0], entry[1] - home[1])
+    radius = nominal_radius + entry_error
     if diagnostics is not None:
         diagnostics["entry"] = {"ground_speed_upper_mps": path.ground_speed_upper_mps,
                                 "ground_speed_limit_mps": ENTRY_SPEED_MPS,
@@ -186,10 +187,16 @@ def sign_mc_stress(
         limits = template["mc_continue_speed"]["value"]
         radius_min, radius_max = limits["entry_radius_m"]
         height_min, height_max = limits["entry_height_above_home_m"]
+        if diagnostics is not None:
+            diagnostics["entry"].update(
+                nominal_radius_m=nominal_radius, required_nominal_radius_m=[radius_min, radius_max],
+                nominal_height_above_home_m=height,
+                required_nominal_height_above_home_m=[height_min, height_max],
+            )
         if rejected("long_return_rejections", (
             ("fault_generation_or_floor_mismatch",
              frame.fault_generation == 1 and parameters.floor_pct == MC_BATTERY_FAULT_PCT[cap.profile_id]),
-            ("entry_outside_near_home_band", radius_min <= hypot(entry[0] - home[0], entry[1] - home[1]) <= radius_max),
+            ("entry_outside_near_home_band", radius_min <= nominal_radius <= radius_max),
             ("entry_outside_transit_height_band", height_min <= height <= height_max),
         )):
             return None, None, None

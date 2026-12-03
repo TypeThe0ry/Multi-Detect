@@ -1059,6 +1059,41 @@ def _mc_visible_gaps(markers):
                if diagnostics else {}),
             **{key: diagnostics[key] for key in ("position_truth_poll", "mc_phase_inputs") if key in diagnostics}}
 
+
+def _electrical_counter_summary(mavlink):
+    name = "scenario_sitl_electrical_counter"
+    periodic = []
+    tickets = []
+    for row in mavlink:
+        if row.get("message_type") == name and row.get("basis") == "ASSUMED_SIM" and row.get("scope") == "SITL-only":
+            periodic.append(row)
+        elif row.get("message_type") == "scenario_decision_evidence_gaps":
+            counter = row.get(name)
+            frame_id = row.get("frame_id")
+            if (counter and counter.get("basis") == "ASSUMED_SIM" and counter.get("scope") == "SITL-only"
+                    and type(frame_id) is str and counter.get("frame_id") == frame_id and row.get("request_sha256")):
+                tickets.append({**counter, "request_sha256": row["request_sha256"]})
+    if not periodic and not tickets:
+        return None
+
+    def summarize(row):
+        counter = row.get("counter") or {}
+        frame, arm, uncovered = row.get("frame_hrt_us"), counter.get("arm_us"), counter.get("uncovered_us")
+        covered_fraction = None
+        if all(type(value) is int for value in (frame, arm, uncovered)) and 0 <= uncovered <= frame - arm and frame > arm:
+            covered_fraction = (frame - arm - uncovered) / (frame - arm)
+        return {**row, "coverage_fraction": covered_fraction}
+
+    counts = {}
+    for row in periodic:
+        status = row["status"]
+        counts[status] = counts.get(status, 0) + 1
+    latest_bound = next((row for row in reversed(periodic) if row["status"] == "bound"), None)
+    return {"basis": "ASSUMED_SIM", "scope": "SITL-only", "periodic_status_counts": counts,
+            "latest_periodic_bound": summarize(latest_bound) if latest_bound is not None else None,
+            "tickets": [summarize(row) for row in tickets]}
+
+
 def finish_flight(episode, steps, record):
     from scripts.smoke_airframe_flight import _jsonl, _mav_value
 
@@ -1066,6 +1101,8 @@ def finish_flight(episode, steps, record):
     nominal_mc = record.get("nominal_mc", False)
     mavlink = _jsonl(episode / "mavlink.jsonl") or _jsonl(episode / "mavlink.jsonl.gz")
     scenario = record.get("contingency_scenario", {})
+    if "contingency_scenario" in record and (electrical := _electrical_counter_summary(mavlink)) is not None:
+        scenario["scenario_sitl_electrical_counter"] = electrical
     # Retain the outbound evidence even when the independent gate rejects the run.
     if "visible_evidence_gaps" in scenario:
         scenario["visible_evidence_gaps"] = _mc_visible_gaps(mavlink)

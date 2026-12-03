@@ -478,7 +478,7 @@ printf '\nX1-VEHICLE-AFTER\n'
                 pass  # The last successful reading still expires on both clocks.
             self.stop.wait(0.04)
 
-    def electrical_evidence(self, row, visible_proof):
+    def electrical_evidence(self, row, visible_proof, *, diagnostics=None):
         """Return whether this frame requests reviewed counters and its evidence."""
         if self._electrical is None:
             return False, None
@@ -511,18 +511,24 @@ printf '\nX1-VEHICLE-AFTER\n'
                         reason = "bound"
             if stamp is not None:
                 log_key = stamp.hrt_us // 1_000_000, reason
-                if log_key != self._electrical_last_log and self._electrical_record is not None:
-                    self._electrical_last_log = log_key
-                    self._electrical_record({
+                log_due = log_key != self._electrical_last_log and self._electrical_record is not None
+                if log_due or diagnostics is not None:
+                    row = {
                         "message_type": "scenario_sitl_electrical_counter", "basis": BASIS, "scope": "SITL-only",
                         "status": reason, "applies": reviewed and evidence is not None,
                         "bounds_sha256": bounds.sha256, "review_sha256": bounds.review_sha256,
+                        "frame_id": stamp.frame_id, "frame_received_us": stamp.received_us,
                         "frame_hrt_us": stamp.hrt_us, "parameter_sha256": stamp.parameter_sha256,
                         "generation": stamp.parameter_generation,
                         **({"soc_error_pct": evidence.soc_error_pct, "wire_lower_wh": evidence.wire_lower_wh,
                             "counter": {**asdict(evidence.reading), "used_wh_upper": evidence.reading.used_wh_upper}}
                            if evidence is not None else {}),
-                    })
+                    }
+                    if diagnostics is not None:
+                        diagnostics["scenario_sitl_electrical_counter"] = row
+                    if log_due:
+                        self._electrical_last_log = log_key
+                        self._electrical_record(row)
             return reviewed, evidence
 
     def _poll(self, command):
