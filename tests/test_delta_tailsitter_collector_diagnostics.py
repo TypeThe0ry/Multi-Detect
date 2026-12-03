@@ -697,3 +697,14 @@ def test_offboard_post_passage_reconnect_uses_short_first_attempt(
     assert reconnect_times == expected_reconnects
     assert now[0] == expected_elapsed
     assert requests == [200] * (1 + len(expected_reconnects))
+
+
+def test_px4_param_readback_accepts_float32_four_decimal_printing_only():
+    collector._require_px4_param_readback("GF_MAX_HOR_DIST", "4242.640687119286", 0, "4242.6406")
+    collector._require_px4_param_readback("X", "1.5", 0, "1.5000")
+    with pytest.raises(RuntimeError):
+        collector._require_px4_param_readback("X", "1.5", 0, "1.6")
+    with pytest.raises(RuntimeError):
+        collector._require_px4_param_readback("X", "4242.640687119286", 0, "4242.7")
+    with pytest.raises(RuntimeError):
+        collector._require_px4_param_readback("X", "1.5", 1, "1.5000")
