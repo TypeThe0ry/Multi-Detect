@@ -12,6 +12,7 @@ from threading import Event
 from types import SimpleNamespace
 from urllib.request import Request, urlopen
 
+from multidetect.autonomy.x1_sitl_policy import RETASK_EVENT_PROFILE_ID
 from multidetect.autonomy.x1_contingency_executor import (
     Admission,
     DECISION_SCHEMA,
@@ -432,7 +433,8 @@ class DecisionTick:
                 self.record({"message_type": "scenario_visible_pr2d", "producer_id": PRODUCER_ID,
                              "basis": "ASSUMED_SIM", "scope": "SITL-only",
                              "confidence": "A (fault finding)+T+D",
-                             "request_key": candidate.key,
+                             "request_key": (*candidate.key[:4], candidate.previous_suffix_sha256),
+                             "receive_monotonic_ns": time.monotonic_ns(),
                              "frame_id": candidate.frame_stamp.frame_id,
                              "observation_source": "fault",
                              "observation": asdict(candidate.reading),
@@ -459,8 +461,17 @@ class DecisionTick:
 
                 def source_proof(decision, source):
                     if decision.action == 'retask':
-                        # Retask requires actual same-ticket tool observations and CAS.
-                        raise X1PlanError('source_retask_unverified', 'tool evidence not yet available')
+                        # This only checks source-frame envelope eligibility. Live
+                        # admission still requires both actual tools and a fresh CAS proof.
+                        candidate = self.pending_retask
+                        if (candidate is None or self._policy_identity["policy_id"] != RETASK_EVENT_PROFILE_ID
+                                or not candidate.matches_plan(decision.plan)):
+                            raise X1PlanError('source_retask_unverified', 'no exact scoped offer')
+                        proof = visible_retask(source, request, candidate.reading,
+                                               offered=candidate, decision=decision, source_only=True)
+                        if proof is None:
+                            raise X1PlanError('source_retask_unverified', 'no bound source motion proof')
+                        return proof
                     proof = self.build_proof(decision, source) if self.build_proof else None
                     if self.executor.fl17_cpu_decision and decision.action == "return" and proof is not None:
                         energy.update(available_energy_wh=proof.available_energy_wh,
@@ -638,7 +649,7 @@ class DecisionTick:
                         "retask_candidate_not_offered", "no scoped candidate on this ticket")
                 if not scoped.matches_plan(decision.plan):
                     raise X1PlanError(
-                        "retask_candidate_plan_mismatch", "plan differs from recipe 0")
+                        "retask_candidate_plan_mismatch", "plan differs from the bound recipe")
                 if not scoped.tools_match(injected_results) or finding != scoped.reading:
                     raise X1PlanError(
                         "retask_candidate_tools_mismatch", "both same-ticket fault readings required")
@@ -715,6 +726,14 @@ class DecisionTick:
             trace["wire"] = wire
             if injected_results:
                 trace["injected_tool_results"] = injected_results
+        if admission.status == "installed" and self.executor.visible_wire_enabled and scoped is not None:
+            audit = self.executor.last_visible_audit
+            trace["retask_admission"] = {
+                "key": list(audit["submitted"]), "plan_sha256": scoped.plan_sha256,
+                "wire_plan_sha256": canonical_sha256(json.loads(wire)["params"]["plan"]),
+                "request_key": scoped.key, "suffix_sha256": scoped.suffix_sha256,
+                "source_frame_id": scoped.frame_stamp.frame_id,
+            }
         self._finish(request, now, admission, policy_audit=self.executor.last_policy_audit, **trace)
         if admission.status == "installed":
             if scoped is not None:
@@ -724,6 +743,7 @@ class DecisionTick:
                 self.record({"message_type": "scenario_visible_pr2d_cas", "basis": "ASSUMED_SIM",
                              "producer_id": PRODUCER_ID, "request_key": scoped.key,
                              "status": "installed_slot_awaiting_readback",
+                             "receive_monotonic_ns": time.monotonic_ns(),
                              **scoped.install_template()})
             self.installed_retask = proved
             self.revision = self.executor.mission.plan_version

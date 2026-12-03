@@ -40,7 +40,7 @@ from .x1_mission_first import (
 )
 from .serialization import AutonomyContractError, canonical_sha256
 from .x1_request_wire import negotiate_x1_wire_version, recovery_values
-from .x1_retask_menu import menu
+from .x1_retask_menu import RECIPE_ID, SURVEY_RECIPE_ID, menu
 from .x1_visible_battery import BASIS
 
 if TYPE_CHECKING:
@@ -456,9 +456,10 @@ def _v2_facts(request):
             or len(set(actions)) != len(actions)):
         raise AutonomyContractError('invalid X1 v2 actions')
     public = request.get('retask_menu')
+    recipe_id = _object(public).get('id')
     if ('r' in fields) != ('retask_menu' in request) or (
-        'r' in fields and (public != menu() or type(_object(public).get('id')) is not int
-                           or public['id'] != fields['r'][0])
+        'r' in fields and (type(recipe_id) is not int or recipe_id not in (RECIPE_ID, SURVEY_RECIPE_ID)
+                           or recipe_id != fields['r'][0] or public != menu(recipe_id))
     ):
         raise AutonomyContractError('unbound X1 v2 retask recipe')
     b = fields.get('b')

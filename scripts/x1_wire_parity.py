@@ -155,6 +155,108 @@ def native_chains(trace, handoffs):
     return chains
 
 
+def scoped_retask_chain(trace, markers, parity):
+    """Join the five SITL witnesses on the installed ticket and full digests."""
+    from dataclasses import asdict
+
+    from multidetect.autonomy.mission_plan import validate_mission_plan
+    from multidetect.autonomy.x1_retask_menu import SURVEY_RECIPE_ID, menu, recipe
+    from scripts.verify_x1_evidence_follow import _detection_identity, _tools_match
+
+    def one(rows):
+        row, = rows
+        return row
+
+    stage = 'admission'
+    try:
+        receipt = one(row for row in trace if row.get('kind') == 'receipt'
+                      and row.get('action') == 'retask' and row.get('status') == 'installed')
+        rid = receipt['request_id']
+        admission = receipt['retask_admission']
+        expected = ['retask', SURVEY_RECIPE_ID]
+        stage = 'parity_and_recipe'
+        match = one(row for row in parity['rows'] if row['request_id'] == rid)
+        if not (match['status'] == 'match' and 'live_veto' not in match
+                and match['builder'] == match['gate'] == match['executor'] == admission['key'] == expected):
+            raise ValueError(stage)
+        sent = sorted((row for row in trace if row.get('kind') == 'turn_sent' and row.get('request_id') == rid),
+                      key=lambda row: row['call_index'])
+        base = outbound_request(sent[0])
+        terminal = outbound_request(sent[-1])
+        key = ticket_key(base)
+        body = strict_json_loads(receipt['wire'], name='retask admission')
+        public_plan = recipe(SURVEY_RECIPE_ID)
+        plan = validate_mission_plan(public_plan, capabilities=frozenset(base['capabilities']))
+        plan_sha = canonical_sha256(asdict(plan))
+        wire_sha = canonical_sha256(public_plan)
+        if not (base['retask_menu'] == terminal['retask_menu'] == menu(SURVEY_RECIPE_ID)
+                and base['recovery']['r'][0] == SURVEY_RECIPE_ID and base['recovery']['r'][-1] == 15
+                and body['action'] == 'retask' and body['params']['plan'] == public_plan
+                and [body[k] for k in ('request_id', 'event_id', 'mission_id', 'revision')] == key[:4]
+                and list(admission['request_key']) == match['ticket'] == key
+                and str(admission['source_frame_id']) == str(match['frame_id'])
+                and admission['plan_sha256'] == plan_sha and admission['wire_plan_sha256'] == wire_sha
+                and receipt['basis'] == receipt['motion_proof']['basis'] == 'ASSUMED_SIM'
+                and receipt['motion_proof']['decision_digest'] == canonical_sha256(body)):
+            raise ValueError(stage)
+
+        stage = 'target_and_tools'
+        request_marker = one(row for row in markers if row.get('message_type') == 'scenario_decision_request'
+                             and row['request']['request_id'] == rid)
+        observation = request_marker['request']['scenario_observation']
+        captured = observation['t_ms']
+        snapshot = base['state']
+        observed = one(row for row in markers if row.get('message_type') == 'scenario_observed'
+                       and row.get('fault') == 'target_found' and row.get('source') == 'fault'
+                       and _detection_identity(row['observed_value']) == _detection_identity(observation))
+        if not (base.get('trigger', 'event') == 'event' and observation['source'] == 'fault'
+                and any(e['id'] == key[1] and e['type'] == 'target_found' and e['source'] == 'fault'
+                        and e['t_ms'] == captured for e in snapshot['events'])
+                and 0 <= snapshot['t_ms'] - captured <= 500
+                and observed['receive_monotonic_ns'] < request_marker['receive_monotonic_ns']
+                and _tools_match(receipt, observation, scoped=True)
+                and _tools_match({'injected_tool_results': terminal['perception']['results']}, observation,
+                                 scoped=True)):
+            raise ValueError(stage)
+
+        stage = 'install_and_readback'
+        def ticket_marker(kind):
+            return one(row for row in markers if row.get('message_type') == kind
+                       and list(row.get('request_key', ())) == key)
+
+        offer = ticket_marker('scenario_visible_pr2d')
+        cas = ticket_marker('scenario_visible_pr2d_cas')
+        readback = ticket_marker('scenario_visible_pr2d_installed_readback')
+        replaced = one(row for row in markers if row.get('message_type') == 'scenario_plan_replaced'
+                       and row.get('request_id') == rid)
+        suffix = admission['suffix_sha256']
+        installed = offer['install_cas']
+        install_fields = ('previous_revision', 'previous_suffix_sha256', 'revision', 'boundary',
+                          'suffix_sha256', 'active_command', 'terminal_primitive', 'home_ne_amsl')
+        if not (offer['basis'] == cas['basis'] == readback['basis'] == 'ASSUMED_SIM'
+                and offer['plan_sha256'] == replaced['plan_sha256'] == plan_sha
+                and str(offer['frame_id']) == str(match['frame_id'])
+                and list(offer['j']) == base['recovery']['r'][1:]
+                and all(cas[field] == installed[field] for field in install_fields)
+                and installed['previous_revision'] == replaced['previous_revision'] == key[3]
+                and installed['previous_suffix_sha256'] == key[4]
+                and installed['revision'] == replaced['revision'] == readback['revision'] == key[3] + 1
+                and installed['boundary'] == replaced['step_index']
+                and installed['suffix_sha256'] == readback['suffix_sha256'] == suffix
+                and readback['active_command'] == installed['active_command']
+                and readback['terminal_home_ne_amsl'] == installed['home_ne_amsl']
+                and cas['status'] == 'installed_slot_awaiting_readback'
+                and offer['receive_monotonic_ns'] <= request_marker['receive_monotonic_ns']
+                < cas['receive_monotonic_ns'] <= replaced['receive_monotonic_ns']
+                < readback['receive_monotonic_ns']):
+            raise ValueError(stage)
+        return {'confirmed_install': True, 'basis': 'ASSUMED_SIM', 'ticket': key,
+                'candidate': expected, 'plan_sha256': plan_sha, 'wire_plan_sha256': wire_sha,
+                'suffix_sha256': suffix}
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
+        return {'confirmed_install': False, 'basis': 'ASSUMED_SIM', 'missing_or_invalid': stage}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('trace', type=Path)

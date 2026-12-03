@@ -24,6 +24,7 @@ _SEQUENCE = (
     ("back_transition", "transition", "MC", "transitioned"),
     ("mc_return_to_home", "mc_reposition", "MC", "settled"),
 )
+_SCOPED_SEQUENCE = (_SEQUENCE[1], *_SEQUENCE[:1], *_SEQUENCE[2:])
 _RING_TOLERANCE_M = 8.0
 _ORBIT_VERTICAL_TOLERANCE_M = 10.0  # Scoped ASSUMED_SIM vertical tracking bound.
 _MIN_SWEEP_DEG = 10.0
@@ -66,7 +67,7 @@ def _detection_identity(report):
     return {key: report.get(key) for key in ("source", "t_ms", "detection", "target_status")}
 
 
-def _tools_match(receipt, perception):
+def _tools_match(receipt, perception, *, scoped=False):
     detection = _obj(perception.get("detection"))
     position = _obj(detection.get("position_estimate"))
     common = {"captured_ms": perception.get("t_ms"), "track_id": detection.get("track_ref")}
@@ -85,7 +86,7 @@ def _tools_match(receipt, perception):
              if all(row.get(key) == value for key, value in shared.items())
              and row.get("tool") in expected and row.get("data") == expected[row["tool"]]
              and _index(row.get("age_ms")) and row["age_ms"] <= 1000}
-    return tools >= {"target_status"}
+    return tools >= ({"look", "target_status"} if scoped else {"target_status"})
 
 
 def _passage(wait: Mapping) -> bool:
@@ -234,7 +235,9 @@ def verify_evidence_follow(mavlink: Iterable[Mapping], steps: Iterable[Mapping])
             or _obj(perception.get("target_status")).get("visible") is not True
             or not any(observed_identity == _detection_identity(row.get("observed_value")) for row in observations)):
         return fail("retask_request_does_not_reference_detection")
-    if not _tools_match(receipt, perception):
+    scoped = request.get("wire_v") == 2
+    sequence = _SCOPED_SEQUENCE if scoped else _SEQUENCE
+    if not _tools_match(receipt, perception, scoped=scoped):
         return fail("retask_tool_evidence_mismatch")
     observation = next(row for row in reversed(observations)
                        if observed_identity == _detection_identity(row.get("observed_value")))
@@ -242,7 +245,7 @@ def verify_evidence_follow(mavlink: Iterable[Mapping], steps: Iterable[Mapping])
                     trigger=trigger, basis="ASSUMED_SIM", assumed_bounds_sha256=bounds_hash)
 
     starts, results, handoffs = (by_type.get(key, []) for key in (_START, _RESULT, _HANDOFF))
-    if len(starts) != len(_SEQUENCE) or len(results) != len(_SEQUENCE) or len(handoffs) != 1:
+    if len(starts) != len(sequence) or len(results) != len(sequence) or len(handoffs) != 1:
         return fail("replacement_primitive_markers_missing_or_ambiguous")
     replacements = by_type.get("scenario_plan_replaced", [])
     if len(replacements) != 1:
@@ -267,13 +270,13 @@ def verify_evidence_follow(mavlink: Iterable[Mapping], steps: Iterable[Mapping])
             or hashlib.sha256(canonical).hexdigest() != proof.get("decision_digest")):
         return fail("replacement_revision_or_order_mismatch")
     planned_steps = _obj(_obj(decision.get("params")).get("plan")).get("steps")
-    if not isinstance(planned_steps, list) or len(planned_steps) != len(_SEQUENCE):
+    if not isinstance(planned_steps, list) or len(planned_steps) != len(sequence):
         return fail("replacement_plan_mismatch")
     evidence.update(revision=revision, first_step_index=first, replacement_monotonic_ns=_stamp(replacement))
     labels = [_obj(_obj(row.get("labels")).get("x1_retask")) for row in steps]
     recorded_steps = [row for row, label in zip(steps, labels) if label]
-    if len(recorded_steps) != len(_SEQUENCE) or len({row.get("step_index") for row in recorded_steps
-                                                    if _index(row.get("step_index"))}) != len(_SEQUENCE) or any(
+    if len(recorded_steps) != len(sequence) or len({row.get("step_index") for row in recorded_steps
+                                                    if _index(row.get("step_index"))}) != len(sequence) or any(
         not label and _stamp(row) >= _stamp(replacement) for row, label in zip(steps, labels)
     ):
         return fail("replacement_step_rows_missing_or_ambiguous")
@@ -285,7 +288,7 @@ def verify_evidence_follow(mavlink: Iterable[Mapping], steps: Iterable[Mapping])
         return fail("px4_peer_missing_or_ambiguous")
     peer = next(iter(peers))
     previous_end = _stamp(receipt)
-    for offset, (step, start, result, spec) in enumerate(zip(recorded_steps, starts, results, _SEQUENCE)):
+    for offset, (step, start, result, spec) in enumerate(zip(recorded_steps, starts, results, sequence)):
         primitive, kind, mode, waited = spec
         valid_primitives = (primitive, "gimbal_stare_at") if kind == "orbit" else (primitive,)
         label = _obj(_obj(step.get("labels")).get("x1_retask"))
@@ -330,7 +333,7 @@ def verify_evidence_follow(mavlink: Iterable[Mapping], steps: Iterable[Mapping])
         previous_end = _stamp(step)
 
     handoff = handoffs[0]
-    if (handoff.get("revision") != revision or handoff.get("step_index") != first + len(_SEQUENCE)
+    if (handoff.get("revision") != revision or handoff.get("step_index") != first + len(sequence)
             or handoff.get("primitive") != "vtol_land"
             or _obj(handoff.get("command")).get("kind") != "land"
             or _obj(handoff.get("command")).get("mode") != "MC"
@@ -347,6 +350,15 @@ def verify_evidence_follow(mavlink: Iterable[Mapping], steps: Iterable[Mapping])
                 and state.get("landed_state") == 1 and state.get("vtol_state") == 3 and px4
                 and px4[-1].get("landed_state") == 1 and px4[-1].get("vtol_state") == 3
                 and _stamp(marker) - _stamp(px4[-1]) <= 2_000_000_000):
+            if scoped:
+                admission = _obj(receipt.get("retask_admission"))
+                matching_home = [row for row in by_type.get("scenario_visible_pr2d_home", [])
+                                 if row.get("request_key") == admission.get("request_key")
+                                 and row.get("revision") == revision
+                                 and row.get("suffix_sha256") == admission.get("suffix_sha256")
+                                 and row.get("status") == "confirmed" and _stamp(handoff) < _stamp(row) <= _stamp(marker)]
+                if len(matching_home) != 1:
+                    return fail("scoped_landing_survey_readback_missing")
             evidence["landed_monotonic_ns"] = _stamp(px4[-1])
             return True, evidence
     return fail("px4_landing_unconfirmed")
