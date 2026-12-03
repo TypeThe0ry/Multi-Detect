@@ -1279,6 +1279,13 @@ class CollectorScenario:
         else:
             point = None
         battery = self._fresh_sample("BATTERY_STATUS", max_age_ms=age, state=state, now_ns=now_ns)
+        if clock_valid and now_ns is not None and getattr(state, "bat2_counter", None) is not None:
+            bat2 = self.motion_evidence.bat2_counter_evidence(
+                state=state, now_ns=now_ns, boot_ms=max(local_boot, boot_ms),
+            )
+            if bat2 is not None:
+                self.record({"message_type": "scenario_sitl_bat2_counter", "basis": "ASSUMED_SIM",
+                             **asdict(bat2)})
         if include_mission_first:
             wire_boot = stamp = None
             clock_quality = (Quality.VERIFIED if clock_valid else Quality.MISSING
