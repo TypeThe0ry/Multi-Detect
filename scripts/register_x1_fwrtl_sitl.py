@@ -29,7 +29,7 @@ STAGE = "/tmp/x1-fwrtl-check"
 
 
 
-_AIRFRAME_SOURCES = ("simulation/px4/airframes-main", "simulation/px4/airframes-main-elec")
+_AIRFRAME_SOURCES = ("simulation/px4/airframes-main", "simulation/px4/airframes-main-elec", "simulation/px4/airframes-main-elec-bat1")
 
 
 def _airframe_source_dir() -> str:

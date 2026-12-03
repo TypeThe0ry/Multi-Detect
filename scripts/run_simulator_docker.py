@@ -84,9 +84,9 @@ def px4_airframe_set(profile: str) -> str:
     if profile != "main":
         return "airframes"
     chosen = os.environ.get(PX4_AIRFRAME_SET_ENV, "").strip().lower()
-    if chosen not in {"", "elec"}:
-        raise DockerSimulatorPlanError(f"{PX4_AIRFRAME_SET_ENV} must be unset or elec")
-    return "airframes-main-elec" if chosen == "elec" else "airframes-main"
+    if chosen not in {"", "elec", "elec-bat1"}:
+        raise DockerSimulatorPlanError(f"{PX4_AIRFRAME_SET_ENV} must be unset, elec or elec-bat1")
+    return {"": "airframes-main", "elec": "airframes-main-elec", "elec-bat1": "airframes-main-elec-bat1"}[chosen]
 
 
 def resolve_px4_logger_mode(value: str | None = None) -> str:
