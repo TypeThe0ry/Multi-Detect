@@ -1620,6 +1620,9 @@ def _camera_stream_command(plan: CollectionPlan, environment: DockerSimEnvironme
         smoke_profile = _airframe_profile(plan.airframe)
         if smoke_profile is not None and smoke_profile.id in DELTA_TAILSITTER_SMOKE_PROFILES:
             request_wait_s = DELTA_SMOKE_SENSOR_FRAME_WAIT_S + 2.0
+    # The collector gives the startup frame 45 s. Do not let the helper use
+    # the shorter steady-state GET timeout while Gazebo is still loading.
+    first_frame_wait_s = _first_frame_wait_s() or max(45.0, request_wait_s)
     command = [
         _docker_executable(plan),
         "exec",
@@ -1630,7 +1633,8 @@ def _camera_stream_command(plan: CollectionPlan, environment: DockerSimEnvironme
         "/workspace/scripts/sim_teacher_frame_server.py",
         "--request-timeout-s",
         f"{request_wait_s:.3f}",
-        *(("--first-frame-timeout-s", str(_first_frame_wait_s())) if _first_frame_wait_s() else ()),
+        "--first-frame-timeout-s",
+        str(first_frame_wait_s),
         "--world",
         world,
         "--model-instance",

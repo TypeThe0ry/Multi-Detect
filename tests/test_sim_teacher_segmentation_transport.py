@@ -291,13 +291,18 @@ def test_collector_overlay_and_channel_are_opt_in(tmp_path, monkeypatch):
     assert not collector._has_registered_depth_camera("x500_mono_cam")
 
 
-@pytest.mark.parametrize("airframe,smoke,timeout", [
-    ("x500_mono_cam", False, 17.0),
-    ("delta_tailsitter", False, 17.0),
-    ("delta_tailsitter", True, 122.0),
-])
-def test_merged_city_startup_wait_preserves_scoped_delta_smoke_budget(
-    tmp_path, monkeypatch, airframe, smoke, timeout
+@pytest.mark.parametrize(
+    "airframe,smoke,override,request_timeout,first_frame_timeout",
+    [
+        ("x500_mono_cam", False, None, 17.0, 45.0),
+        ("delta_tailsitter_gimbal_cam", False, None, 17.0, 45.0),
+        ("delta_tailsitter", True, None, 122.0, 122.0),
+        ("delta_tailsitter_gimbal_cam", False, "180", 17.0, 180.0),
+        ("delta_tailsitter", True, "180", 122.0, 180.0),
+    ],
+)
+def test_collector_first_frame_budget_does_not_use_steady_state_timeout(
+    tmp_path, monkeypatch, airframe, smoke, override, request_timeout, first_frame_timeout
 ):
     import json
     from scripts import collect_sim_teacher_episodes as collector
@@ -305,12 +310,15 @@ def test_merged_city_startup_wait_preserves_scoped_delta_smoke_budget(
     runtime = tmp_path / "runtime.json"
     runtime.write_text(json.dumps({"sensors": [{"kind": "rgb_camera"}]}))
     plan = collector.CollectionPlan("scenario", str(runtime), "truth", "explore", 1, 1, 0, "out")
-    monkeypatch.setenv("MULTIDETECT_SIM_FIRST_FRAME_WAIT_S", "180")
+    if override is None:
+        monkeypatch.delenv("MULTIDETECT_SIM_FIRST_FRAME_WAIT_S", raising=False)
+    else:
+        monkeypatch.setenv("MULTIDETECT_SIM_FIRST_FRAME_WAIT_S", override)
     command = collector._camera_stream_command(
         replace(plan, airframe=airframe, smoke_flight=smoke), SimpleNamespace(name="episode")
     )
-    assert float(command[command.index("--request-timeout-s") + 1]) == timeout
-    assert float(command[command.index("--first-frame-timeout-s") + 1]) == 180
+    assert float(command[command.index("--request-timeout-s") + 1]) == request_timeout
+    assert float(command[command.index("--first-frame-timeout-s") + 1]) == first_frame_timeout
 
 
 def test_gimbal_segmentation_overlay_targets_image_model_root(tmp_path):
