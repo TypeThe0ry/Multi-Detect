@@ -1,0 +1,33 @@
+#!/bin/sh
+# Overlay this file only in the dedicated physical-BAT1 SITL image.
+# @name X1 delta tailsitter with gimbal and ESC BAT1 integration
+# @type VTOL Quad Tailsitter
+PX4_SIM_MODEL=${PX4_SIM_MODEL:=delta_tailsitter_gimbal_cam}
+. ${R}etc/init.d-posix/airframes/4050_gz_delta_tailsitter
+
+param set-default MNT_MODE_IN 4
+param set-default MNT_MODE_OUT 2
+param set-default MNT_RC_IN_MODE 1
+param set-default MNT_MAN_ROLL 1
+param set-default MNT_MAN_PITCH 2
+param set-default MNT_MAN_YAW 3
+param set-default MNT_RANGE_ROLL 90
+param set-default MNT_MAX_PITCH 45
+param set-default MNT_MIN_PITCH -135
+param set-default MNT_RANGE_YAW 720
+
+param set-default BAT1_SOURCE 2
+param set-default BAT1_N_CELLS 4
+param set-default BAT1_CAPACITY 6600
+param set-default BAT1_V_CHARGED 4.2
+param set-default BAT1_V_EMPTY 3.6
+param set-default BAT1_I_OVERWRITE 0
+param set-default BAT2_SOURCE -1
+param set-default SIM_BAT_DRAIN 0
+
+# Match the archived inside-70 m native RTL parameters for this overlay.
+param set-default RTL_RETURN_ALT 60
+param set-default RTL_DESCEND_ALT 73
+param set-default RTL_TYPE 0
+param set-default RTL_CONE_ANG 0
+param set-default RTL_LAND_DELAY 0

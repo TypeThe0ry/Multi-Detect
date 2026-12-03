@@ -1,0 +1,18 @@
+{
+  "schema": "x1.physical_battery.cpu_case.v1",
+  "id": "mc-battery-integrated-return-inside-57-60",
+  "profile": "profile.json",
+  "faults": "faults.json",
+  "scope": "ASSUMED_SIM/SITL-only",
+  "dispatch": false,
+  "trigger": {
+    "mode": "MC",
+    "armed": true,
+    "airborne": true,
+    "max_radius_m": 8,
+    "height_above_home_m": [70, 72],
+    "max_speed_mps": 2,
+    "soc_pct": [57, 60],
+    "max_sample_age_ms": 500
+  }
+}
