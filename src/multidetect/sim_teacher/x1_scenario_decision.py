@@ -46,7 +46,7 @@ def _emit_audit(audit, **record):
         pass
 
 
-def llama_decisions(port, sentence, *, audit=None, wire_version=1):
+def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_decision=False):
     """Return a backend that can synchronously audit each outbound model turn."""
     def post(request):
         rendered = render_x1_request(task=sentence, base_request=request)
@@ -81,17 +81,27 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1):
         ]}
         req = Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
                       {"Content-Type": "application/json"})
+        timeout_s = 2.5
+        if fl17_cpu_decision:
+            # Leave time to parse and return the decision before the absolute ticket deadline.
+            remaining_s = (request["deadline_ms"] - time.monotonic_ns() // 1_000_000) / 1000
+            from multidetect.autonomy.x1_sitl_policy import FL17_CPU_DECISION_MS
+
+            timeout_s = min(FL17_CPU_DECISION_MS / 1000, remaining_s) - 0.25
+            if timeout_s <= 0:
+                raise TimeoutError("no HTTP budget remains on the ticket")
         if audit is not None:
             perception = request.get("perception")
             call_index = perception.get("call_index", 0) if isinstance(perception, dict) else 0
             identity = {"request_id": request.get("request_id"), "call_index": call_index}
             _emit_audit(audit, kind="turn_sent", **identity, request=request,
-                        messages=body["messages"], body=body, body_json=req.data.decode("utf-8"))
+                        messages=body["messages"], body=body, body_json=req.data.decode("utf-8"),
+                        **({"sent_monotonic_ns": time.monotonic_ns()} if fl17_cpu_decision else {}))
             started_ns = time.monotonic_ns()
         wire = None
         backend_error = None
         try:
-            with urlopen(req, timeout=2.5) as response:
+            with urlopen(req, timeout=timeout_s) as response:
                 wire = json.loads(response.read(65_536))["choices"][0]["message"]["content"]
         except Exception as exc:
             if audit is not None:
@@ -101,6 +111,7 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1):
             if audit is not None:
                 _emit_audit(audit, kind="turn_result", **identity,
                             latency_ms=(time.monotonic_ns() - started_ns) / 1_000_000,
+                            **({"http_timeout_s": timeout_s} if fl17_cpu_decision else {}),
                             model_output=wire if backend_error is None else None, backend_error=backend_error)
         return wire
     post.x1_wire_version = wire_version
@@ -197,7 +208,7 @@ class DecisionTick:
                  build_proof=None, cpu_replay=False, native_port=None, decision_cadence_s=0, tool_runner=None,
                  replace_remaining=None, recorded_cadence_followup=False, audit=None, target_cadence_only=False,
                  mission_first_policy=None, mission_first_event=None, scoped_retask_task=None,
-                 visible_wire=False, sitl_transport=False):
+                 visible_wire=False, sitl_transport=False, fl17_cpu_decision=False):
         if not math.isfinite(decision_cadence_s) or decision_cadence_s < 0:
             raise ValueError("decision cadence must be finite and nonnegative")
         if cpu_replay and (gimbal_port is not None or native_port is not None):
@@ -231,6 +242,7 @@ class DecisionTick:
             capabilities=frozenset(package.document["capabilities"]),
             sitl_transport=sitl_transport is True and not cpu_replay,
             session_wire_version=getattr(backend, 'x1_wire_version', 1) if visible_wire is True else 1,
+            fl17_cpu_decision=fl17_cpu_decision,
         )
         if self.executor.visible_wire_enabled and self.native is not None:
             self.native.audit_wire_v2 = True
@@ -443,16 +455,23 @@ class DecisionTick:
                        frame_id=str(frame.frame_id), **evidence_gaps)
         if self.audit is not None:
             if self.executor.visible_wire_enabled:
+                energy = {}
+
                 def source_proof(decision, source):
                     if decision.action == 'retask':
                         # Retask requires actual same-ticket tool observations and CAS.
                         raise X1PlanError('source_retask_unverified', 'tool evidence not yet available')
-                    return self.build_proof(decision, source) if self.build_proof else None
+                    proof = self.build_proof(decision, source) if self.build_proof else None
+                    if self.executor.fl17_cpu_decision and decision.action == "return" and proof is not None:
+                        energy.update(available_energy_wh=proof.available_energy_wh,
+                                      required_energy_wh=proof.required_energy_wh)
+                    return proof
 
                 audit = self.executor.preview_visible_admission(request, build_proof=source_proof)
                 _emit_audit(self.audit, kind='wire_v2_source', request_id=request['request_id'],
                             request_sha256=canonical_sha256({k: v for k, v in request.items() if k != 'perception'}),
-                            evidence_gaps=evidence_gaps, **audit)
+                            evidence_gaps=evidence_gaps, **audit,
+                            **({"executor_energy": energy} if energy else {}))
             _emit_audit(self.audit, kind="request_opened", request_id=request["request_id"], request=request)
         if event_due:
             self.last_requested = event_id
@@ -685,6 +704,9 @@ class DecisionTick:
         self.last_admission = admission, proof, now, wire
         cadence_continue = request.get("trigger") == "cadence" and admission.action == "continue"
         trace = {}
+        if self.executor.fl17_cpu_decision and admission.action == "return" and proof is not None:
+            trace["executor_energy"] = {"available_energy_wh": proof.available_energy_wh,
+                                        "required_energy_wh": proof.required_energy_wh}
         if self.executor.visible_wire_enabled and admission.action in {'return', 'land-now'}:
             trace['native_commands'] = [dict(row) for row in native_history[native_before:]]
         if self.provenance and not cadence_continue:

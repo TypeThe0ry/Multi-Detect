@@ -9,6 +9,7 @@ from . import x1_mission_first as mf
 _MISSION_FIRST_SEAL = object()
 _ISSUED = WeakValueDictionary()
 MC_BATTERY_PROFILE_ID = "x1-mission-first-mc-battery-v1"
+FL17_CPU_DECISION_MS = 15_000
 MC_LONG_RETURN_CASE = "mc-battery-drop-return-long-57"
 MC_LONG_RETURN_PROFILE = "x1-mission-first-mc-battery-return-long-v1"
 # The historical case/profile identifiers remain stable across floor changes.

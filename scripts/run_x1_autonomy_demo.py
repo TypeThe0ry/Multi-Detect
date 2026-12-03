@@ -712,7 +712,7 @@ def bounded_battery_reading(package, snapshot):
     return BatteryReading(float(pct), stamp, remaining_wh, absolute_error_wh, stamp)
 
 
-def demo_perception(package, profile, dem, steps, *, max_calls=3):
+def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decision=False):
     """Publish readbacks and labelled SIM fixtures, never collector vehicle ports."""
     from scripts.collect_sim_teacher_episodes import _gimbal_readback
 
@@ -754,10 +754,16 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3):
                                     gazebo_body_joints=hold.gazebo_body_joints)
         current.gimbal = GimbalReading(received_ns // 1_000_000, readback, geometry.get("angle_range_deg"))
 
+    tool_timing = {}
+    if fl17_cpu_decision:
+        from multidetect.autonomy.x1_sitl_policy import FL17_CPU_DECISION_MS
+
+        tool_timing = {"total_ms": FL17_CPU_DECISION_MS, "fl17_cpu_decision": True}
     return (ToolRunner(PerceptionSources(route=lambda: current.route, gimbal=lambda: current.gimbal,
                                          battery_from_snapshot=lambda state: bounded_battery_reading(package, state),
                                          dem=dem, profile=profile,
-                                         injected_target=lambda: current.injected_target), max_calls=max_calls), publish)
+                                         injected_target=lambda: current.injected_target), max_calls=max_calls,
+                       **tool_timing), publish)
 
 
 def evidence_follow_backend(path, *, cadence=False):
@@ -832,9 +838,11 @@ def make_scenario(args, mission, steps, record):
                 with lock, audit_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(row, allow_nan=False) + "\n")
         decision_sentence = getattr(args, "decision_sentence", None) or args.sentence
+        fl17_cpu_decision = getattr(args, "fl17_cpu_decision", False)
         backend = (llama_decisions(args.decision_port, decision_sentence,
                                    **({} if audit_sink is None else {"audit": audit_sink}),
-                                   **({"wire_version": 2} if visible_wire else {}))
+                                   **({"wire_version": 2} if visible_wire else {}),
+                                   **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}))
                    if fixture is None
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
         profile = load_airframe_profile(PROFILE)
@@ -873,6 +881,8 @@ def make_scenario(args, mission, steps, record):
 
         extra = {"decision_cadence_s": cadence_s, "audit": audit_sink,
                  "target_cadence_only": getattr(args, "target_cadence_only", False)}
+        if fl17_cpu_decision:
+            extra["fl17_cpu_decision"] = True
         if capability is not None:
             event_path = args.output / "mission-first-events.jsonl"
             with event_path.open("x", encoding="utf-8"):
@@ -898,7 +908,8 @@ def make_scenario(args, mission, steps, record):
             tool_options = ({"max_calls": args.decision_tool_budget}
                             if getattr(args, "decision_tool_budget", None) is not None else {})
             extra["tool_runner"], perception_tick = demo_perception(
-                package, profile, mission["terrain"], steps, **tool_options)
+                package, profile, mission["terrain"], steps,
+                **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}), **tool_options)
         if fixture is not None and cadence_s:
             extra["recorded_cadence_followup"] = True
 
@@ -1264,6 +1275,14 @@ def run(args, *, post, launch=fly):
                 "clock": "PX4 LOCAL_POSITION_NED.time_boot_ms at first route tick",
                 "faults": [asdict(fault) for fault in faults], "decision_port": args.decision_port,
             }
+            if getattr(args, "fl17_cpu_decision", False):
+                from multidetect.autonomy.x1_sitl_policy import FL17_CPU_DECISION_MS
+
+                record["contingency_scenario"]["decision_timing"] = {
+                    "basis": "ASSUMED_SIM", "mode": "fl17_cpu_decision", "event": "battery_drop",
+                    "extended_action": "return", "ticket_and_tool_cap_ms": FL17_CPU_DECISION_MS,
+                    "http_deadline_margin_ms": 250,
+                }
             if cadence_s:
                 record["contingency_scenario"]["decision_cadence_s"] = cadence_s
             if getattr(args, "perception_tools", False) or getattr(args, "recorded_retask", None) is not None:
@@ -1547,6 +1566,7 @@ def main(argv=None, *, shared_post=None):
     parser.add_argument('--decision-wire-v2', action='store_true', help='opt in to SITL-only recovery wire')
     parser.add_argument('--decision-session-wire-version', type=int, choices=(1, 2), default=1,
                         help='trusted capability of the checkpoint served by --decision-port (FL13: 1)')
+    parser.add_argument("--fl17-cpu-decision", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--decision-audit", type=Path, help="append exact decision turns and receipts to JSONL")
     parser.add_argument("--decision-tool-budget", type=int, choices=range(4),
                         help="cap perception calls without extending the decision deadline")
@@ -1591,6 +1611,15 @@ def main(argv=None, *, shared_post=None):
         parser.error("--decision-port requires --contingency-scenario or --decision-cadence-s")
     if args.live_evidence_bounds is not None and not args.generate_live_evidence:
         parser.error("--live-evidence-bounds requires --generate-live-evidence")
+    if args.fl17_cpu_decision and not (
+        shared_post is not None and args.decision_port is not None
+        and args.decision_wire_v2 and args.decision_session_wire_version == 2
+        and args.mission_first_profile == assumptions.MC_LONG_RETURN_PROFILE
+        and args.perception_tools and args.decision_tool_budget == 1
+        and list(args.inject_fault) == ["battery_drop"] and args.decision_cadence_s == 0
+        and args.recorded_retask is None
+    ):
+        parser.error("--fl17-cpu-decision requires the long-57 wire-v2 SITL suite")
     if args.decision_port is not None and not 1 <= args.decision_port <= 65535:
         parser.error("--decision-port must be between 1 and 65535")
     if args.decision_audit is not None and (args.decision_port is None or args.decision_audit.exists()):

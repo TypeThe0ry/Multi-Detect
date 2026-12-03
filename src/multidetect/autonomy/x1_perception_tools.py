@@ -580,15 +580,19 @@ class ToolRunner:
         max_calls=3,
         per_call_ms=150,
         total_ms=2_500,
+        fl17_cpu_decision=False,
         max_age_ms=_MAX_OBSERVATION_AGE_MS,
         clock_ms=_now_ms,
         detector_config: DetectorConfig | None = None,
         detector_provider: DetectorProvider | None = None,
     ):
+        from .x1_sitl_policy import FL17_CPU_DECISION_MS
+
+        max_total_ms = FL17_CPU_DECISION_MS if fl17_cpu_decision and max_calls <= 1 else 3_000
         for value, lower, upper in (
             (max_calls, 0, _MAX_CALLS),
             (per_call_ms, 1, 3_000),
-            (total_ms, 1, 3_000),
+            (total_ms, 1, max_total_ms),
             (max_age_ms, 1, _MAX_OBSERVATION_AGE_MS),
         ):
             if type(value) is not int or not lower <= value <= upper:
