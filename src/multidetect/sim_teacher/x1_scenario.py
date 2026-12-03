@@ -202,7 +202,9 @@ class ScenarioTimeline:
             raise
 
     def _restore(self, index, fault, reason):
-        self._finish_restore(index, fault, reason, self.transport.restore(fault))
+        details = self.transport.restore(fault)
+        self._finish_restore(index, fault, reason, details)
+        return details
 
     def _finish_restore(self, index, fault, reason, details):
         ramp = self.wind_ramp
@@ -214,8 +216,17 @@ class ScenarioTimeline:
         del self.active[index]
         self._mark(fault, index, "restored", fault.end_ms, reason=reason, applied=dict(details))
 
-    def close(self, *, completed=False):
+    def close(self, *, completed=False, terminal_native_return=False):
         errors = []
+        pending = self.edges[self.next_edge:]
+        terminal_off = None
+        if (completed and terminal_native_return and len(pending) == 1
+                and not pending[0][1] and pending[0][3].kind == "battery_drop"
+                and pending[0][2] in self.active
+                and getattr(self.transport, "battery_cut_until_boot_exit", False)):
+            stamp = self.clock()
+            if stamp is not None and self.last <= stamp < self.origin + pending[0][0]:
+                terminal_off = pending[0][2]
         try:
             self._poll_wind(wait=True)
         except Exception as exc:
@@ -227,7 +238,12 @@ class ScenarioTimeline:
             # bounded retry of the exact baseline, never another ramp sample.
             for _ in range(2 if is_ramped_wind else 1):
                 try:
-                    self._restore(index, fault, "episode_exit")
+                    details = self._restore(index, fault, "episode_exit")
+                    if (index == terminal_off and details.get("parameters_restored") is False
+                            and details.get("recovery", {}).get("status") == "deferred_to_owned_boot_exit"):
+                        self._mark(fault, index, "terminal_edge", fault.end_ms,
+                                   reason="confirmed_native_return_landed_before_window_end")
+                        self.next_edge += 1
                     break
                 except Exception as exc:
                     details = {"applied": ramp.applied()} if is_ramped_wind else {}
@@ -473,13 +489,13 @@ class ScenarioWorker:
         if self.error is not None:
             raise RuntimeError(f"X1 scenario worker failed: {self.error}") from self.error
 
-    def close(self, *, completed=False):
+    def close(self, *, completed=False, terminal_native_return=False):
         if self.thread is None:
             return
         self.stop.set()
         self.thread.join()
         self.thread = None
-        self.timeline.close(completed=completed)
+        self.timeline.close(completed=completed, terminal_native_return=terminal_native_return)
         self.check()
 
 
@@ -1371,7 +1387,13 @@ class CollectorScenario:
         from .x1_visible_provider import SitlVisibleProvider
 
         try:
-            self.worker.close(completed=completed)
+            native = getattr(self, "native", None)
+            decision = getattr(self, "decision", None)
+            terminal_native_return = (
+                completed and getattr(getattr(decision, "executor", None), "fl17_cpu_decision", False)
+                and native is not None and native.confirmed("return") and native.landed() is not None
+            )
+            self.worker.close(completed=completed, terminal_native_return=terminal_native_return)
         finally:
             if self._visible_nominal_mc:
                 self.retask.clear_nominal_mc()

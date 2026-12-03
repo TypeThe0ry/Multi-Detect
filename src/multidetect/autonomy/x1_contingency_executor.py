@@ -540,6 +540,7 @@ class _Ticket:
     t_ms: int
     event_id: int
     deadline_ms: int
+    standard_deadline_ms: int
     hold_refs: tuple[str, ...]
     visible_request_json: str | None = None
     source_frame: RuntimeFrame | None = None
@@ -556,13 +557,18 @@ class X1ContingencyExecutor:
     def __init__(self, mission, vehicle, package: MissionPackage, envelope: X1Envelope, *,
                  claim_native: Callable[[], bool],
                  capabilities: frozenset[str] = frozenset(),
-                 sitl_transport: bool = False, session_wire_version: int = 1):
-        from .x1_sitl_policy import matches_package
+                 sitl_transport: bool = False, session_wire_version: int = 1,
+                 fl17_cpu_decision: bool = False):
+        from .x1_sitl_policy import MC_LONG_RETURN_PROFILE, matches_package
 
         self.visible_wire_enabled = (
             sitl_transport is True and type(session_wire_version) is int and session_wire_version == 2
             and matches_package(getattr(envelope, '_mission_first_policy', None), package)
         )
+        if fl17_cpu_decision and (not self.visible_wire_enabled
+                or envelope._mission_first_policy.profile_id != MC_LONG_RETURN_PROFILE):
+            raise ValueError("FL17 CPU decision budget requires the verified long-57 SITL scope")
+        self.fl17_cpu_decision = fl17_cpu_decision
         self.mission = mission
         self.vehicle = vehicle
         self.package = package  # Original operator-admitted package (never from the model).
@@ -612,12 +618,18 @@ class X1ContingencyExecutor:
             if type(t_ms) is not int or t_ms < 0 or event_id >= 2**53:
                 raise ValueError("invalid cadence clock or sequence")
             deadline = t_ms + MAX_DECISION_AGE_MS
+        standard_deadline = deadline
+        if (self.fl17_cpu_decision and ticket_kind == "event" and event["type"] == "battery_drop"
+                and event["source"] == "mavlink"):
+            from .x1_sitl_policy import FL17_CPU_DECISION_MS
+
+            deadline = event["t_ms"] + FL17_CPU_DECISION_MS
         if remaining_plan_sha256 is not None:
             remaining_plan_sha256 = require_sha256(remaining_plan_sha256, "remaining_plan_sha256")
         progress = None if mission_progress is None else dict(mission_progress)
         self._seq += 1
         ticket = _Ticket(require_token(f"{run_id}:{self._seq}"), snapshot["revision"], t_ms, event_id,
-                         deadline, tuple(holds))
+                         deadline, standard_deadline, tuple(holds))
         self._ticket = ticket
         request = {"schema": REQUEST_SCHEMA, "request_id": ticket.request_id, "event_id": ticket.event_id,
                    "deadline_ms": ticket.deadline_ms,
@@ -731,7 +743,8 @@ class X1ContingencyExecutor:
                 or frame.event_id != ticket.event_id):
             return Admission("rejected", "superseded_mission_or_event", d.action)
         if (type(now_ms) is not int or type(frame.t_ms) is not int
-                or not ticket.t_ms <= now_ms <= ticket.deadline_ms
+                or not ticket.t_ms <= now_ms <= (
+                    ticket.deadline_ms if d.action == "return" else ticket.standard_deadline_ms)
                 or not ticket.t_ms <= frame.t_ms <= now_ms or now_ms - frame.t_ms > MAX_FRAME_AGE_MS):
             return Admission("rejected", "decision_or_frame_stale", d.action)
         if d.action == "loiter" and d.params["hold_ref"] not in ticket.hold_refs:
