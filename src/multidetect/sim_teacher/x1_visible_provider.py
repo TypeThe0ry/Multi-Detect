@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 from hashlib import file_digest, sha256
 from pathlib import Path, PurePosixPath
+from selectors import DefaultSelector, EVENT_READ
 from threading import Event, Lock, Thread
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
@@ -52,11 +53,11 @@ from .x1_sitl_electrical_counter import (
 )
 from .x1_mc_stress import sign_mc_stress
 from .x1_native_handoff import px4_mode
-from .x1_position_truth import TOPIC, live_listener_batch, live_position_truth
+from .x1_position_truth import TOPIC, LiveTruthSample, live_position_truth
 
-# Two samples prove publisher continuity within one boot-guarded read.
-# At ~50 Hz, waiting for four adds ~40 ms before either can reach the cache.
-_TRUTH_BURST = 2
+_TRUTH_WINDOW = 8
+_TRUTH_IDLE_S = 4
+_TRUTH_RECORD_BYTES = 8192
 _TRUTH_HISTORY = 32
 _TRUTH_PREFIX_BYTES = 256
 
@@ -93,13 +94,15 @@ _MENU = (
 )
 _READ_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError)
 
-# Bind each finite burst to the same PX4 PID and kernel start tick on both
-# sides of the read. Two separate host `docker top` calls delayed publication
-# of an otherwise in-window sample. Use the immutable inspected container ID
-# and keep both guards inside the listener's own exec transaction.
-_TRUTH_EXEC = r"""
+# Read PID and kernel start tick in the inspected container.
+_PX4_PROCESS_IDENTITY = r"""
 px4=$1
 shift
+process_tick() {
+    IFS= read -r stat 2>/dev/null < "/proc/$1/stat" || return 1
+    set -- ${stat##*) }
+    [ "$#" -ge 20 ] && printf '%s\n' "${20}"
+}
 identity() {
     found=
     for proc in /proc/[0-9]*; do
@@ -107,14 +110,15 @@ identity() {
         [ "$comm" = px4 ] || continue
         [ "$(readlink "$proc/exe")" = "$px4" ] || continue
         [ -z "$found" ] || return 1
-        IFS= read -r stat < "$proc/stat" || return 1
         pid=${proc##*/}
-        set -- ${stat##*) }
-        [ "$#" -ge 20 ] || return 1
-        found=$pid:${20}
+        tick=$(process_tick "$pid") || return 1
+        found=$pid:$tick
     done
     [ -n "$found" ] && printf '%s\n' "$found"
 }
+"""
+# Electrical counter polling still needs a finite, fully guarded transaction.
+_TRUTH_EXEC = _PX4_PROCESS_IDENTITY + r"""
 before=$(identity) || { printf 'x1-truth: pid unavailable\n' >&2; exit 74; }
 "$@"
 status=$?
@@ -126,6 +130,42 @@ fi
 printf '\nX1-PX4-BOOT %s\n' "$before"
 exit "$status"
 """
+# Keep one Docker exec. Short local listener windows bound the age anchor
+# and periodically check the unique PX4 identity. Release each complete
+# notification only after rechecking the guarded process, without waiting for
+# the last notification. PX4 client stdout needs line buffering on a pipe.
+_TRUTH_STREAM_EXEC = _PX4_PROCESS_IDENTITY + r"""
+boot_changed() { printf '\nX1-PX4-BOOT-CHANGED\n'; exit 75; }
+command -v stdbuf >/dev/null || exit 74
+boot=$(identity) || exit 74
+pid=${boot%:*}
+while :; do
+    printf 'X1-READY %s\n' "$boot" || exit
+    IFS= read -r request || exit 0
+    [ "$request" = X1-LISTEN ] || exit 74
+    [ "$(identity)" = "$boot" ] || boot_changed
+    (
+        LC_ALL=C stdbuf -oL "$@" </dev/null
+        printf '\nX1-DONE %s\n' "$?"
+    ) | while IFS= read -r line; do
+        case $line in
+            '    dead_reckoning: True'|'    dead_reckoning: False')
+                [ "$(readlink "/proc/$pid/exe")" = "$px4" ] &&
+                    [ "$(process_tick "$pid")" = "${boot#*:}" ] || boot_changed
+                printf '%s\nX1-SAMPLE %s\n' "$line" "$boot" || exit
+                ;;
+            X1-DONE\ *)
+                [ "$(identity)" = "$boot" ] || boot_changed
+                printf '%s\n' "$line" || exit
+                ;;
+            *) printf '%s\n' "$line" || exit ;;
+        esac
+    done || exit "$?"
+done
+"""
+_TRUTH_READY = re.compile(rb"X1-READY ([0-9]+:[0-9]+)\n")
+_TRUTH_SAMPLE = re.compile(rb"X1-SAMPLE ([0-9]+:[0-9]+)\n")
+_TRUTH_DONE = re.compile(rb"X1-DONE ([0-9]+)\n")
 _TRUTH_BOOT = re.compile(rb"\nX1-PX4-BOOT ([0-9]+:[0-9]+)\n\Z")
 _TRUTH_BOOT_CHANGED = b"\nX1-PX4-BOOT-CHANGED\n"
 
@@ -276,7 +316,7 @@ class SitlVisibleProvider:
         self._truth_diagnostics = truth_diagnostics
         self._truth_started_us = self._truth_exited_us = None
         self._truth_exception = self._truth_trace_error = None
-        self._truth_sequence = 0
+        self._truth_sequence = self._truth_epoch = 0
         self._truth_container_id = None
         self.native = strict_json_loads(template_bytes, name="visible template")[
             "px4_native_parameters"
@@ -422,7 +462,7 @@ class SitlVisibleProvider:
         with self.lock:
             self.generation += 1
             self.parameters = self.sample = None
-            self._truth_samples, self._truth_gap = (), "mc_truth_scope_mismatch"
+            self._invalidate_truth("mc_truth_scope_mismatch")
         yield
         try:
             parameters = self._parameters(get_param)
@@ -615,106 +655,173 @@ printf '\nX1-VEHICLE-AFTER\n'
             self._run_truth_poll(docker, container_id)
         except Exception as exc:
             self._truth_exception = self._exception_details(exc)
-            self._clear_truth("mc_truth_listener_unavailable")
+            self._clear_truth("mc_truth_invalid_fields" if str(exc) == "mc_truth_invalid_fields"
+                              else "mc_truth_listener_unavailable")
         finally:
             self._truth_exited_us = time.monotonic_ns() // 1000
             self._trace_truth("exited", gap=self._truth_gap)
 
+    @contextmanager
+    def _truth_stream(self, argv):
+        # A selector bounds shutdown even when PX4 or the Docker client stalls.
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, bufsize=0) as proc:
+            with DefaultSelector() as selector:
+                selector.register(proc.stdout, EVENT_READ)
+
+                def lines():
+                    pending = b""
+                    deadline = time.monotonic() + _TRUTH_IDLE_S
+                    while not self.stop.is_set():
+                        if not selector.select(0.1):
+                            if time.monotonic() < deadline:
+                                continue
+                            raise TimeoutError("truth stream idle")
+                        chunk = proc.stdout.read(_TRUTH_RECORD_BYTES)
+                        if not chunk:
+                            raise OSError(f"truth stream closed (exec status {proc.poll()})")
+                        deadline = time.monotonic() + _TRUTH_IDLE_S
+                        *complete, pending = (pending + chunk).split(b"\n")
+                        if len(pending) > _TRUTH_RECORD_BYTES:
+                            raise ValueError("mc_truth_invalid_fields")
+                        for line in complete:
+                            if self.stop.is_set():
+                                return
+                            yield line + b"\n"
+
+                try:
+                    yield proc.stdin, lines()
+                finally:
+                    proc.stdin.close()
+                    try:
+                        proc.wait(timeout=0.25)
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=0.25)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+
     def _run_truth_poll(self, docker, container_id):
-        # Separate worker: a slow listener cannot delay battery/reset reads or control.
-        listener = (_PX4 + "-listener", TOPIC, "-i", "0", "-n", str(_TRUTH_BURST))
-        argv = [docker, "exec", container_id, "/bin/sh", "-c", _TRUTH_EXEC, "x1-truth", _PX4, *listener]
+        listener = (_PX4 + "-listener", TOPIC, "-i", "0", "-n", str(_TRUTH_WINDOW))
+        argv = [docker, "exec", "-i", container_id, "/bin/sh", "-c", _TRUTH_STREAM_EXEC,
+                "x1-truth", _PX4, *listener]
         boot = None
-        last_hrt = None
-        while not self.stop.is_set():
-            with self.lock:
-                params = self.parameters
-            if params is None:
-                self.stop.wait(0.04)
-                continue
-            binding = (self.identity, params.generation, params.parameter_sha256, params.generation)
-            result = exc_info = reason = None
-            out = err = b""
-            parsed = False
-            readings = ()
-            fatal = False
-            begin = time.monotonic_ns() // 1000
-            try:
-                result = subprocess.run(argv, capture_output=True, timeout=4, check=False)
-                end = time.monotonic_ns() // 1000
-                out, err = result.stdout, result.stderr
-                tag = _TRUTH_BOOT.search(out)
-                if tag is not None:
-                    out = out[:tag.start()]
-                    observed_boot = tag[1].decode("ascii")
-                    if boot is not None and boot != observed_boot:
-                        reason, fatal = "mc_truth_boot_changed", True
-                    boot = observed_boot
-                elif out.endswith(_TRUTH_BOOT_CHANGED):
-                    out = out[:-len(_TRUTH_BOOT_CHANGED)]
-                    reason, fatal = "mc_truth_boot_changed", True
-                if reason is None:
-                    if tag is None or result.returncode:
-                        reason = "mc_truth_listener_unavailable"
-                    else:
-                        # Keep ASCII parser strict, and hash the unchanged raw bytes in trace.
-                        readings = live_listener_batch(out.decode("utf-8"), begin, end, binding,
-                                                       px4_pid=boot, count=_TRUTH_BURST)
-                        parsed = True
-            except _READ_ERRORS as exc:
-                end = time.monotonic_ns() // 1000
-                if isinstance(exc, subprocess.TimeoutExpired):
-                    out, err = exc.stdout, exc.stderr
-                exc_info = self._exception_details(exc)
-                code = str(exc)
-                reason = (code if code in {"mc_truth_invalid_fields", "mc_truth_stale"}
-                          else "mc_truth_invalid_fields" if result is not None
-                          else "mc_truth_listener_unavailable")
-            fresh = []
-            if parsed:
-                for reading in readings:
-                    hrt = reading.row["timestamp"], reading.row["timestamp_sample"]
-                    if last_hrt is not None:
-                        if any(a < b for a, b in zip(hrt, last_hrt, strict=True)):
-                            reason, fatal = "mc_truth_hrt_not_increasing", True
-                            break
-                        if hrt == last_hrt:
-                            continue  # The first notification may repeat the prior publication.
-                    fresh.append(reading)
-                    last_hrt = hrt
-            with self.lock:
-                if self.parameters is not params and reason is None:
-                    reason = "mc_truth_scope_mismatch"
-                if reason is None:
-                    self._truth_samples = (*self._truth_samples, *fresh)[-_TRUTH_HISTORY:]
-                    self._truth_gap = "mc_truth_insufficient_samples"
-                else:
-                    self._truth_samples, self._truth_gap = (), reason
-                if self._truth_diagnostics:
-                    self._truth_sequence += 1
-                sequence = self._truth_sequence
-                cache_count = len(self._truth_samples)
+        params = last_hrt = begin = None
+        raw = bytearray()
+        number = 0
+        measurements = []
+        with self._truth_stream(argv) as (control, lines):
+            for line in lines:
+                if line == _TRUTH_BOOT_CHANGED.lstrip(b"\n"):
+                    self._clear_truth("mc_truth_boot_changed")
+                    return
+                if ready := _TRUTH_READY.fullmatch(line):
+                    if boot is not None and boot != ready[1]:
+                        self._clear_truth("mc_truth_boot_changed")
+                        return
+                    if begin is not None:
+                        raise ValueError("mc_truth_invalid_fields")
+                    boot = ready[1]
+                    with self.lock:
+                        params = self.parameters
+                        begin = time.monotonic_ns() // 1000
+                    if control.write(b"X1-LISTEN\n") != len(b"X1-LISTEN\n"):
+                        raise OSError("short truth stream control write")
+                    raw.clear()
+                    number = 0
+                    measurements.clear()
+                elif sample := _TRUTH_SAMPLE.fullmatch(line):
+                    if boot is None or sample[1] != boot:
+                        self._clear_truth("mc_truth_boot_changed")
+                        return
+                    if begin is None or number >= _TRUTH_WINDOW:
+                        raise ValueError("mc_truth_invalid_fields")
+                    received = time.monotonic_ns() // 1000
+                    number += 1
+                    if params is not None:
+                        try:
+                            binding = (self.identity, params.generation, params.parameter_sha256, params.generation)
+                            reading = LiveTruthSample.read_stream(
+                                raw.decode("utf-8"), begin, received, binding,
+                                px4_pid=boot.decode("ascii"), number=number,
+                            )
+                        except ValueError as exc:
+                            reason = str(exc)
+                            self._clear_truth(reason if reason == "mc_truth_stale" else "mc_truth_invalid_fields")
+                        else:
+                            hrt = reading.row["timestamp"], reading.row["timestamp_sample"]
+                            if last_hrt is not None and any(a < b for a, b in zip(hrt, last_hrt, strict=True)):
+                                self._clear_truth("mc_truth_hrt_not_increasing")
+                                return
+                            duplicate = hrt == last_hrt
+                            last_hrt = hrt
+                            if not duplicate:
+                                measurement = self._cache_truth(params, reading, received)
+                                if measurement is not None:
+                                    measurements.append(measurement)
+                    raw.clear()
+                elif done := _TRUTH_DONE.fullmatch(line):
+                    if begin is None:
+                        raise ValueError("mc_truth_invalid_fields")
+                    status = int(done[1])
+                    if status or not number or raw.strip():
+                        self._clear_truth("mc_truth_listener_unavailable" if status or not number
+                                          else "mc_truth_invalid_fields")
+                    if self._truth_diagnostics:
+                        end = time.monotonic_ns() // 1000
+                        self._trace_truth("stream_window", boot=boot.decode("ascii"), begin_us=begin,
+                                          end_us=end, elapsed_us=end - begin, exit_code=status,
+                                          notifications=number, samples=measurements[:],
+                                          cache_count=len(self._truth_samples), gap=self._truth_gap,
+                                          tail=_truth_summary(raw))
+                    begin = None
+                    # Topic can be absent before startup. Avoid a hot retry loop.
+                    if status or not number:
+                        self.stop.wait(0.04)
+                elif begin is not None:
+                    raw.extend(line)
+                    if len(raw) > _TRUTH_RECORD_BYTES:
+                        raise ValueError("mc_truth_invalid_fields")
+                elif line.strip():
+                    raise ValueError("mc_truth_invalid_fields")
+
+    def _cache_truth(self, params, reading, received):
+        with self.lock:
+            if self.parameters is not params:
+                return None  # A window authorised before a fault cannot seed the new generation.
+            # Stamp after validation, under the cache lock. A frame may only
+            # use evidence committed before its receive time.
+            cached = time.monotonic_ns() // 1000
+            if cached - reading.oldest_host_us > MAX_AGE_US:
+                self._invalidate_truth("mc_truth_stale")
+                return None
+            reading = replace(reading, host_end_us=cached)
+            self._truth_samples = (*self._truth_samples, reading)[-_TRUTH_HISTORY:]
+            self._truth_gap = "mc_truth_insufficient_samples"
             if self._truth_diagnostics:
-                self._trace_truth("poll", sequence=sequence, listener=list(listener), boot=boot,
-                                  generation=params.generation, begin_us=begin, end_us=end,
-                                  elapsed_us=end - begin, exit_code=result.returncode if result else None,
-                                  stdout=_truth_summary(out), stderr=_truth_summary(err), parsed=parsed,
-                                  samples=[{"hrt_us": r.row["timestamp"],
-                                            "sample_hrt_us": r.row["timestamp_sample"],
-                                            "raw_sha256": r.sha256} for r in readings],
-                                  cache_count=cache_count, gap=reason, exception=exc_info)
-            if fatal:
-                return
-            self.stop.wait(0.01)
+                self._truth_sequence += 1
+                return {"sequence": self._truth_sequence, "hrt_us": reading.row["timestamp"],
+                        "sample_hrt_us": reading.row["timestamp_sample"], "raw_sha256": reading.sha256,
+                        "received_us": received, "cached_us": cached,
+                        "publication_to_cache_upper_us": cached - reading.oldest_host_us
+                        - (reading.row["timestamp"] - reading.row["timestamp_sample"])}
+        return None
 
     def _clear_truth(self, reason):
         with self.lock:
-            self._truth_samples, self._truth_gap = (), reason
+            self._invalidate_truth(reason)
+
+    def _invalidate_truth(self, reason):
+        # Caller holds the lock, including on the battery-write edge.
+        self._truth_samples, self._truth_gap = (), reason
+        self._truth_epoch += 1
 
     def mc_bounds_readback(self, position, path, *, diagnostics=None):
         """Join the latest cached samples to this frame; no I/O or power certification."""
         with self.lock:
             samples, gap, sequence = self._truth_samples, self._truth_gap, self._truth_sequence
+            epoch = self._truth_epoch
         if diagnostics is not None:
             diagnostics.update(estimate_hrt_us=position.source_us, frame_hrt_us=position.frame.hrt_us,
                                estimate_received_us=position.received_us, frame_received_us=position.frame.received_us,
@@ -724,8 +831,11 @@ printf '\nX1-VEHICLE-AFTER\n'
             return None, "mc_truth_scope_mismatch"
         if len(samples) < 2:
             return None, gap
-        pairs = sorted(zip(samples[:-1], samples[1:], strict=True),
-                       key=lambda pair: abs(pair[1].row["timestamp_sample"] - position.source_us))
+        def distance(pair):
+            hrt = pair[1].row["timestamp_sample"]
+            return abs(hrt - position.frame.hrt_us), abs(hrt - position.source_us)
+
+        pairs = sorted(zip(samples[:-1], samples[1:], strict=True), key=distance)
         best_gap = None
         for previous, current in pairs:
             candidate = None if diagnostics is None else {
@@ -742,6 +852,9 @@ printf '\nX1-VEHICLE-AFTER\n'
             if candidate is not None:
                 diagnostics["candidates"].append({**candidate, "reason": reason})
             if evidence is not None:
+                with self.lock:
+                    if self._truth_epoch != epoch:
+                        return None, self._truth_gap
                 return evidence, None
             best_gap = best_gap or reason
         return None, best_gap
