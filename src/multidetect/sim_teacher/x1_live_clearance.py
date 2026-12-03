@@ -434,7 +434,7 @@ class LiveContinueEvidence:
     def _corridor_hold_clear(self, ref, index):
         return self._corridor_rtl_available() and (index, ref) in self._corridor_hold_exits
 
-    def remaining_energy_wh(self, row):
+    def remaining_energy_wh(self, row, *, electrical=None):
         capacity = self.budget.get("battery_capacity_wh")
         if self.battery_bounds is None or capacity is None or row is None:
             return None
@@ -445,6 +445,23 @@ class LiveContinueEvidence:
                 or type(pct) is not int or not 0 <= pct <= 100):
             return None
         voltage, soc_error, counter_error = self.battery_bounds
+        budget_cap = min(capacity, self.budget["energy_wh"])
+        if electrical is not None:
+            from .x1_sitl_electrical_counter import ElectricalBatteryEvidence
+
+            bounds = getattr(getattr(self, "visible_provider", None), "electrical_bounds", None)
+            if (type(electrical) is not ElectricalBatteryEvidence or bounds is None
+                    or bounds is not electrical.bounds or bounds.review_sha256 is None
+                    or getattr(self, "assumed_sim", None) is None
+                    or bounds.template_sha256 != self.assumed_sim["sha256"]
+                    or (consumed, charge) != (-1, 0) or row.get("current_battery") != -1
+                    or not 0 <= electrical.soc_error_pct <= pct):
+                return None
+            # Both cumulative counters are already rounded upward by the producer.
+            used_upper = max(electrical.reading.used_wh_upper,
+                             electrical.reading.used_mah_upper * voltage / 1000.0)
+            from_soc = capacity * (pct - electrical.soc_error_pct) / 100.0
+            return max(0.0, min(budget_cap - used_upper, from_soc, electrical.wire_lower_wh))
         # PX4 can leave energy_consumed unknown. mAh times a calibrated upper
         # pack voltage gives an upper bound on discharged Wh in that case.
         measured = {}
@@ -456,7 +473,6 @@ class LiveContinueEvidence:
             return None
         self.consumption_high_water.update(measured)
         from_soc = capacity * max(0.0, pct - soc_error) / 100.0
-        budget_cap = min(capacity, self.budget["energy_wh"])
         if not measured:
             # Archived SIM publishes -1 hJ and 0 mAh. Only this exact model may
             # use the marked SOC lower bound; other absent/invalid counters fail closed.

@@ -491,6 +491,30 @@ def generate_mission_first_mc_battery(*, mode, world, image, profile_path,
     return doc
 
 
+def generate_electrical_counter_bounds(*, mode, world, image, profile_path, profile_id):
+    """Generate a companion for review without changing the pinned MC template."""
+    from multidetect.sim_teacher.x1_sitl_electrical_counter import manifest
+
+    if profile_id != MC_LONG_RETURN_PROFILE:
+        raise ValueError("electrical counters require the pinned long-57 profile")
+    # Reuse the usual exact world, image and airframe checks.
+    generate_mission_first_mc_battery(mode=mode, world=world, image=image,
+                                      profile_path=profile_path, profile_id=profile_id)
+    scope = MC_BATTERY_SCOPES[profile_id]
+    return manifest(template_sha256=scope.template_sha256, scope_sha256=scope.motion_sha256,
+                    schedule_sha256=scope.schedule_sha256, image_id=IMAGE_ID)
+
+
+def load_electrical_counter_bounds(path):
+    from multidetect.sim_teacher.x1_sitl_electrical_counter import load_bounds
+
+    return load_bounds(path, generate_electrical_counter_bounds(
+        mode="sim", world=WORLD, image=IMAGE,
+        profile_path=Path(__file__).resolve().parents[1] / "configs/airframes/delta_tailsitter_gimbal.json",
+        profile_id=MC_LONG_RETURN_PROFILE,
+    ))
+
+
 def mission_first_policy_section(raw, *, profile_id=MISSION_FIRST_PROFILE_ID):
     """Validate the versioned policy fragment with an exact key set and values."""
     value = raw.get("mission_first") if isinstance(raw, Mapping) else None
@@ -514,6 +538,7 @@ def main():
                         choices=("iowa", "longrange", "corridor", "mission-first", "mission-first-mc-battery",
                                  *(key for key in MC_BATTERY_SCOPES if key != MC_BATTERY_PROFILE_ID)))
     parser.add_argument("--mc-phase-safety-factor", type=float)
+    parser.add_argument("--electrical-counter-bounds", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
@@ -521,7 +546,11 @@ def main():
                  "mission-first": generate_mission_first,
                  "mission-first-mc-battery": generate_mission_first_mc_battery}
         options = dict(mode=args.mode, world=args.world, image=args.image, profile_path=args.profile)
-        if args.variant in MC_BATTERY_SCOPES:
+        if args.electrical_counter_bounds:
+            if args.mc_phase_safety_factor is not None:
+                raise ValueError("electrical counter companion requires the pinned phase settings")
+            document = generate_electrical_counter_bounds(**options, profile_id=args.variant)
+        elif args.variant in MC_BATTERY_SCOPES:
             document = generate_mission_first_mc_battery(
                 **options, profile_id=args.variant, phase_safety_factor=args.mc_phase_safety_factor,
             )

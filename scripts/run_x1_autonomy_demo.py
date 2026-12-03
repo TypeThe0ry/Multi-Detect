@@ -864,12 +864,21 @@ def make_scenario(args, mission, steps, record):
                 if visible_wire and provider is None and "visible_template_bytes" in mission:
                     from multidetect.sim_teacher.x1_visible_provider import SitlVisibleProvider
 
+                    provider_options = {}
+                    if fl17_cpu_decision:
+                        from multidetect.sim_teacher.x1_sitl_electrical_counter import ENV
+
+                        counter_path = os.environ.get(ENV)
+                        if counter_path:
+                            provider_options["electrical_bounds"] = assumptions.load_electrical_counter_bounds(
+                                Path(counter_path))
                     provider = SitlVisibleProvider(
                         capability, mission["visible_template_bytes"], PROFILE.read_bytes(),
                         terrain=mission["terrain"], revision=mission["scenario_revision"],
                         home=package.document["home"], pad=package.document["x1_live_evidence"]["landing_pad"],
                         truth_seed=(assumptions.MC_BATTERY_SEED if mc_battery else None),
                         truth_diagnostics=mc_battery,  # This provider is constructed only for wire v2.
+                        **provider_options,
                     )
                 if provider is not None:
                     corridor_options.update(visible_provider=provider,

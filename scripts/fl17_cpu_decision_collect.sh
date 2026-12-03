@@ -39,6 +39,13 @@ if free <= 60 * 2**30:
 parsed, cases = parse_args(sys.argv[3:])
 plan, inventory = (json.loads(Path(p).read_bytes()) for p in sys.argv[1:3])
 bind_plan(plan, inventory)
+import os
+from scripts.generate_x1_assumed_sim_bounds import load_electrical_counter_bounds
+from multidetect.sim_teacher.x1_sitl_electrical_counter import ENV
+
+if counter_path := os.environ.get(ENV):
+    counter = load_electrical_counter_bounds(Path(counter_path))
+    print(f'electrical_counter={"reviewed" if counter.review_sha256 else "shadow"} sha256={counter.sha256}')
 print(f'preflight=pass case={cases[0].id} slot={parsed.slots[0]} wire={parsed.decision_session_wire_version} '
       f'retries={parsed.retries} planner=cpu timing={parsed.fl17_cpu_decision} data_free_gib={free / 2**30:.2f} inventory_bind=pass')
 PY

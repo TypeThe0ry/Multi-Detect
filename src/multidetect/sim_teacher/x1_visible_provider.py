@@ -13,13 +13,13 @@ import re
 import subprocess
 import time
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import file_digest, sha256
 from pathlib import Path, PurePosixPath
 from threading import Event, Lock, Thread
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
-from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT, is_issued
+from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT, MC_LONG_RETURN_PROFILE, is_issued
 from multidetect.autonomy.x1_visible_calibration import (
     BASIS,
     MAX_AGE_US,
@@ -47,6 +47,9 @@ from multidetect.autonomy.x1_visible_recovery import (
 
 from .streams import MavlinkReader
 from .x1_mc_propulsion import PROFILE_ID as PROPULSION_PROFILE_ID, propulsion_readback
+from .x1_sitl_electrical_counter import (
+    CounterBounds, ElectricalBatteryEvidence, ElectricalCounter, parse_esc_batch, parse_vehicle_status,
+)
 from .x1_mc_stress import sign_mc_stress
 from .x1_native_handoff import px4_mode
 from .x1_position_truth import TOPIC, live_listener_batch, live_position_truth
@@ -225,9 +228,21 @@ class SitlVisibleProvider:
 
     def __init__(self, capability, template_bytes, profile_bytes, *, terrain, revision, home, pad,
                  mc_bounds_readback=None, truth_seed=None, truth_diagnostics=False,
-                 propulsion_sample=None, propulsion_dynamics_sha256=None):
+                 propulsion_sample=None, propulsion_dynamics_sha256=None, electrical_bounds=None):
         if not is_issued(capability):
             raise ValueError("visible provider requires issued SITL mission-first policy")
+        if electrical_bounds is not None and (
+            type(electrical_bounds) is not CounterBounds
+            or capability.profile_id != MC_LONG_RETURN_PROFILE
+            or (electrical_bounds.template_sha256, electrical_bounds.scope_sha256, electrical_bounds.image_id)
+            != (capability.template_sha256, capability.scope_sha256, capability.image_id)
+            or sha256(template_bytes).hexdigest() != capability.template_sha256
+        ):
+            raise ValueError("electrical counters require the issued long-57 scope")
+        self.electrical_bounds = electrical_bounds
+        self._electrical = ElectricalCounter() if electrical_bounds is not None else None
+        self._electrical_thread = self._electrical_record = None
+        self._electrical_last_log = None
         self.cap = capability
         self.template = template_bytes
         self.profile = profile_bytes
@@ -324,6 +339,25 @@ class SitlVisibleProvider:
                 identity, identity.boot + "/episode-arm", allow_battery_fault=self.mc_battery,
                 fault_pct=self.fault_pct,
             )
+            if self._electrical is not None:
+                pins = {"CA_ROTOR_COUNT": 4, **{f"SIM_GZ_EC_FUNC{i}": i + 100 for i in range(1, 5)},
+                        **{f"SIM_GZ_EC_MIN{i}": 0 for i in range(1, 5)},
+                        **{f"SIM_GZ_EC_MAX{i}": 1100 for i in range(1, 5)}}
+                self._electrical_record = record
+                try:
+                    if not still_air or any(get_param(name) != value for name, value in pins.items()):
+                        raise ValueError("ESC mapping or ceiling differs from the counter manifest")
+                except _READ_ERRORS as exc:
+                    self._electrical.invalidate()
+                    record({"message_type": "scenario_sitl_electrical_counter", "basis": BASIS,
+                            "status": "prepare_failed", "reason": str(exc), "applies": False,
+                            "bounds_sha256": self.electrical_bounds.sha256})
+                else:
+                    self._electrical_thread = Thread(
+                        target=self._poll_electrical, args=(docker, identity.boot.split("/", 1)[0]),
+                        name="x1-sitl-electrical", daemon=True,
+                    )
+                    self._electrical_thread.start()
             self.thread = Thread(
                 target=self._poll, args=(command,), name="x1-visible-uorb", daemon=True
             )
@@ -395,6 +429,101 @@ class SitlVisibleProvider:
             return
         with self.lock:
             self.parameters = parameters
+
+    def _poll_electrical(self, docker, container_id):
+        # Use the same immutable container ID and in-exec PX4 PID guard as truth.
+        # Keep a short, independent burst so ESC polling cannot delay control or
+        # the battery-voltage and reset readers.
+        burst = r'''''''''
+"$1" vehicle_status -i 0 -n 1 || exit
+printf '\nX1-ESC-BURST\n'
+"$1" esc_status -i 0 -n 12 || exit
+printf '\nX1-VEHICLE-AFTER\n'
+"$1" vehicle_status -i 0 -n 1
+'''''''''
+        argv = [docker, "exec", container_id, "/bin/sh", "-c", _TRUTH_EXEC, "x1-electrical", _PX4,
+                "/bin/sh", "-c", burst, "x1-esc-burst", _PX4 + "-listener"]
+        while not self.stop.is_set():
+            try:
+                result = subprocess.run(argv, capture_output=True, timeout=4, check=False)
+                end_us = time.monotonic_ns() // 1000
+                data = result.stdout
+                if data.endswith(_TRUTH_BOOT_CHANGED):
+                    with self.lock:
+                        self._electrical.invalidate()
+                    return
+                tag = _TRUTH_BOOT.search(data)
+                if result.returncode or tag is None:
+                    raise ValueError("missing guarded ESC burst")
+                before, remaining = data[:tag.start()].decode().split("\nX1-ESC-BURST\n")
+                esc, after = remaining.split("\nX1-VEHICLE-AFTER\n")
+                before, after = parse_vehicle_status(before), parse_vehicle_status(after)
+                if after[0] < before[0]:
+                    raise ValueError("vehicle status clock moved backward")
+                samples = ()
+                if before[1:] == after[1:] and after[1] == 2:
+                    try:
+                        samples = parse_esc_batch(esc)
+                    except ValueError:
+                        pass  # The next valid interval pays the full ceiling.
+                    if samples and abs(after[0] - samples[-1].hrt_us) > MAX_AGE_US:
+                        samples = ()
+                with self.lock:
+                    boot = f"{container_id}/{tag[1].decode('ascii')}"
+                    # Anchor disarm even if ESC is not published before arming.
+                    if before[1] != 2:
+                        self._electrical.update(boot, before, (), end_us)
+                    self._electrical.update(boot, after, samples, end_us)
+            except _READ_ERRORS:
+                pass  # The last successful reading still expires on both clocks.
+            self.stop.wait(0.04)
+
+    def electrical_evidence(self, row, visible_proof):
+        """Return whether this frame requests reviewed counters and its evidence."""
+        if self._electrical is None:
+            return False, None
+        with self.lock:
+            if self.generation == 0:
+                return False, None
+            bounds, params = self.electrical_bounds, self.parameters
+            reviewed = bounds.review_sha256 is not None
+            evidence = None
+            reason = "same_frame_fault_battery_missing"
+            stamp = None
+            if visible_proof is not None:
+                stamp = visible_proof.capture.scope.frame
+                battery = visible_proof.battery_proof
+                raw = visible_proof.capture.raw_battery
+                if (stamp.identity == self.identity and params is not None
+                        and stamp.parameter_generation == stamp.fault_generation == params.generation
+                        and stamp.parameter_sha256 == params.parameter_sha256
+                        and params.drain_s == 1 and params.floor_pct == self.fault_pct
+                        and raw is not None and battery.b is not None
+                        and row is not None and row.get("current_battery") == -1
+                        and (row.get("energy_consumed"), row.get("current_consumed")) == (-1, 0)
+                        and type(row.get("battery_remaining")) is int
+                        and self.fault_pct <= row["battery_remaining"] <= 100):
+                    reason = "electrical_counter_missing_or_stale"
+                    reading = self._electrical.reading(stamp.hrt_us, stamp.received_us)
+                    if reading is not None:
+                        evidence = ElectricalBatteryEvidence(bounds, reading, row["battery_remaining"] - self.fault_pct,
+                                                             battery.b[0])
+                        reason = "bound"
+            if stamp is not None:
+                log_key = stamp.hrt_us // 1_000_000, reason
+                if log_key != self._electrical_last_log and self._electrical_record is not None:
+                    self._electrical_last_log = log_key
+                    self._electrical_record({
+                        "message_type": "scenario_sitl_electrical_counter", "basis": BASIS, "scope": "SITL-only",
+                        "status": reason, "applies": reviewed and evidence is not None,
+                        "bounds_sha256": bounds.sha256, "review_sha256": bounds.review_sha256,
+                        "frame_hrt_us": stamp.hrt_us, "parameter_sha256": stamp.parameter_sha256,
+                        "generation": stamp.parameter_generation,
+                        **({"soc_error_pct": evidence.soc_error_pct, "wire_lower_wh": evidence.wire_lower_wh,
+                            "counter": {**asdict(evidence.reading), "used_wh_upper": evidence.reading.used_wh_upper}}
+                           if evidence is not None else {}),
+                    })
+            return reviewed, evidence
 
     def _poll(self, command):
         # Rate-limited, bounded one-shot reads; no container process survives close.
@@ -627,6 +756,8 @@ class SitlVisibleProvider:
             self.thread.join(timeout=4.5)
         if self._truth_thread is not None:
             self._truth_thread.join(timeout=6.5)
+        if self._electrical_thread is not None:
+            self._electrical_thread.join(timeout=4.5)
 
     def __call__(self, *, state, now_ns, boot_ms, point, index):
         if self.producer is None:
