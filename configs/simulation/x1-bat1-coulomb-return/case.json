@@ -1,0 +1,23 @@
+{
+  "schema": "x1.sitl-bat1-coulomb-return-case.v1",
+  "id": "mc-bat1-coulomb-return-inside-60",
+  "profile": "profile.json",
+  "faults": "faults.json",
+  "scope": "SITL-only",
+  "basis": "ASSUMED_SIM",
+  "dispatch": false,
+  "route": "inside",
+  "trigger": {
+    "event": "bat1_soc_crossing",
+    "requested_action": {"action": "return", "params": {}},
+    "mode": "MC",
+    "armed": true,
+    "airborne": true,
+    "max_radius_m": 8,
+    "landing_circle_m": 16,
+    "height_above_home_m": [70, 72],
+    "max_speed_mps": 2,
+    "soc_threshold_pct": 60,
+    "max_sample_age_ms": 500
+  }
+}

@@ -295,6 +295,9 @@ class LiveContinueEvidence:
                  visible_provider=None, mission_first_capability=None, visible_site_bounds=None,
                  visible_dynamics_sha256=None):
         self.assumed_sim = assumed_sim
+        self._bat1_soc_bound = None
+        self._bat1_soc_profile_id = (assumed_sim.get("bat1_soc_profile_id")
+                                     if package.mode == "sim" and assumed_sim is not None else None)
         self._bat2_scope = scope if package.mode == "sim" and assumed_sim is not None else None
         self._bat2_counter = None
         self.mc_battery = (
@@ -449,6 +452,17 @@ class LiveContinueEvidence:
             return None
         return snapshot.evidence(now_ns=now_ns, boot_ms=boot_ms)
 
+    def start_bat1_soc_bound(self, container, **local_paths):
+        """Bind a new episode after the SITL collector inspects the container."""
+        from .x1_bat1_soc_bound import IMAGE_ID, LEGACY_ERROR_PP, load_review
+
+        self._bat1_soc_bound = None
+        profile_id = getattr(self, "_bat1_soc_profile_id", None)
+        if (profile_id is not None and self.assumed_sim.get("image_id") == IMAGE_ID
+                and self.battery_bounds is not None and self.battery_bounds[1] == LEGACY_ERROR_PP):
+            self._bat1_soc_bound = load_review(profile_id=profile_id, container=container, **local_paths)
+        return self._bat1_soc_bound
+
     def remaining_energy_wh(self, row, *, electrical=None):
         capacity = self.budget.get("battery_capacity_wh")
         if self.battery_bounds is None or capacity is None or row is None:
@@ -459,9 +473,14 @@ class LiveContinueEvidence:
                 or row["charge_state"] not in (1, 2, 3)
                 or type(pct) is not int or not 0 <= pct <= 100):
             return None
+        from .x1_bat1_soc_bound import PROFILE_ID
+
         voltage, soc_error, counter_error = self.battery_bounds
+        depleted_bat1 = pct <= 1 and getattr(self, "_bat1_soc_profile_id", None) == PROFILE_ID
         budget_cap = min(capacity, self.budget["energy_wh"])
         if electrical is not None:
+            if depleted_bat1:
+                return None
             from .x1_sitl_electrical_counter import ElectricalBatteryEvidence
 
             bounds = getattr(getattr(self, "visible_provider", None), "electrical_bounds", None)
@@ -487,6 +506,11 @@ class LiveContinueEvidence:
         if any(value < self.consumption_high_water.get(unit, 0.0) for unit, value in measured.items()):
             return None
         self.consumption_high_water.update(measured)
+        if depleted_bat1:
+            return None
+        bat1_bound = getattr(self, "_bat1_soc_bound", None)
+        if bat1_bound is not None:
+            soc_error = bat1_bound.for_row(row)
         from_soc = capacity * max(0.0, pct - soc_error) / 100.0
         if not measured:
             # Archived SIM publishes -1 hJ and 0 mAh. Only this exact model may
