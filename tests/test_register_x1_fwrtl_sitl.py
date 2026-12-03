@@ -80,3 +80,15 @@ def test_registration_rejects_incomplete_or_tampered_evidence(tmp_path, reviewed
     with pytest.raises(ValueError, match="manifest"):
         setup.register("sim", reviewed_pair, output)
     assert not output.exists()
+
+
+def test_airframe_source_dir_accepts_only_the_two_reviewed_sets(monkeypatch):
+    from scripts import register_x1_fwrtl_sitl as register
+
+    monkeypatch.delenv("X1_FWRTL_AIRFRAME_SET", raising=False)
+    assert register._airframe_source_dir() == "simulation/px4/airframes-main"
+    monkeypatch.setenv("X1_FWRTL_AIRFRAME_SET", "simulation/px4/airframes-main-elec")
+    assert register._airframe_source_dir() == "simulation/px4/airframes-main-elec"
+    monkeypatch.setenv("X1_FWRTL_AIRFRAME_SET", "simulation/px4/airframes")
+    with pytest.raises(ValueError):
+        register._airframe_source_dir()

@@ -63,6 +63,7 @@ _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 PX4_LOGGER_MODE_ENV = "MULTIDETECT_PX4_LOGGER_MODE"
 PX4_DAEMON_MODE_ENV = "MULTIDETECT_PX4_DAEMON"
 PX4_PROFILE_ENV = "MULTIDETECT_PX4_PROFILE"
+PX4_AIRFRAME_SET_ENV = "MULTIDETECT_PX4_AIRFRAME_SET"  # "elec": main profile with the BAT2 electrical shadow airframes
 
 
 def resolve_px4_profile(value: str | None = None) -> str:
@@ -72,6 +73,20 @@ def resolve_px4_profile(value: str | None = None) -> str:
     if profile not in {"pinned", "main"}:
         raise DockerSimulatorPlanError(f"{PX4_PROFILE_ENV} must be pinned or main")
     return profile
+
+
+def px4_airframe_set(profile: str) -> str:
+    """Airframe directory under simulation/px4 for a resolved profile.
+
+    MULTIDETECT_PX4_AIRFRAME_SET=elec selects, for the main profile only, the SITL-only
+    ESC electrical shadow pack (BAT2) airframes used by the fwrtl-53afcc82-elec image.
+    """
+    if profile != "main":
+        return "airframes"
+    chosen = os.environ.get(PX4_AIRFRAME_SET_ENV, "").strip().lower()
+    if chosen not in {"", "elec"}:
+        raise DockerSimulatorPlanError(f"{PX4_AIRFRAME_SET_ENV} must be unset or elec")
+    return "airframes-main-elec" if chosen == "elec" else "airframes-main"
 
 
 def resolve_px4_logger_mode(value: str | None = None) -> str:
@@ -912,7 +927,7 @@ def build_docker_simulator_plan(
         extra_mounts += ("--mount", _mount(x1_wind_airspeed, CONTAINER_X1_WIND_AIRSPEED))
     if model_name in {"delta_tailsitter_mono_cam", "delta_tailsitter_gimbal_cam"}:
         # 沿用原来的 rcS -> SYS_AUTOSTART 路径，只挂入一份自定义脚本。
-        airframe_root = root / "simulation/px4" / ("airframes-main" if profile == "main" else "airframes")
+        airframe_root = root / "simulation/px4" / px4_airframe_set(profile)
         custom_airframe = airframe_root / (
             "4051_gz_delta_tailsitter_gimbal"
             if model_name == "delta_tailsitter_gimbal_cam"

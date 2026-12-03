@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import base64
 import json
 import lzma
@@ -26,6 +27,17 @@ MARKERS = ("MULTIDETECT_GIMBAL_BRIDGE_STABILIZE", "C11 bridge stabilization enab
            "C11 vehicle attitude unavailable; holding joints", "unsupported C11 pose command; holding previous target")
 STAGE = "/tmp/x1-fwrtl-check"
 
+
+
+_AIRFRAME_SOURCES = ("simulation/px4/airframes-main", "simulation/px4/airframes-main-elec")
+
+
+def _airframe_source_dir() -> str:
+    """The packaged 4050/4051 must match one of the two reviewed airframe sets (the ESC electrical shadow set is opt-in)."""
+    chosen = os.environ.get("X1_FWRTL_AIRFRAME_SET", _AIRFRAME_SOURCES[0])
+    if chosen not in _AIRFRAME_SOURCES:
+        raise ValueError(f"unknown airframe set: {chosen}")
+    return chosen
 
 def _run(*command):
     return subprocess.run(command, text=True, capture_output=True, check=True, timeout=120).stdout
@@ -96,7 +108,7 @@ while IFS= read -r file; do sha256sum "$file"; done < /tmp/files
     if airframe_digests.keys() != {"4050_gz_delta_tailsitter", "4051_gz_delta_tailsitter_gimbal"}:
         raise ValueError("missing packaged 4050/4051 airframe")
     for name, digest in airframe_digests.items():
-        if hashlib.sha256((ROOT / "simulation/px4/airframes-main" / name).read_bytes()).hexdigest() != digest:
+        if hashlib.sha256((ROOT / _airframe_source_dir() / name).read_bytes()).hexdigest() != digest:
             raise ValueError(f"candidate airframe mismatch: {name}")
     params = json.loads(lzma.decompress(base64.b64decode(_read_only(image, "base64 /opt/px4-gazebo/etc/extras/parameters.json.xz"))))
     defaults = {row["name"]: row["default"] for row in params["parameters"] if "default" in row}
