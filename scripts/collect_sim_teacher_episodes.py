@@ -164,6 +164,7 @@ SIM_PRE_ABORT_DESCENT_TIMEOUT_S = 45.0
 SIM_PRE_ABORT_DESCENT_HARD_WALL_CEILING_S = 900.0
 SENSOR_FRAME_WAIT_S = 15.0
 FW_OFFBOARD_FRAME_WAIT_S = 2.0
+FW_OFFBOARD_POST_PASSAGE_RECONNECT_S = 1.25
 # Delivered frames match PX4 pose time exactly, but under heavy host load the frame
 # server's callbacks have been seen 7-14 sim seconds behind.  At the delta smoke's
 # 0.15-0.2x real time that backlog takes over a minute of wall time to clear.  The
@@ -6803,6 +6804,7 @@ def _fresh_sensor_snapshot(
     reconnect: Callable[[], SensorStreamReader | None] | None = None,
     max_reconnects: int = 0,
     offboard_path_active: bool = False,
+    early_offboard_reconnect: bool = False,
 ):
     """Wait for a fresh frame at or beyond a requested simulation timestamp.
 
@@ -6821,7 +6823,13 @@ def _fresh_sensor_snapshot(
     reconnect_error: str | None = None
     while True:
         reader.request(0 if min_sensor_stamp_ns is None else min_sensor_stamp_ns)
-        deadline = time.monotonic() + timeout_s
+        attempt_timeout_s = timeout_s
+        if (offboard_path_active and early_offboard_reconnect and reconnects == 0
+                and reconnect is not None and max_reconnects > 0):
+            # The old tangent is still active after the plane passage. Start the
+            # reconnect sooner, keeping the normal bounded retry for its frame.
+            attempt_timeout_s = min(timeout_s, FW_OFFBOARD_POST_PASSAGE_RECONNECT_S)
+        deadline = time.monotonic() + attempt_timeout_s
         restarted = False
         while time.monotonic() < deadline:
             try:
@@ -7724,6 +7732,7 @@ def run_episode(
                         reconnect=_reconnect_sensor_stream,
                         max_reconnects=1,
                         offboard_path_active=offboard_path_active,
+                        early_offboard_reconnect=phase == "obs_after",
                     )
                 except BaseException as error:
                     current_reader = sensor_reader or reader

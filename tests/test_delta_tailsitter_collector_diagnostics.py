@@ -643,3 +643,57 @@ def test_offboard_frame_reconnect_keeps_both_watermarks(monkeypatch, received_ns
         )
     assert reconnect_times == [2.0]
     assert now[0] == 4.0
+
+
+@pytest.mark.parametrize("initial_fresh_at, retry_sample, expected_reconnects, expected_elapsed", [
+    (1.0, (102, 200), [], 1.0),
+    (None, (102, 200), [1.25], 2.75),
+    (None, (100, 200), [1.25], 3.25),
+    (None, (101, 199), [1.25], 3.25),
+])
+def test_offboard_post_passage_reconnect_uses_short_first_attempt(
+    monkeypatch, initial_fresh_at, retry_sample, expected_reconnects, expected_elapsed,
+):
+    now = [0.0]
+    monkeypatch.setattr(collector, "time", SimpleNamespace(
+        monotonic=lambda: now[0], monotonic_ns=lambda: round(now[0] * 1e9),
+        sleep=lambda delay: now.__setitem__(0, now[0] + delay),
+    ))
+    requests = []
+    reconnect_times = []
+
+    class Reader:
+        def __init__(self, fresh_at, sample):
+            self.fresh_at = fresh_at
+            self.sample = SimpleNamespace(received_monotonic_ns=sample[0], sensor_stamp_ns=sample[1])
+
+        @property
+        def latest(self):
+            return self.sample if self.fresh_at is not None and now[0] >= self.fresh_at else None
+
+        def request(self, watermark):
+            requests.append(watermark)
+
+        def raise_if_failed(self):
+            pass
+
+    def reconnect():
+        reconnect_times.append(now[0])
+        return Reader(now[0] + 1.5, retry_sample)
+
+    def snapshot():
+        return collector._fresh_sensor_snapshot(
+            Reader(initial_fresh_at, (101, 200)), 100, 15.0,
+            min_sensor_stamp_ns=200, poll_interval_s=0.25,
+            reconnect=reconnect, max_reconnects=1,
+            offboard_path_active=True, early_offboard_reconnect=True,
+        )
+
+    if retry_sample == (102, 200):
+        assert snapshot().sensor_stamp_ns == 200
+    else:
+        with pytest.raises(TimeoutError, match='"reconnect_attempts": 1'):
+            snapshot()
+    assert reconnect_times == expected_reconnects
+    assert now[0] == expected_elapsed
+    assert requests == [200] * (1 + len(expected_reconnects))
