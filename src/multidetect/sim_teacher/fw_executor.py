@@ -26,6 +26,7 @@ from ..onboard_runtime.fw_vtol_commands import (
     nav_takeoff,
     nav_vtol_takeoff,
 )
+from ..onboard_runtime.vehicle import CommandResult
 from .executor import ExecutionResult, execute_gimbal_action
 from .primitives import ActionPrimitive, CompletionCriterion, body_to_ned
 
@@ -313,24 +314,14 @@ class FixedWingVtolExecutor:
             else:
                 ack = waiter(int(spec.command), max(0.0, timeout_s))
             if ack is None:
-                return type(
-                    "CommandResult",
-                    (),
-                    {
-                        "status": "timeout",
-                        "ok": False,
-                        "detail": f"COMMAND_ACK timeout for {spec.name}",
-                    },
-                )()
-            result = ack.get("result", 0) if isinstance(ack, dict) else getattr(ack, "result", 0)
-            # MAV_RESULT_ACCEPTED or IN_PROGRESS; TEMPORARILY_REJECTED, DENIED,
-            # UNSUPPORTED and FAILED all mean PX4 did not take the command.
-            ok = int(result or 0) in {0, 5}
-            return type(
-                "CommandResult",
-                (),
-                {"status": "accepted" if ok else "failed", "ok": ok, "result": result},
-            )()
+                return CommandResult("timeout", spec.command, detail=f"COMMAND_ACK timeout for {spec.name}")
+            command = ack.get("command") if isinstance(ack, dict) else getattr(ack, "command", None)
+            result = ack.get("result") if isinstance(ack, dict) else getattr(ack, "result", None)
+            if command != spec.command or type(result) is not int:
+                return CommandResult("failed", spec.command, detail=f"invalid COMMAND_ACK for {spec.name}")
+            # IN_PROGRESS keeps its existing dispatch semantics. Only result 0
+            # can publish an installed MC command to the decision loop.
+            return CommandResult("accepted" if result in {0, 5} else "failed", command, result)
         # A raw link may not expose ACK reception.  In that case the send is
         # still a valid command submission; wrappers with recv_match can
         # return a concrete COMMAND_ACK and failure status.
