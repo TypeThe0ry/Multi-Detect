@@ -12,10 +12,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_x1_mission_first_mc_battery import WIRE, inputs  # noqa: F401
+from test_x1_mission_first_mc_battery import inputs, plan_wire  # noqa: F401
 
 from multidetect.autonomy.serialization import canonical_sha256
-from multidetect.autonomy.x1_mission_first import Action, Code, HardClockStatus, Quality, Reachability
+from multidetect.autonomy.x1_mission_first import Action, Bounds, Code, HardClock, HardClockStatus, Quality, Reachability
 from multidetect.autonomy.x1_motion_proof import MissionFirstFrame
 from multidetect.autonomy.x1_request_wire import parse_x1_request, render_x1_request
 from multidetect.autonomy.x1_visible_calibration import PX4_PIN, PositionTruthPair, SitlIdentity
@@ -88,7 +88,7 @@ def scene(inputs, monkeypatch):
         seen.append((scenario, live, provider, loop, params))
         raise RuntimeError("CPU fixture, no simulator started")
 
-    assert demo.run(inputs, post=lambda *_: json.dumps(WIRE), launch=launch) == 1
+    assert demo.run(inputs, post=lambda *_: json.dumps(plan_wire(inputs.mission_first_profile)), launch=launch) == 1
     assert seen
     yield seen[0]
     seen[0][2].close()
@@ -1160,20 +1160,23 @@ def test_truth_poll_failure_trace(scene, monkeypatch, outcome, exit_code, kind):
 
 
 @pytest.mark.parametrize('inputs', ['x1-mission-first-mc-battery-return-40-v1',
-                                   demo.assumptions.MC_LONG_RETURN_PROFILE], indirect=True)
-def test_mc_continue_same_frame_producer(scene):
+                                   demo.assumptions.MC_LONG_RETURN_PROFILE,
+                                   demo.assumptions.MC_SHORT_RETURN_PROFILE], indirect=True)
+def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch):
     from test_x1_truth_probe import flight_sample
 
     scenario, live, provider, loop, _ = scene
     provider._mc_bounds_readback = None
     original_producer = copy(provider.producer)
     transit = live.builder.home_arrival[2]
-    long_return = provider.cap.profile_id == demo.assumptions.MC_LONG_RETURN_PROFILE
-    entry_lat, entry_lon = (420152251, -937098039) if long_return else (420178800, -937100000)
+    short_return = provider.cap.profile_id == demo.assumptions.MC_SHORT_RETURN_PROFILE
+    return_57 = provider.cap.profile_id in demo.assumptions.MC_RETURN_57_PROFILES
+    entry_lat, entry_lon = (420152251, -937098039) if return_57 else (420178800, -937100000)
     opts = dict(fault=True, voltage=14.4 + 1.8 * provider.fault_pct / 100, edits={
         'GLOBAL_POSITION_INT': {'lat': entry_lat, 'lon': entry_lon, 'alt': round(transit * 1000),
                                 'relative_alt': round(transit * 1000) - 318641},
         'LOCAL_POSITION_NED': {'vx': 1.0},
+        **({'BATTERY_STATUS': {'battery_remaining': 59}} if short_return else {}),
     })
     frame, *_ = snapshot(scene, **opts)
     pos = frame.mission_first_inputs.visible_proof.capture.scope.position
@@ -1201,7 +1204,15 @@ def test_mc_continue_same_frame_producer(scene):
     nominal = slot.nominal_mc_progress(frame, 0, command)
     req, _, preview = render(scene, frame, nominal_mc=nominal, mc_retask_unavailable=True)
     rec = req['recovery']
-    if long_return:
+    if short_return:
+        assert rec['b'] == [54.1, 54.3]
+        assert rec['s'] == [1, 2] and rec['f'] == 51, (rec, preview.gaps, frame.position_ne_amsl)
+        assert rec['c'][0] - rec['b'][1] >= 2.5
+        assert rec['l'][0][4] <= 32.0
+        assert select_v2(req).key == (Action.RETURN, 0)
+        _check_short_executor(scene, frame, req, preview, tmp_path, monkeypatch)
+        return
+    if return_57:
         assert rec['b'] == [54.1, 54.3]
         assert rec['s'] == [1, 2] and rec['f'] == 51, (rec, preview.gaps, frame.position_ne_amsl)
         assert rec['c'][::2][:2] == [55.8, 377]
@@ -1285,3 +1296,97 @@ def test_mc_continue_chords_and_upper_rounded_outward():
     assert travel == (3.8, 89.9, 26, 259)
     assert mc_continue_resources((0, 0), [(1, 0)], error=21, vmax=21, envelope=envelope) is None
     assert mc_continue_resources((0, 0), [(1, 0)], error=0, vmax=0, envelope=envelope) is None
+
+
+def _check_short_executor(scene, frame, req, preview, tmp_path, monkeypatch):
+    from multidetect.autonomy.x1_contingency_executor import DECISION_SCHEMA, decode_decision
+    from multidetect.sim_teacher import x1_sitl_electrical_counter as counter
+
+    _, live, provider, loop, _ = scene
+    path = tmp_path / 'counter.json'
+    A = demo.assumptions
+    profile = A.MC_SHORT_RETURN_PROFILE
+    path.write_bytes((demo.ROOT / 'configs/simulation/x1-sitl-electrical-counter-return-short-57.json').read_bytes())
+    with pytest.raises(ValueError, match='manifest'):
+        A.load_electrical_counter_bounds(path, profile_id=A.MC_LONG_RETURN_PROFILE)
+    provider.electrical_bounds = A.load_electrical_counter_bounds(path, profile_id=profile)
+    assert provider.electrical_bounds.review_sha256 is None
+    with pytest.raises(ValueError, match='issued 57% return scope'):
+        options = dict(mode='sim', world=A.WORLD, image=A.IMAGE, profile_path=demo.PROFILE)
+        long_path = tmp_path / 'long-counter.json'
+        long_path.write_bytes(counter.manifest_bytes(A.generate_electrical_counter_bounds(
+            **options, profile_id=A.MC_LONG_RETURN_PROFILE)))
+        adapter.SitlVisibleProvider(provider.cap, provider.template, provider.profile,
+            terrain=provider.terrain, revision=1, home=(0, 0), pad={'elevation_error_m': 13},
+            electrical_bounds=A.load_electrical_counter_bounds(long_path))
+
+    visible = frame.mission_first_inputs.visible_proof
+    stamp = visible.capture.scope.frame
+    reading = counter.CounterReading(stamp.hrt_us, stamp.received_us, stamp.hrt_us - 10_000,
+                                     1008, 1700, 0, 0, 100, 'a' * 64, 'b' * 64)
+    monkeypatch.setattr(provider, '_electrical', SimpleNamespace(reading=lambda *_: reading))
+    records = []
+    monkeypatch.setattr(provider, '_electrical_record', records.append)
+    row = dict(id=0, fault_bitmask=0, charge_state=1, battery_remaining=59,
+               current_battery=-1, energy_consumed=-1, current_consumed=0)
+    reviewed, electrical = provider.electrical_evidence(row, visible)
+    assert not reviewed and electrical is not None and records[-1]['applies'] is False
+    assert frame.remaining_energy_wh == pytest.approx(live.remaining_energy_wh(row)) == pytest.approx(4.752)
+    executor = loop.executor
+    wire = json.dumps(dict(schema=DECISION_SCHEMA, request_id=req['request_id'], event_id=req['event_id'],
+                           mission_id=frame.mission_id, revision=frame.revision, action='return', params={}))
+    decision = decode_decision(wire)
+    calls = []
+    monkeypatch.setattr(executor, 'claim_native', lambda: calls.append('claim') is None)
+    monkeypatch.setattr(executor, 'vehicle', SimpleNamespace(rtl=lambda: calls.append('rtl') or SimpleNamespace(ok=True)))
+    shadow = executor.preview_visible_admission(req, build_proof=loop.build_proof)
+    assert shadow['effective'] is None and shadow['reason'] == 'energy_or_reserve_limit'
+    assert calls == []
+
+    # Exercise the existing review path with a temporary CPU-only fixture.
+    path.with_suffix('.validation.json').write_text(json.dumps(dict(
+        schema=counter.REVIEW_SCHEMA, basis=counter.BASIS, scope='SITL-only',
+        bounds_sha256=provider.electrical_bounds.sha256, decision='approved',
+    )))
+    provider.electrical_bounds = A.load_electrical_counter_bounds(path, profile_id=profile)
+    reviewed, electrical = provider.electrical_evidence(row, visible)
+    assert reviewed and electrical.reading.used_wh_upper == 28
+    available = live.remaining_energy_wh(row, electrical=electrical)
+    assert available == 54.1
+    source = replace(frame, remaining_energy_wh=available)
+    executor._ticket = replace(executor._ticket, source_frame=source)
+    motion = loop.build_proof(decision, source)
+    assert motion.geofence_clear and motion.obstacle_margin_m > 0 and motion.terrain_margin_m > 0
+    assert motion.required_energy_wh == pytest.approx((22 * 1329 + 67 * 1249) / 3600)
+    assert motion.required_time_s == 89
+    assert available - motion.required_energy_wh - 19.536 >= 2.5
+    audit = executor.preview_visible_admission(req, build_proof=loop.build_proof)
+    # The existing native MotionInputs path does not carry the wire's clock certificate.
+    assert audit['effective'] is None and audit['reason'] == Code.TIME_UNKNOWN.value
+    assert calls == []
+    no_clock_reason = audit['reason']
+    # Independent CPU hard-deadline fixture, with a conservative 140 s left in its own domain.
+    clock = HardClock(Bounds(10, 10), Bounds(150, 150))
+    source = replace(source, mission_first_inputs=replace(source.mission_first_inputs, hard_clock=clock))
+    executor._ticket = replace(executor._ticket, source_frame=source)
+    audit = executor.preview_visible_admission(req, build_proof=loop.build_proof)
+    assert audit['effective'] == [Action.RETURN, 0] and audit['reason'] == 'envelope_passed', audit
+    assert calls == []
+    unsafe = replace(source, px4_failsafe=True)
+    executor._ticket = replace(executor._ticket, source_frame=unsafe)
+    unsafe_audit = executor.preview_visible_admission(req, build_proof=loop.build_proof)
+    assert unsafe_audit['effective'] is None and unsafe_audit['reason'] == 'px4_owns_or_flight_state_unknown'
+    assert calls == []
+    executor._ticket = replace(executor._ticket, source_frame=source)
+    result = executor.apply(wire, source, now_ms=source.t_ms, build_proof=loop.build_proof, visible_turn=req)
+    assert (result.action, result.status, result.reason) == ('return', 'sent_unconfirmed', 'readback_required')
+    assert calls == ['claim', 'rtl']
+    assert executor.apply(wire, source, now_ms=source.t_ms).reason == 'unmatched_or_consumed_request'
+    assert calls == ['claim', 'rtl']
+    print('CPU_SHORT_RETURN', json.dumps(dict(
+        entry=source.position_ne_amsl, recovery=req['recovery'], wire_gaps=preview.gaps,
+        shadow=shadow['reason'], reviewed_without_clock=no_clock_reason,
+        reviewed_with_cpu_hard_clock=audit['reason'], dispatch=result.status,
+        native_wh=motion.required_energy_wh, native_s=motion.required_time_s,
+        native_terrain_m=motion.terrain_margin_m, native_obstacles_m=motion.obstacle_margin_m,
+    ), sort_keys=True))

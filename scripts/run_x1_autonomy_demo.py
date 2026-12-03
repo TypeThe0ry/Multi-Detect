@@ -248,7 +248,7 @@ def compiled_mission_digest(package, plan):
     return canonical_sha256({"package": package.document, "plan": asdict(plan)})
 
 
-def prepare(package, plan, capabilities, site, *, output, slot, nominal_mc=False, mc_long_return=False):
+def prepare(package, plan, capabilities, site, *, output, slot, nominal_mc=False, mc_long_return=False, mc_short_return=False):
     """Bind the validated mission to the site's DEM and the collector's SIM inputs."""
     corridor = package.assumed_sim_corridor is not None and len(plan.steps) > 5
     if nominal_mc:
@@ -283,7 +283,8 @@ def prepare(package, plan, capabilities, site, *, output, slot, nominal_mc=False
             radius + math.hypot(*center_ne) > site_policy["geofence_radius_m"]):
         raise X1PlanError("SITE_FENCE", "package radius exceeds the site geofence")
     if nominal_mc:
-        steps = build_mc_steps(view, plan, site.terrain, profile, radius, long_return=mc_long_return)
+        steps = build_mc_steps(view, plan, site.terrain, profile, radius,
+                               long_return=mc_long_return, short_return=mc_short_return)
     elif corridor:
         lowering = corridor_primitives_input(plan, view, capabilities, terrain=site.terrain,
                                              profile=profile, mission_radius_m=radius)
@@ -871,7 +872,7 @@ def make_scenario(args, mission, steps, record):
                         counter_path = os.environ.get(ENV)
                         if counter_path:
                             provider_options["electrical_bounds"] = assumptions.load_electrical_counter_bounds(
-                                Path(counter_path))
+                                Path(counter_path), profile_id=capability.profile_id)
                     provider = SitlVisibleProvider(
                         capability, mission["visible_template_bytes"], PROFILE.read_bytes(),
                         terrain=mission["terrain"], revision=mission["scenario_revision"],
@@ -1371,7 +1372,10 @@ def run(args, *, post, launch=fly):
 
             if not mc_battery and (faults or assumed_path is not None or fixture is not None or not cadence_s):
                 raise ValueError("nominal MC demo requires a cadence-only scenario")
-            plan, caps = compile_mc_plan(package, post, record)
+            short_return = mission_first_profile == assumptions.MC_SHORT_RETURN_PROFILE
+            plan, caps = compile_mc_plan(package, post, record, short_return=short_return)
+            if short_return:
+                prepare_options["mc_short_return"] = True
             record["nominal_mc"] = True
             prepare_options["nominal_mc"] = True
             if mission_first_profile == assumptions.MC_LONG_RETURN_PROFILE:
@@ -1623,12 +1627,12 @@ def main(argv=None, *, shared_post=None):
     if args.fl17_cpu_decision and not (
         shared_post is not None and args.decision_port is not None
         and args.decision_wire_v2 and args.decision_session_wire_version == 2
-        and args.mission_first_profile == assumptions.MC_LONG_RETURN_PROFILE
+        and args.mission_first_profile in assumptions.MC_RETURN_57_PROFILES
         and args.perception_tools and args.decision_tool_budget == 1
         and list(args.inject_fault) == ["battery_drop"] and args.decision_cadence_s == 0
         and args.recorded_retask is None
     ):
-        parser.error("--fl17-cpu-decision requires the long-57 wire-v2 SITL suite")
+        parser.error("--fl17-cpu-decision requires a scoped 57% return wire-v2 SITL suite")
     if args.decision_port is not None and not 1 <= args.decision_port <= 65535:
         parser.error("--decision-port must be between 1 and 65535")
     if args.decision_audit is not None and (args.decision_port is None or args.decision_audit.exists()):

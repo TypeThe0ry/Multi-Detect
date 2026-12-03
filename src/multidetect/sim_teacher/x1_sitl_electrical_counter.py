@@ -1,4 +1,4 @@
-"""Upper discharge counters for the owned X1 long-57 simulator only."""
+"""Upper discharge counters for the owned X1 57% return simulation scopes only."""
 from __future__ import annotations
 
 import json
@@ -32,10 +32,10 @@ DEMAND = MotorElectricalParams(kv_rpm_per_v=880, rm_ohm=.15, i0_a=1, esc_eff=.9,
                                pack_internal_resistance_ohm=0, pack_max_discharge_c=20, pack=PACK)
 
 
-def manifest(*, template_sha256, scope_sha256, schedule_sha256, image_id):
+def manifest(*, template_sha256, scope_sha256, schedule_sha256, image_id, profile_id=MC_LONG_RETURN_PROFILE):
     return {
         "schema": SCHEMA, "basis": BASIS, "scope": "SITL-only",
-        "profile_id": MC_LONG_RETURN_PROFILE, "template_sha256": template_sha256,
+        "profile_id": profile_id, "template_sha256": template_sha256,
         "scope_sha256": scope_sha256, "schedule_sha256": schedule_sha256, "image_id": image_id,
         "model": {
             "basis": SWEEP_BASIS, "source": "REPORT-motor-assumed.md / PR #126 (699.6 W demand P95)",
@@ -65,7 +65,7 @@ def load_bounds(path: Path, expected: dict) -> CounterBounds:
     data = path.read_bytes()
     digest = sha256(data).hexdigest()
     if data != manifest_bytes(expected):
-        raise ValueError("electrical counter bounds differ from the generated long-57 manifest")
+        raise ValueError("electrical counter bounds differ from the generated 57% return manifest")
     review = path.with_suffix(".validation.json")
     try:
         review_data = review.read_bytes()

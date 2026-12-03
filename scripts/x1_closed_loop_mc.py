@@ -38,6 +38,7 @@ from multidetect.autonomy.mission_plan import (
 from multidetect.autonomy.motion_intent import MotionCommand
 from multidetect.autonomy.plan_intent import check_plan_intent
 from multidetect.autonomy.serialization import require_real, strict_json_loads
+from multidetect.autonomy.x1_sitl_policy import MC_SHORT_RETURN_ALTITUDE_AGL_M, MC_SHORT_RETURN_TRANSIT_AMSL_M
 from multidetect.terrain_dem import LocalDemGrid
 
 IOWA_WORLD = "rw_farm_iowa_w6km__clear_noon"
@@ -85,10 +86,10 @@ def _object_schema(**properties):
     }
 
 
-def _plan_schema(places):
+def _plan_schema(places, altitude_agl_m):
     step_id = {"type": "string", "minLength": 1, "maxLength": 32}
     null = {"type": "null"}
-    altitude = {"type": "number", "enum": [MC_ALTITUDE_AGL_M]}
+    altitude = {"type": "number", "enum": [altitude_agl_m]}
 
     def step(skill, params, *, terminal=False):
         link = null if terminal else step_id
@@ -121,7 +122,7 @@ def _plan_schema(places):
     return {"anyOf": [plan, *decisions]}
 
 
-def _validate_mc_plan(package, plan, caps, places):
+def _validate_mc_plan(package, plan, caps, places, altitude_agl_m):
     if plan.plan_version != 1 or tuple(s.skill for s in plan.steps) != (
         "vtol_takeoff",
         "x1_mc_reposition",
@@ -144,12 +145,12 @@ def _validate_mc_plan(package, plan, caps, places):
             "MC_BRANCH", "both failure edges must lead directly to terminal return_home"
         )
     if (
-        takeoff.params != {"altitude_agl_m": MC_ALTITUDE_AGL_M}
+        takeoff.params != {"altitude_agl_m": altitude_agl_m}
         or home.params
         or set(waypoint.params) != {"target_ref", "altitude_agl_m"}
-        or waypoint.params["altitude_agl_m"] != MC_ALTITUDE_AGL_M
+        or waypoint.params["altitude_agl_m"] != altitude_agl_m
     ):
-        raise X1PlanError("MC_ALTITUDE", "takeoff and the waypoint must request 85 m AGL")
+        raise X1PlanError("MC_ALTITUDE", f"takeoff and the waypoint must request {altitude_agl_m:g} m AGL")
     if waypoint.params["target_ref"] not in places:
         raise X1PlanError("UNGROUNDED_DESTINATION", "the waypoint must name a package POI")
     try:
@@ -176,6 +177,8 @@ def compile_mc_plan(
     package: MissionPackage,
     post: Callable[[str, dict], str],
     record: dict,
+    *,
+    short_return: bool = False,
 ) -> tuple[MissionPlan, frozenset[str]]:
     """Request one constrained model response and admit it without repair."""
     caps, places = _package_inputs(package)
@@ -190,6 +193,7 @@ def compile_mc_plan(
         "budget": doc["budget"],
         "x1_planning": doc["x1_planning"],
     }
+    altitude_agl_m = MC_SHORT_RETURN_ALTITUDE_AGL_M if short_return else MC_ALTITUDE_AGL_M
     prompt = (
         "You are the mission planner for one nominal Iowa SITL multicopter sortie. "
         "For a task that names one packaged POI at 85 m AGL and asks to return and land, "
@@ -208,8 +212,12 @@ def compile_mc_plan(
         "Return only the JSON response.\n"
         + json.dumps(context, ensure_ascii=False, sort_keys=True, allow_nan=False)
     )
+    if short_return:
+        prompt = prompt.replace("85 m AGL", f"{altitude_agl_m:g} m AGL").replace(
+            '"altitude_agl_m":85', f'"altitude_agl_m":{altitude_agl_m:g}'
+        )
     try:
-        raw = post(prompt, _plan_schema(places))
+        raw = post(prompt, _plan_schema(places, altitude_agl_m))
     except Exception as exc:
         cause = getattr(exc, "reason", exc)
         code = "PLANNER_TIMEOUT" if isinstance(cause, TimeoutError) else "PLANNER_ERROR"
@@ -228,7 +236,7 @@ def compile_mc_plan(
         raise
     except (TypeError, ValueError) as exc:
         raise X1PlanError("INVALID_PLAN", str(exc)) from exc
-    findings = _validate_mc_plan(package, plan, caps, places)
+    findings = _validate_mc_plan(package, plan, caps, places, altitude_agl_m)
     record.setdefault("validator", {})["findings"] = findings
     _require_intent(findings)
     return plan, caps
@@ -339,10 +347,12 @@ def build_mc_steps(
     radius: float,
     *,
     long_return: bool = False,
+    short_return: bool = False,
 ) -> tuple[X1MissionStep, ...]:
     """Lower the admitted graph to a fixed MSL plane with home-relative NED targets."""
     caps, places = _package_inputs(package)
-    _require_intent(_validate_mc_plan(package, plan, caps, places))
+    altitude_agl_m = MC_SHORT_RETURN_ALTITUDE_AGL_M if short_return else MC_ALTITUDE_AGL_M
+    _require_intent(_validate_mc_plan(package, plan, caps, places, altitude_agl_m))
     if (
         profile.id != X1_PROFILE_ID
         or profile.category != "vtol"
@@ -362,8 +372,12 @@ def build_mc_steps(
     home = tuple(package.document["home"])
     target = tuple(package.refs[waypoint.params["target_ref"]])
     try:
-        altitude_msl = (402.404 if long_return else
-                        terrain.sample_local(*target).elevation_m + MC_ALTITUDE_AGL_M)
+        if short_return:
+            altitude_msl = MC_SHORT_RETURN_TRANSIT_AMSL_M
+        elif long_return:
+            altitude_msl = 402.404
+        else:
+            altitude_msl = terrain.sample_local(*target).elevation_m + altitude_agl_m
         height = altitude_msl - terrain.sample_local(*home).elevation_m
     except ValueError as exc:
         raise X1PlanError("DEM_COVERAGE", str(exc)) from exc
@@ -376,8 +390,9 @@ def build_mc_steps(
             "HOME_RELATIVE_ALTITUDE", "the MC transit altitude exceeds package bounds"
         )
     swept_distance = _check_sweep(package, terrain, home, target, radius, altitude_msl)
-    _check_mc_budget(package, profile, height, swept_distance, long_return=long_return)
-    speed = 5.0 if long_return else MC_RETURN_SPEED_MPS
+    scoped_return = long_return or short_return
+    _check_mc_budget(package, profile, height, swept_distance, long_return=scoped_return)
+    speed = 5.0 if scoped_return else MC_RETURN_SPEED_MPS
     dn, de = target[0] - home[0], target[1] - home[1]
     return (
         X1MissionStep("vtol_takeoff", takeoff.id, takeoff_height_m=height),

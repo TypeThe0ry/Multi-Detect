@@ -8,7 +8,7 @@ from multidetect.autonomy.serialization import canonical_sha256, strict_json_loa
 from multidetect.autonomy.x1_mission_first import Quality
 from multidetect.autonomy.x1_visible_battery import _scalar
 from multidetect.autonomy.x1_sitl_policy import (
-    MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID, MC_LONG_RETURN_PROFILE,
+    MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID, MC_RETURN_57_PROFILES,
 )
 from multidetect.autonomy.x1_visible_calibration import _digest, chord_upper_m, position_truth_residual
 from multidetect.autonomy.x1_visible_flight import FlightPreview
@@ -182,7 +182,7 @@ def sign_mc_stress(
         ("entry_agl_exceeded", entry[2] + altitude_error - home[2] <= MAX_ENTRY_AGL_M),
     )):
         return None, None, None
-    if cap.profile_id == MC_LONG_RETURN_PROFILE:
+    if cap.profile_id in MC_RETURN_57_PROFILES:
         limits = template["mc_continue_speed"]["value"]
         radius_min, radius_max = limits["entry_radius_m"]
         height_min, height_max = limits["entry_height_above_home_m"]

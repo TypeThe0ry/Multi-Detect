@@ -3,6 +3,7 @@
 from dataclasses import replace
 from hashlib import sha256
 import json
+from copy import deepcopy
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from multidetect.autonomy.mission_security import sign_document
+from multidetect.autonomy.x1_sitl_policy import MC_SHORT_RETURN_ALTITUDE_AGL_M
 from scripts import collect_sim_teacher_episodes as collector
 from scripts import run_x1_autonomy_demo as demo
 from scripts import run_x1_closed_loop_suite as suite
@@ -25,6 +27,14 @@ WIRE = dict(goal='Visit the yard and return home', plan_version=1, report=[], st
          skill='x1_mc_reposition'),
     dict(id='r', on_fail=None, on_success=None, params={}, skill='return_home'),
 ])
+
+
+def plan_wire(profile):
+    wire = deepcopy(WIRE)
+    if profile == A.MC_SHORT_RETURN_PROFILE:
+        for step in wire["steps"][:2]:
+            step["params"]["altitude_agl_m"] = MC_SHORT_RETURN_ALTITUDE_AGL_M
+    return wire
 
 
 def test_bytes_regenerated_and_legacy_unchanged():
@@ -100,11 +110,17 @@ def inputs(tmp_path, monkeypatch, request):
         scope_sha256=scope.motion_sha256, base_mission_sha256=scope.base_sha256,
         dem_sha256=A.DEM_SHA, obstacles=[], obstacle_coverage=[-1800, 1800, -1500, 1500, 200, 600],
     )))
-    # Verified-inventory deployment files are not required by this CPU test.
-    monkeypatch.setattr(demo.x1_site_evidence, 'verify_site_bounds', lambda path, **_: demo.read_object(path))
+    reviewed_bounds = os.environ.get('X1_SHORT_RETURN_CPU_SITE_BOUNDS')
+    if profile == A.MC_SHORT_RETURN_PROFILE and reviewed_bounds:
+        bounds = Path(reviewed_bounds)
+    else:
+        # The portable CPU fixture verifies the rest of the sealed input with empty geometry.
+        monkeypatch.setattr(demo.x1_site_evidence, 'verify_site_bounds',
+                            lambda path, **_: demo.read_object(path))
     package = demo.ROOT / scope.package
     args = SimpleNamespace(output=tmp_path / 'demo', world=suite.SITE, scenario=scenario,
-                           sentence=A.MC_BATTERY_SENTENCE, plan_only=False, slot=7,
+                           sentence=(A.MC_SHORT_RETURN_SENTENCE if profile == A.MC_SHORT_RETURN_PROFILE
+                                     else A.MC_BATTERY_SENTENCE), plan_only=False, slot=7,
                            mission_package=package, mission_first_profile=profile,
                            assumed_sim_bounds=demo.ROOT / scope.template, live_evidence_bounds=bounds,
                            contingency_scenario=demo.ROOT / scope.schedule, inject_fault=['battery_drop'],
@@ -143,7 +159,7 @@ def test_actual_demo_reaches_mock_collector_with_sealed_event_scope(inputs, monk
         executed.append(True)
         raise RuntimeError(finish)
 
-    assert demo.run(args, post=lambda *_: json.dumps(WIRE), launch=stop) == 1
+    assert demo.run(args, post=lambda *_: json.dumps(plan_wire(args.mission_first_profile)), launch=stop) == 1
     assert executed
     result = demo.read_object(args.output / 'result.json')
     assert result['validator']['verdict'] == 'accepted'
@@ -230,7 +246,7 @@ def issuance(inputs, monkeypatch):
         return read(path, **kw)
 
     monkeypatch.setattr(demo, 'load_assumed_sim', bind)
-    assert demo.run(inputs, post=lambda *_: json.dumps(WIRE),
+    assert demo.run(inputs, post=lambda *_: json.dumps(plan_wire(inputs.mission_first_profile)),
                     launch=lambda *_: (_ for _ in ()).throw(RuntimeError('CPU boundary'))) == 1
     kw, = calls
     return read, kw

@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from threading import Event, Lock, Thread
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
-from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT, MC_LONG_RETURN_PROFILE, is_issued
+from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT, MC_RETURN_57_PROFILES, is_issued
 from multidetect.autonomy.x1_visible_calibration import (
     BASIS,
     MAX_AGE_US,
@@ -233,12 +233,12 @@ class SitlVisibleProvider:
             raise ValueError("visible provider requires issued SITL mission-first policy")
         if electrical_bounds is not None and (
             type(electrical_bounds) is not CounterBounds
-            or capability.profile_id != MC_LONG_RETURN_PROFILE
+            or capability.profile_id not in MC_RETURN_57_PROFILES
             or (electrical_bounds.template_sha256, electrical_bounds.scope_sha256, electrical_bounds.image_id)
             != (capability.template_sha256, capability.scope_sha256, capability.image_id)
             or sha256(template_bytes).hexdigest() != capability.template_sha256
         ):
-            raise ValueError("electrical counters require the issued long-57 scope")
+            raise ValueError("electrical counters require the issued 57% return scope")
         self.electrical_bounds = electrical_bounds
         self._electrical = ElectricalCounter() if electrical_bounds is not None else None
         self._electrical_thread = self._electrical_record = None

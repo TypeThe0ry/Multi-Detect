@@ -16,7 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from multidetect.autonomy.x1_sitl_policy import (  # noqa: E402
     MC_BATTERY_CASE_PROFILES, MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID,
-    MC_LONG_RETURN_CASE, MC_LONG_RETURN_PROFILE,
+    MC_LONG_RETURN_CASE, MC_LONG_RETURN_PROFILE, MC_RETURN_57_PROFILES,
+    MC_SHORT_RETURN_CASE, MC_SHORT_RETURN_PROFILE,
+    MC_SHORT_RETURN_TRANSIT_AMSL_M,
 )
 from multidetect.sim_teacher.x1_fw_native_rtl import suffix_power_w  # noqa: E402
 from multidetect.sim_teacher.x1_native_handoff import IOWA_FW_AIRSPEED_PARAMETERS, IOWA_RTL_DESCEND_ALT_M  # noqa: E402
@@ -80,6 +82,7 @@ MC_BATTERY_PACKAGE = "configs/simulation/x1-iowa-mission.json"
 MC_BATTERY_SCHEDULE = "configs/simulation/x1-mc-battery-faults-v1.json"
 MC_BATTERY_SENTENCE = ("Stay in multicopter mode. Fly over the yard at 85 m AGL, "
                        "then return home and land without transitioning to fixed wing.")
+MC_SHORT_RETURN_SENTENCE = MC_BATTERY_SENTENCE.replace("85 m", "70 m")
 MC_BATTERY_BASE_SHA = "38e318b30c7ccba4219d2bba0a58b2ba52136b819e2c72149f55f1e03e01c0ac"
 MC_BATTERY_MOTION_SHA = "8f0c683a406bc978ba7ad58a6cb0349fe511d1a187d0bac1047f11f53242f5ec"
 MC_BATTERY_SCHEDULE_SHA = "9b8da90004e94f7830f1b05a62a30c0aae9ed3c78868229008150f9a735f9af4"
@@ -121,6 +124,20 @@ _MC_BATTERY_SCOPES = (
         "3c41d1ae8ecfb276f3206c9200ab04dd51823c7a8f40925c16cb0de17a76cee9",
         "e010c283ce5e194f534376e972b7bcb1d05cc0168d38e898ad9b48de40805586",
         duration_ms=900000,
+    ),
+    MCBatteryScope(
+        MC_SHORT_RETURN_CASE,
+        "configs/simulation/x1-assumed-sim-bounds-iowa-mission-first-mc-battery-return-short.json",
+        "b6a8a7c7683392040c92e9d9a1b53cb2525b78789b9cdea26a9dbe45a1fd5f6b",
+        "configs/simulation/x1-iowa-mc-battery-return-short-mission.json",
+        "cd727de558540bc6e8f0a8a3bfaf93efb1ae9f564c9b94223cdbca76bd279dd6",
+        "configs/simulation/x1-mc-battery-faults-return-short-57-v1.json",
+        "ef89c1ab5adfdf24091b0e12213880a1a28a07afb4618322d75892bf454a6252",
+        6000,
+        "75bb983863db539d8f606e5fb61646595afb64790cf8e1c8967f9dcc194aa7e8",
+        "99c9f55e5cae8e4ad9bff82f0973feab60f0f32f25b0c7c016cdf47122c79984",
+        transit_amsl_m=MC_SHORT_RETURN_TRANSIT_AMSL_M,
+        duration_ms=890000,
     ),
     MCBatteryScope("mc-battery-drop", MC_BATTERY_TEMPLATE, MC_BATTERY_TEMPLATE_SHA256,
                    MC_BATTERY_PACKAGE, MC_BATTERY_PACKAGE_SHA, MC_BATTERY_SCHEDULE,
@@ -432,10 +449,12 @@ def generate_mission_first_mc_battery(*, mode, world, image, profile_path,
         package_sha256=scope.package_sha256, schedule_sha256=scope.schedule_sha256,
         px4_profile=MC_BATTERY_PX4_PROFILE, home_ne_amsl_m=[0.0, 0.0, 318.23],
     )
-    if profile_id == MC_LONG_RETURN_PROFILE:
+    if profile_id in MC_RETURN_57_PROFILES:
+        short = profile_id == MC_SHORT_RETURN_PROFILE
         doc["mc_battery"].update(at_ms=scope.at_ms, duration_ms=scope.duration_ms)
         doc["mc_continue_speed"] = assumed({
-            "entry_radius_m": [20, 30], "entry_height_above_home_m": [83, 85],
+            "entry_radius_m": [25, 30] if short else [20, 30],
+            "entry_height_above_home_m": [70, 72] if short else [83, 85],
             "entry_speed_upper_mps": 5, "wind_upper_mps": 0,
             "setpoint_limit_mps": 5.5, "tracking_and_inter_sample_margin_mps": 0.5,
             "ground_speed_upper_mps": 6.0, "reposition_speed_mps": 5.0,
@@ -484,6 +503,19 @@ def generate_mission_first_mc_battery(*, mode, world, image, profile_path,
             "同帧分相 envelope 独立计算下降与触地的能量和时长。"
         )
     doc["px4_native_parameters"]["value"]["RTL_RETURN_ALT"] = IOWA_RTL_DESCEND_ALT_M
+    if profile_id == MC_SHORT_RETURN_PROFILE:
+        # The same 73 m descend parameter is capped by the actual return plane.
+        doc["px4_native_parameters"]["value"]["RTL_RETURN_ALT"] = 60
+        doc["px4_native_parameters"]["justification"] += (
+            " 短返航格 RTL_RETURN_ALT=60 m，入口下界高于它，仍需逐帧读回与无爬升证明。"
+        )
+        rtl["entry"] = [-55, 55, -55, 55, scope.transit_amsl_m - 10, scope.transit_amsl_m + 10]
+        rtl["legs"][0].update(duration_s=22, peak_power_w=1329.0)
+        rtl["legs"][1].update(duration_s=67, peak_power_w=1249.0)
+        doc["native"]["return"]["3"]["justification"] = (
+            "短返航静态扫掠分配 22 s 捕获与平移、67 s 下降与触地，按分相重放峰值及机载负载计价。"
+            "wire 能量与时长仍由同帧分相 envelope 独立计算。"
+        )
     doc["mission_first"] = {
         "basis": BASIS, "scope": "SITL-only", "schema": MISSION_FIRST_SCHEMA,
         "profile_id": profile_id, "continue_gaps": list(MISSION_FIRST_CONTINUE_GAPS),
@@ -495,23 +527,23 @@ def generate_electrical_counter_bounds(*, mode, world, image, profile_path, prof
     """Generate a companion for review without changing the pinned MC template."""
     from multidetect.sim_teacher.x1_sitl_electrical_counter import manifest
 
-    if profile_id != MC_LONG_RETURN_PROFILE:
-        raise ValueError("electrical counters require the pinned long-57 profile")
+    if profile_id not in MC_RETURN_57_PROFILES:
+        raise ValueError("electrical counters require a pinned 57% return profile")
     # Reuse the usual exact world, image and airframe checks.
     generate_mission_first_mc_battery(mode=mode, world=world, image=image,
                                       profile_path=profile_path, profile_id=profile_id)
     scope = MC_BATTERY_SCOPES[profile_id]
     return manifest(template_sha256=scope.template_sha256, scope_sha256=scope.motion_sha256,
-                    schedule_sha256=scope.schedule_sha256, image_id=IMAGE_ID)
+                    schedule_sha256=scope.schedule_sha256, image_id=IMAGE_ID, profile_id=profile_id)
 
 
-def load_electrical_counter_bounds(path):
+def load_electrical_counter_bounds(path, *, profile_id=MC_LONG_RETURN_PROFILE):
     from multidetect.sim_teacher.x1_sitl_electrical_counter import load_bounds
 
     return load_bounds(path, generate_electrical_counter_bounds(
         mode="sim", world=WORLD, image=IMAGE,
         profile_path=Path(__file__).resolve().parents[1] / "configs/airframes/delta_tailsitter_gimbal.json",
-        profile_id=MC_LONG_RETURN_PROFILE,
+        profile_id=profile_id,
     ))
 
 
