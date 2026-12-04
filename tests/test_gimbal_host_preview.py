@@ -59,3 +59,10 @@ def test_default_plan_mapping_has_no_preview_key(tmp_path, monkeypatch):
                         lambda *_a, **_k: type("S", (), {"command": ("docker",)})())
     assert "gimbal_host_preview_s" not in plan.to_mapping(include_docker_command=False)
     assert _plan(tmp_path, gimbal_host_preview_s=0.15).gimbal_host_preview_s == 0.15
+
+
+def test_preview_does_not_make_the_solve_look_degraded():
+    for preview in (0.0, 0.15):
+        result = _update(preview, (0.05, 0.02, 0.01))
+        assert result["horizon_degraded"] is False, preview
+        assert result["degraded"] is False, preview
