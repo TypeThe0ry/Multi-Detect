@@ -1493,7 +1493,9 @@ class CollectorScenario:
         if (proof is None or provider is None or corridor is None
                 or getattr(getattr(provider, "cap", None), "profile_id", None) != RETASK_EVENT_PROFILE_ID
                 or self.retask.fw_cursor_status() is None or self.retask.boundary != index
-                or index != len(corridor.legs) + 1):
+                # A deferred ticket (SITL-only) opens on an earlier FW leg's serial boundary, not only the last.
+                or not (index == len(corridor.legs) + 1
+                        or (getattr(self.decision, "retask_deferred", False) and 1 <= index <= len(corridor.legs)))):
             return proof
         path = proof.capture.path
         binding = None
