@@ -42,13 +42,16 @@ MECHANISM = {
 }
 
 
-def heartbeat_max_age_ms(motion, scoped_retask):
-    """PX4 emits HEARTBEAT at 1 Hz, so a 500 ms bound drops the mode readback in 50% of ticks.
+def heartbeat_max_age_ms(motion, scoped_retask, step_boundary=False):
+    """PX4 emits HEARTBEAT at 1 Hz, so a 500 ms bound drops the mode readback in about half of ticks.
 
-    The MC battery scope and the scoped FW retask boundary tick (one frame, so it cannot wait for
-    the next heartbeat) accept 1500 ms. Everything else keeps the motion sample bound.
+    The MC battery scope accepts 1500 ms on every tick. The scoped FW retask scope accepts it only
+    on a step-boundary tick, the single frame where the retask offer must be produced and which
+    cannot wait for the next heartbeat. EXTENDED_SYS_STATE and position bounds are unchanged.
     """
-    return 1500 if (getattr(motion, "mc_battery", False) or scoped_retask is not None) else MOTION_SAMPLE_MAX_AGE_MS
+    if getattr(motion, "mc_battery", False) or (scoped_retask is not None and step_boundary is True):
+        return 1500
+    return MOTION_SAMPLE_MAX_AGE_MS
 
 
 def load_schedule(path: Path, kinds=()) -> tuple[Fault, ...]:
@@ -1002,7 +1005,7 @@ class CollectorScenario:
                 # Freeze only on a real ticket, after its exact menu and K exist.
                 motion = self.motion_evidence
                 owner = self.route_gate.owner
-                hb_age = heartbeat_max_age_ms(motion, scoped_retask)
+                hb_age = heartbeat_max_age_ms(motion, scoped_retask, step_boundary)
                 mode_readback = self._fresh_sample("HEARTBEAT", max_age_ms=hb_age,
                                                   state=state, now_ns=now_ns) or {}
 
