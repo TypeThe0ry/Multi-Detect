@@ -556,6 +556,14 @@ def evaluate(policy: Policy, evidence: Evidence, *, report_bound_hazards: bool =
             record(Level.KEEP, Code.INVALID_EVIDENCE)
         elif _reach(resources.duration_s, plan) is Reachability.PROVEN_UNREACHABLE:
             record(Level.AUDIT, Code.PLAN_LATE)
+        elif (isinstance(environment, VisibleEnvironment) and evidence.action is Action.RETASK
+              and _quality(resources.time_reserve_s) is Quality.VERIFIED
+              and not any(r.code is Code.TIME_RESERVE for r in reasons)):
+            # The executor refuses a retask whose remaining plan time cannot cover the
+            # path plus the time reserve, even without a certified hard clock; label it the same way.
+            slack = _slack(resources.duration_s, plan, resources.time_reserve_s, fixed_point=True)
+            if slack is not None and slack < 0:
+                record(Level.KEEP, Code.TIME_RESERVE)
 
     ordered = tuple(reason for level in Level for reason in reasons if reason.level is level)
     return Decision(ordered, energy, time, terrain, obstacle, available_wh, available_time, *slacks)
