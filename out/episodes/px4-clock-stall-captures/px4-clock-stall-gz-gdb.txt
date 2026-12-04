@@ -1,0 +1,2 @@
+=== GDB snapshot ===
+Gazebo gdb not run: docker top succeeded but found no Gazebo process.
