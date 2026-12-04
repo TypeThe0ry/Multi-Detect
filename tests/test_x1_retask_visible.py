@@ -422,6 +422,20 @@ def test_decision_tick_tool_runner_and_slot(boundary, variant, expected):
                 )
                 is None
             )
+            from dataclasses import replace as _replace
+
+            from multidetect.autonomy.x1_sitl_policy import RETASK_DISPATCH_MAX_AGE_MS
+
+            captured = offer.reading.captured_ms
+            for age, expected in ((RETASK_DISPATCH_MAX_AGE_MS, True), (RETASK_DISPATCH_MAX_AGE_MS + 1, False),
+                                  (-1, False)):
+                aged = _replace(admitted, t_ms=captured + age)
+                result = reprove_scoped_dispatch(
+                    live, decision, aged, offer, route.steps, custom_mode=context["custom_mode"])
+                if not expected:
+                    assert result is None, age
+                else:
+                    assert result is not None, age
             assert (
                 runtime.executor.apply(reply.wire, frame, now_ms=now()).reason
                 == "unmatched_or_consumed_request"

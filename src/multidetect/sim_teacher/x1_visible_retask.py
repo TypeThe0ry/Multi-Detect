@@ -29,7 +29,9 @@ from multidetect.autonomy.x1_retask_menu import (
     project_retask_resources,
     recipe,
 )
-from multidetect.autonomy.x1_sitl_policy import RETASK_EVENT_PROFILE_ID, matches_package
+from multidetect.autonomy.x1_sitl_policy import (
+    RETASK_APPLY_MAX_AGE_MS, RETASK_DISPATCH_MAX_AGE_MS, RETASK_EVENT_PROFILE_ID, matches_package,
+)
 from multidetect.autonomy.x1_visible_calibration import FrameStamp
 from multidetect.autonomy.x1_visible_recovery import JMask, PathPreview, PrimitivePreview
 
@@ -99,7 +101,7 @@ def _same_ticket_finding(live, frame, request, reading):
             and e["t_ms"] == reading.captured_ms
             for e in state["events"]
         )
-        or not 0 <= frame.t_ms - reading.captured_ms <= 500
+        or not 0 <= frame.t_ms - reading.captured_ms <= RETASK_APPLY_MAX_AGE_MS
         or frame.retask_finding_error_m != reading.error_bound_m
         or not 0 < reading.error_bound_m <= live.retask_bounds["finding_error_m"]
     ):
@@ -439,7 +441,7 @@ def reprove_scoped_dispatch(live, decision, frame, offer, steps, *, custom_mode)
         or scope.frame.frame_id != str(frame.frame_id)
         or not _same_generations(offer.frame_stamp, scope.frame)
         or not _survey_matches(live, scope)
-        or frame.t_ms - offer.reading.captured_ms not in range(501)
+        or frame.t_ms - offer.reading.captured_ms not in range(RETASK_DISPATCH_MAX_AGE_MS + 1)
     ):
         return None
     observation = _path_observation(captured.capture, frame, px4_mode(custom_mode))

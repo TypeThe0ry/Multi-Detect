@@ -15,6 +15,12 @@ MC_BATTERY_PROFILE_ID = "x1-mission-first-mc-battery-v1"
 FL17_CPU_DECISION_MS = 15_000
 # SITL-only: CPU llama needs up to three serial turns (two tool calls + final) for the target_found retask ticket.
 RETASK_CPU_DECISION_MS = 30_000
+# Age of the scoped retask finding reading when the offer is applied (install).
+RETASK_APPLY_MAX_AGE_MS = 500
+# SITL-only: age of the same reading at first dispatch. It spans the install (<= RETASK_APPLY_MAX_AGE_MS) plus the
+# ~0.35-0.55 s pre-step observation frame wait. Only sound because the finding is a static survey marker whose
+# error bound is not grown with age; every vehicle-dependent quantity is recomputed from the fresh fix.
+RETASK_DISPATCH_MAX_AGE_MS = 1500
 # SITL-only: the world wind is verified zero, but the EKF wind estimate the corridor check compares against is
 # never exactly zero (about 0.2 m/s observed). The retask scope accepts estimates up to this value; it is only the
 # live-estimate conflict threshold and the wind_ok gate. Route formulas keep using the profile wind margin and the
