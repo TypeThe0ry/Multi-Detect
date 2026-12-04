@@ -409,6 +409,15 @@ class DecisionTick:
                             or (now - self.last_submit_ms) / 1000 >= interval_s))
         if not event_due and not cadence_due:
             return
+        if (event_due and not cadence_due and self.retask_deferred and visible_forecast is not None
+                and self.scoped_retask_task is not None and self.tool_runner is not None
+                and snapshot["events"] and snapshot["events"][-1]["type"] == "target_found"):
+            # A deferred ticket is opened only where its evidence is verified: a serial boundary tick whose path
+            # readback confirms the installed suffix. The event stays due (3 s) for the next such tick.
+            path = getattr(getattr(getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None),
+                                   "capture", None), "path", None)
+            if not (step_boundary is True and getattr(path, "suffix_envelope_verified", False) is True):
+                return
         holds = dict(frame.hold_sites)
         if event_due:
             progress = mission_progress if ticket_kind == "event" else None

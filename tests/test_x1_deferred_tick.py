@@ -215,3 +215,22 @@ def test_ticket_opened_two_legs_early_waits_through_the_intermediate_boundary(bo
         assert runtime.recent_receipts[-1]["reason"] == "mission_plan_replaced"
     finally:
         runtime.close()
+
+
+def test_deferred_ticket_waits_for_a_verified_suffix_readback(boundary, monkeypatch):
+    runtime, live, frame, report, visible_ticket, produce, forecast, requests, slot = build(boundary, monkeypatch)
+    t0 = replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=True)
+    capture = t0.mission_first_inputs.visible_proof.capture
+    unverified = replace(t0, mission_first_inputs=replace(
+        t0.mission_first_inputs, visible_proof=replace(t0.mission_first_inputs.visible_proof, capture=replace(
+            capture, path=replace(capture.path, suffix_envelope_verified=False)))))
+    kwargs = dict(events=(("target_found", "fault"),), observations=(("target", report["target_status"], "fault"),),
+                  step_boundary=True, perception=report, visible_retask=produce, visible_ticket=visible_ticket,
+                  visible_forecast=forecast, deferred_boundary=len(live.corridor.legs) + 1)
+    try:
+        runtime.tick(unverified, **kwargs)
+        assert runtime.future is None and runtime.pending is None  # the event is still due, not spent
+        runtime.tick(replace(t0), **{**kwargs, "events": ()})
+        assert runtime.pending_deferred and runtime.future is not None
+    finally:
+        runtime.close()
