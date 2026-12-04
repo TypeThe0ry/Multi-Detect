@@ -224,6 +224,7 @@ class DecisionTick:
         self.scoped_retask_task = scoped_retask_task if self._policy_configured else None
         self.pending_retask = None
         self.pending_deferred = False
+        self.deferred_base = None
         self.retask_deferred = retask_deferred
         self.installed_visible_retask = None
         if self._policy_configured:
@@ -413,6 +414,9 @@ class DecisionTick:
                                              mission_progress=progress,
                                              ticket_kind="event" if event_due else "cadence",
                                              **({"deferred": True} if deferred_open else {}))
+        # The boundary proves its candidate against the event-level request: the rendered one names the suffix
+        # installed at the leg's start, which is not the suffix installed at the boundary.
+        self.deferred_base = request if deferred_open else None
         visible_proof = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
         preview = None
         if visible_proof is not None:
@@ -684,9 +688,10 @@ class DecisionTick:
         injected_results = ()
         visible_turn = None
         scoped = self.pending_retask
+        proof_request = request
 
         def record_proof(decision, current_frame):
-            nonlocal proof, proved, scoped
+            nonlocal proof, proved, scoped, proof_request
             if decision.action == "retask" and self.scoped_retask_task is not None:
                 if scoped is None:
                     raise X1PlanError(
@@ -696,7 +701,8 @@ class DecisionTick:
                     # take it only if it is the forecast's ticket, plan and finding at no more Wh or seconds.
                     from .x1_visible_retask import candidate_within_forecast
 
-                    candidate = (visible_retask(current_frame, request, finding)
+                    proof_request = self.deferred_base
+                    candidate = (visible_retask(current_frame, proof_request, finding)
                                  if visible_retask is not None and finding is not None else None)
                     if not candidate_within_forecast(candidate, scoped):
                         raise X1PlanError(
@@ -715,7 +721,7 @@ class DecisionTick:
                 if visible_retask is None:
                     raise X1PlanError("retask_candidate_stale", "no fresh scoped runtime evidence")
                 proof = visible_retask(
-                    current_frame, request, finding, offered=scoped, decision=decision)
+                    current_frame, proof_request, finding, offered=scoped, decision=decision)
                 if proof is None:
                     raise X1PlanError(
                         "retask_candidate_stale", "runtime evidence or install slot changed")
@@ -818,6 +824,7 @@ class DecisionTick:
         self.pending = None
         self.pending_retask = None
         self.pending_deferred = False
+        self.deferred_base = None
         receipt = {"request_id": request["request_id"], "event_id": request["event_id"],
                    "trigger": request.get("trigger", "event"), **asdict(admission)}
         self.recent_receipts.append(receipt)
