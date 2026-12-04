@@ -1,88 +1,74 @@
-# X1 延迟 retask 票据（deferred_retask）设计 v1
+# X1 延迟 retask 票据（deferred_retask）设计 v2
 
-状态：草案，待独立评审。范围：SITL / ASSUMED_SIM / evidence-follow-event-v2 / `--retask-cpu-decision`，新增 flag `--retask-deferred`，默认关闭，关闭时所有路径字节不变。
+状态：v1 已被独立评审要求修改（3 个阻断项），本版按评审修订，待第二轮评审。范围：SITL / ASSUMED_SIM / evidence-follow-event-v2 / `--retask-cpu-decision`，新增 flag `--retask-deferred`，默认关闭，关闭时所有路径字节不变。
 
 ## 1. 问题
 
-慢模型（Orin Nano 上 2B，每轮 3–10 s，一次决策 = 至多 2 次工具调用 + 终答 ≈ 9–30 s）无法在边界 tick 前后几百毫秒内完成决策：
-
-- 目标检测只在最后一条 FW 航段末端的边界采样一次（`x1_scenario.py` `detection_ready`），事件、票据、`preview_retask` 全挤在边界 tick。
-- 旧草案“早期请求不带 r”被驳回：v2 线协议要求 `('r' in fields) == ('retask_menu' in request)`（`x1_visible_evidence.py:460`），无 r 的请求没有可选的 retask。
-- 缓存回复重绑定到新提议会破坏：ticket 单次绑定、`request_id`、同帧绑定（`_visible_veto`）、`visible_turn_matches` 对整个请求取哈希。
-- 回复无法通过工具新鲜度：`ToolReply.valid_through = min(stamps)+1000 ms`，终答推理 >1 s 时必然过期。
+慢模型（Orin Nano 2B，每轮 3–10 s，一次决策 ≈ 9–30 s）无法在边界 tick 前后几百毫秒内完成决策：目标检测只在最后一条 FW 航段末端边界采样一次，事件、票据、`preview_retask` 全挤在边界 tick。旧草案“早期请求不带 r”不合法（`x1_visible_evidence.py:460` 要求 `('r' in fields)==('retask_menu' in request)`）；缓存回复重绑定会破坏 ticket 单次绑定、同帧绑定、`visible_turn_matches`；终答推理 >1 s 必败 `ToolReply.valid_through`。
 
 ## 2. 核心思路
 
-在最后一条 FW 航段**开头**（T0）开一张“延迟票据”。请求本身是完整、合法的 v2 请求：它携带从**计划**预测的 `r`（以及 `b`、`h`），因此 wire 合法、预言机有意义、模型看到的就是真实的候选。模型在整条航段飞行期间决策。**回复不是授权**：它只是被保留，到边界 tick 时由采集端用该 tick 的新帧、新读数把原有的完整重证明链（`preview_retask` + `reprove_scoped_dispatch` + MotionProof + CAS）再跑一遍，且只能“收窄”预测。任何不一致一律丢弃，飞机继续基线航线（continue）。
+最后一条 FW 航段开头（T0）开一张 `deferred_retask` 票据。请求是完整合法的 v2 请求，携带**预测的 r/b/h**（forecast），模型在航段内决策。**回复不是授权**：保持到边界，由采集端用边界 tick 的新帧、新读数把现有完整重证明链（`preview_retask` + `visible_retask` + MotionProof + CAS + `reprove_scoped_dispatch`）再跑一遍，只能收窄预测；任何不一致丢弃，继续基线。
 
-## 3. 时间线（最后一条 FW 航段，索引 n = len(legs)）
+## 3. 参数硬约束（v2 新增）
+
+设最后一条航段飞行时长为 `L`，模型 p95 决策时长为 `D`，票据期限 `E = RETASK_CPU_DECISION_MS = 30 s`（从 T0 起算，`x1_contingency_executor.py:634`）。必须 `D + 裕量 ≤ L ≤ E − 裕量`；否则恒退化为 continue。这是场景几何参数（SITL 场景最后一条航段长度），不是安全参数，由启动器在 `--retask-deferred` 下校验并写入审计；校验失败拒绝启动。
+
+## 4. 时间线（最后一条 FW 航段，索引 n = len(legs)）
 
 | 时刻 | 动作 |
 |---|---|
-| T0：`active_motion_index == n` 的首个 tick，且 target_found 故障窗口生效 | 采集端取一次注入检测，`first_seen_ms = T0`，事件 `target_found` 时间 = T0。构造**预测帧**（见 §4），用其调用 `preview_retask` 得到 `forecast`（含 r）。开 `deferred_retask` 票据，渲染 v2 请求（含 r/b/h/menu），提交模型。 |
-| T0…边界 | 模型进行工具调用：`look`/`target_status` 由采集端按**调用时刻**重新采样（§5）。终答回来后，若尚未到边界，**保持**（`decision tick` 已有 `retask and step_boundary is False → return` 的保持语义）。 |
-| 边界 tick（`active_motion_index == n+1`、`step_boundary`） | 用该 tick 的新帧与新读数重新 `preview_retask` 得 `candidate`；核对 §6 全部条件；通过后走现有 `_apply_reply` → `executor.apply` → `visible_retask(..., offered=forecast)` 路径。 |
-| 边界之后 | 票据过期，丢弃；继续基线。晚到的回复丢弃（审计 `deferred_late`）。 |
+| T0：`active_motion_index == n` 首个 tick，target_found 故障窗口生效 | 采集端取一次注入检测：`captured_ms = T0`（此后**不再改写**），事件 `target_found` 时间 = T0。用 §5 的 forecast 构造器得到 `forecast`，开票据，渲染 v2 请求（含 r/b/h/menu），提交模型。 |
+| T0…边界 | 工具调用时采集端提供**重读**（§6）。终答回来后若未到边界则保持（`x1_scenario_decision.py:365` 既有语义）。 |
+| 边界 tick（`active_motion_index == n+1`，`step_boundary`，`retask_boundary` True，`native_owner is None`） | 做一次**真实再观测**（`reread_ms = 该 tick`），用新帧重新 `preview_retask` 得 candidate，核对 §7 全部条件，通过后走现有 `_apply_reply` → `executor.apply` → `visible_retask(offered=forecast)`。 |
+| 边界后 | 票据过期、丢弃；晚到回复审计 `deferred_late`。 |
 
-模型来不及（航段太短或推理太慢）→ 退化为 continue，不会放行任何东西。测试场景的最后一条航段需 ≥ 模型决策时间，这是场景几何参数，不是安全参数。
+## 5. forecast 的来源（v2 重做）
 
-## 4. 预测帧与预测提议
+评审指出：`preview_retask` 要求 `index == len(legs)+1`、`route_slot.boundary == index`、`frame.retask_boundary is True`、`vtol_state == "fw"`（`x1_visible_retask.py:281-299`），`ticket_preview` 还要求同帧；T0 帧不满足，放宽这些门违反硬约束。因此：
 
-- 预测帧只来自：已安装计划的几何（最后一条航段终点 `leg.end_ne`、巡航高度、计划速度）+ 采集端当前的风估计/地速（与边界重证明同一来源）+ 当前已安装后缀身份（运行游标，#200）。**不读 Gazebo 真值。**
-- 预测边界时刻 `eta_ms = 剩余距离 / 当前地速`；用于票据期限与审计，不用于授权。
-- `forecast` = 在预测帧上跑 `preview_retask`，并对资源界 `j` 应用**悲观裕量**（能量、时间；裕量取自 `motion.retask_bounds`，新增 `forecast_margin` 配置项，仅在 deferred 模式使用）。预言机/模型看到的 r 是悲观值；裕量下仍不可达则预言机弃权，模型不应 retask（保守）。
-- 预测只用于“模型看到什么”。执行安全完全由边界重证明保证（§6）。
+- **forecast 不调用 `preview_retask`。** 新增只读函数 `forecast_retask(live, ...)`，复用同一 `_bound_path` 上界公式（`x1_visible_paths.py:192`）与同一 recipe/menu，输入取最坏情形：起点 = 最后一条航段终点 `leg.end_ne`（带位置误差半径）、boundary = n+1、后缀 = 已安装计划 `steps[n+1:]` 的身份（用采集端运行游标 #200，不读真值）、风 = `wind_upper_mps`、地速 = `min_ground_speed_mps`、位置误差 = 约束中的最大位置误差。
+- **不设自由配置的“悲观裕量”**：forecast 即为同公式的上界；它是 candidate 的上界，拒绝只应来自电池/风/revision/后缀变化。
+- forecast 只进入模型/预言机输入；**不进入任何放行判断**，放行只看边界 candidate。
+- forecast 的 `r` 取自上界 `j`；`JMask` 的 Lo 项/掩码不做“≤”比较。
 
-## 5. 观测与工具新鲜度
+## 6. 观测语义（v2 重做，修正“新鲜度洗白”）
 
-1. **不允许“冻结的采样”伪造观测**：T0 之后每次采集端取读数（工具调用时、边界 tick），方位/仰角按**当前机体位姿与云台**对固定的目标位置估计**重新计算**（FRD 角随飞机移动）；`position_estimate` 与 `error_bound_m` 保持注入值不变；`captured_ms` 为本次读数时刻。不向模型暴露采样次数或 `first_seen`；审计行记录两个时间。
-2. **事件时间**：事件 `t_ms = first_seen_ms (T0)`。`_same_ticket_finding` 改为（仅 deferred 票据）：事件 t_ms == first_seen_ms，且 `captured_ms ≥ first_seen_ms`，`frame.t_ms − captured_ms ≤ RETASK_APPLY_MAX_AGE_MS`；身份比较（track/label/位置估计/误差界）忽略 captured_ms 与角度。
-3. **工具结果新鲜度**：每次工具结果在**发给模型时**仍要求龄 ≤ 1000 ms（不变）。deferred 票据的终答不再要求“终答时刻 ≤ min(stamp)+1000 ms”（该条在 >1 s 推理下必败），改为：终答须在票据期限内到达，并且**不能**直接授权任何动作；真正的新鲜度门移到边界——采集端的读数龄 ≤500 ms、派发 ≤1500 ms（#205，不变）。ToolReply 为 deferred 票据新增 `deferred=True`，只放宽这一条，其余检查不变。该放宽只在 deferred 票据上生效。
-4. 目标 TTL：deferred 模式下 `project_target_found` 的 TTL 以 `captured_ms` 计，持续到边界；边界后清除。
+评审指出：把 `captured_ms` 逐次改成当前时刻会使 500 ms/1500 ms 龄门恒真，等于放宽时间门，且与 `project_target_found`（“observed_ms must stay fixed”）、`injected_target_reading`（“without refreshing its capture time”）冲突。修正：
 
-## 6. 边界重证明（唯一的授权点）
+1. `captured_ms` 固定为 T0，表示“这次检测何时发生”；新增 `reread_ms`，表示“采集端最近一次对同一静止注入目标的再观测”。**这是一个明示的静态目标假设（ASSUMED_SIM，source=fault）**，审计行同时记录 `first_seen_ms/captured_ms/reread_ms`。
+2. 再观测只用于：(a) 工具结果的发送龄（`look`/`target_status` 的 stamp 取 `reread_ms`，发给模型时龄 ≤1000 ms，不变）；(b) 边界龄门。位置估计与 `error_bound_m` 为注入常量；方位/仰角按当前位姿/云台对固定位置估计重算（FRD 角随机体移动）；不向模型暴露采样次数、`first_seen`、`reread_ms`、`last_seen_age_ms`。
+3. 龄门（仅 deferred）：边界 `frame.t_ms − reread_ms ≤ RETASK_APPLY_MAX_AGE_MS (500)`，首发 ≤ `RETASK_DISPATCH_MAX_AGE_MS (1500)`（均不变），**另加** `frame.t_ms − captured_ms ≤ 票据期限 E`。边界必须发生一次真实再观测，否则放弃。
+4. `_target_event_active`/`fault.end_ms`/`TARGET_FOUND_TTL`（2000 ms，`x1_contingency_state.py:35`）：deferred 下目标状态由再观测续期到边界，边界后清除；故障窗口须覆盖 T0..边界（启动器校验）。
 
-回复只有在以下**全部**成立时才与边界提议绑定，否则丢弃并记录原因：
+## 7. 边界重证明（唯一授权点）
 
-1. `active_motion_index == source.active_motion_index + 1`；`installed_plan_sha256` 在 T0 与边界一致且等于预测的 `previous_suffix_sha256`；`vtol_state`、`native_hold_active`、`native_owner` 与 T0 一致；revision 未变。
-2. 回复为 `retask`，其 plan sha == `forecast.plan_sha256` == `candidate.plan_sha256`；`suffix_sha256` 相同。
-3. 发现物身份（§5.2）与模型所见一致；事件仍在有效窗口（`TARGET_FOUND`、ticket 期限 event+30 s）。
-4. **只收窄，不放宽**（沿用 `reprove_scoped_dispatch` / `visible_retask` 的既有规则）：`candidate.path.j ≤ forecast.path.j`（逐项），`resources_reachable()` 在 candidate 上成立，终点 home、回收区、清除扫掠由 candidate 的完整 MotionProof 重新验证。
-5. 全部既有守卫不变：HARD 下限、MotionProof、clearance、同帧、unsafe 拒绝、时间门、CAS、`check_retask_entry`、首发前再证明。
+全部成立才绑定，否则丢弃并记录原因：
 
-## 7. 代码改动面（最小）
+1. `active_motion_index == source + 1`；`retask_boundary is True`；`native_owner is None`；`vtol_state`、`native_hold_active` 与 T0 一致；revision 未变；`safe_boundary` 的其余条件满足。
+2. **后缀语义（v2 修正）**：`installed_plan_sha256` 常态为 None（`x1_visible_paths.py:500`），`previous_suffix` 为 `steps[index+1:]`，index 由 n 变 n+1 哈希必变，因此**不**要求“T0 与边界一致”。改为：forecast 预算的后缀 == 边界 `paths.installed_suffix_sha256`（即 `offered.previous_suffix_sha256 == paths.installed_suffix_sha256`，`x1_visible_retask.py:312` 既有检查），且 `offered.boundary == n+1`。
+3. 回复为 `retask`；plan sha == forecast == candidate；`suffix_sha256` 相同。
+4. 发现物**身份**一致（track/label/位置估计/误差界；忽略 captured/reread/角度）。
+5. **收窄规则沿用既有**：只比较 `j[1]`、`j[3]`（WhHi、sHi）`candidate ≤ forecast`，并要求 `mask & CLEAR`（`x1_scenario.py:1085`、`x1_visible_retask.py:463`）；`resources_reachable()` 在 candidate 上成立。
+6. 全部既有守卫不变：HARD 下限、MotionProof、clearance、同帧、unsafe 拒绝、时间门、CAS、`check_retask_entry`、首发前再证明。
 
-| 文件 | 改动 |
-|---|---|
-| `x1_contingency_executor.py` | `_Ticket` 新增 `kind`、`target_index`（=source.active_motion_index+1）、`predicted_previous_suffix`；`open_request` 新增 `ticket_kind="deferred_retask"`（deadline = event+RETASK_CPU_DECISION_MS，仅 retask_cpu_decision 且 flag 开）；`_visible_veto` 对 deferred 票据把 live 绑定比较从“与源帧相等”改为“index == 源+1 且其余相等”。`apply` 的 `retask` 时间门沿用 `retask_cpu_decision`。 |
-| `x1_scenario.py` | T0 检测触发（deferred 模式）；预测帧构造；读数按调用时刻重算；`detection_ready` 仍由现有路径负责默认情形。 |
-| `x1_scenario_decision.py` | `tick`：T0 开 deferred 票据并保存 `forecast` 为 `pending_retask`；保持到边界；边界重证明后再 `_apply_reply`。 |
-| `x1_visible_retask.py` | `_same_ticket_finding`/`tools_match` 的 deferred 变体（身份比较）；`forecast` 悲观裕量；`candidate ≤ forecast` 已有。 |
-| `x1_perception_tools.py` | `ToolReply.deferred`；deferred 时仅放宽 `valid_through` 一项。 |
-| `scripts/run_x1_closed_loop_suite.py` | `--retask-deferred`（要求 `--retask-cpu-decision`、wire-v2、事件案例）。 |
+## 8. ToolReply/执行器改动（v2 收紧）
 
-## 8. 不变量（评审请逐条验证）
+- `ToolReply.deferred`：**只放宽 `retask` 终答的 `valid_through`**（`x1_perception_tools.py:710-719` 与 `x1_scenario_decision.py:689` 两处检查一并处理）。`return`/`land-now`/`loiter`/`continue` 等其它动作的终答保持原新鲜度检查与 `standard_deadline`，因为它们会在航段内立即执行，依据的是 T0 冻结的 b/h/r。
+- `_Ticket` 新增 `kind`、`target_index (=source.active_motion_index+1)`；`_visible_veto` 对 deferred 票据：live 绑定比较改为 `index == 源+1`，其余字段（`vtol_state`、`native_hold_active`、`native_owner`）保持相等；显式断言 `retask_boundary is True`。
+- `open_request`：已有未消耗票据时抛错（堵 `open_request` 不检查 `_ticket` 的缺口，`:640`）；仅 deferred 路径新增，不改默认行为。
+- `x1_scenario_decision.py`：`:370` `offered_detection == injected_target_reading(perception)` 与 `:670` `finding != scoped.reading` 在 deferred 下改为身份比较，避免 `retask_finding_ne` 被清空而必拒；`x1_visible_retask.py:311` `offered.reading != reading` 同改身份比较。
+- `x1_scenario.py`：T0 检测触发、再观测、`detection_ready` 在 deferred 下由“距终点 ≤28 m”改为“T0 已触发”，不再有边界窗口丢失风险。
 
-- I1 默认关闭；关闭时请求、审计、哈希字节不变。
-- I2 回复从不直接授权；仅当边界 candidate 全部通过且 ≤ forecast 才进入 `executor.apply`。
-- I3 `forecast` 不进入任何放行判断，只进入模型/预言机输入。
-- I4 重复读数的方位/仰角来自当前位姿；位置估计、误差界为注入常量；模型不可见采样次数。
-- I5 deferred 对 ToolReply 的放宽仅限一项，且只在 deferred 票据上。
-- I6 ticket 单次使用；晚到/重复/错配回复不会二次使用。
-- I7 SITL / ASSUMED_SIM 标注；审计行含 `first_seen_ms`、`captured_ms`、`forecast_sha256`、丢弃原因。
+## 9. 待实测（前置 spike）
 
-## 9. 需要评审回答
+- `safe_boundary`（`x1_scenario_decision.py:348`）要求 `previous.step[1] == signature.step[1]`（mav 航点序号）在 index n → n+1 时是否不变；若变化需在 deferred 下改写该比较（实现前先用现有 SITL 记录核实）。
+- 航段内 cadence 票据与 deferred 票据的互斥。
 
-1. 预测帧用计划终点 + 悲观裕量，会不会让 `select_v2` 在 T0 选出、而边界候选被 §6.4 拒绝的情况过多？裕量如何定？有没有更好的预测来源？
-2. §5.3 放宽工具新鲜度是否等于“绕过”？如果是，有无只改“终答时刻”而不削弱“工具结果发给模型时的龄”的更小改法？
-3. `_visible_veto` 的“index == 源+1”是否打开了新的重放窗口（例如 T0 之后、边界之前安装了别的后缀）？
-4. `visible_turn_matches`/`request_sha256` 对同一请求在 T0 与边界的一致性：模型工具调用后的 `visible_turn` 是否仍绑定 T0 的请求？
-5. FW 无法悬停：航段长度、边界等待（`_boundary_waits` 50 ms）与 deferred 的交互。
-6. 采集端“按调用时刻重算方位”的实现是否会泄露真值或削弱 ASSUMED_SIM 标注？
+## 10. 不变量
 
-## 10. 测试计划
+I1 默认关闭、字节不变（含 `ToolReply`/`_Ticket` 新字段 golden）。I2 回复不授权，仅边界 candidate 全通过且 ≤ forecast 才进入 apply。I3 forecast 不进入放行判断。I4 `captured_ms` 固定；再观测单独记账，龄门不被洗白。I5 `deferred` 只放宽 `retask` 终答的一项。I6 ticket 单次使用；晚到/重复/错配丢弃。I7 SITL/ASSUMED_SIM 标注与完整审计（first_seen/captured/reread/forecast_sha256/丢弃原因）。
 
-- 单元：deferred 票据开启/期限/单次使用；`_visible_veto` index==源+1；`tools_match`/`_same_ticket_finding` 变体；forecast 裕量；ToolReply 放宽仅 deferred。
-- CPU 回放夹具，边界结局：①一致→安装 ②plan 不同 ③发现物身份变 ④candidate.j > forecast.j ⑤回复晚于边界 ⑥航段内 revision/后缀变化 ⑦continue 回复。
-- 默认路径字节不变（现有 retask 测试全绿 + 新增 golden）。
-- 单架 SITL 零重试验证（slot 5–7，容器名带 `-slot-N-`，共享飞行锁），再用 CPU llama 实飞。
+## 11. 测试计划
+
+单元：期限与硬约束校验；`_visible_veto` index==源+1；`open_request` 重复开票抛错；身份比较变体；forecast 上界 ≥ candidate；ToolReply 仅放宽 retask。回放夹具边界结局：①一致→安装 ②plan 不同 ③身份变 ④candidate.j > forecast.j ⑤回复晚于边界 ⑥航段内 revision/后缀变化 ⑦continue ⑧航段内 `return` 回复仍走原新鲜度 ⑨边界 tick 丢失 ⑩航段 >30 s ⑪回复恰在边界 50 ms 内 ⑫`retask_gimbal_ready` 边界不成立。默认路径字节不变（现有 retask 测试全绿）。单架 SITL 零重试（slot 5–7、容器名带 `-slot-N-`、共享飞行锁），再 CPU llama 实飞。
