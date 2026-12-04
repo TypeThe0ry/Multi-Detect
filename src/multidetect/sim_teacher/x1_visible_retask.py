@@ -222,6 +222,38 @@ def _same_generations(old, current):
     )
 
 
+def retask_none_reasons(live, frame, request, reading, *, task, route_slot, executor_supported, lifecycle=None):
+    """Diagnostics only: name the first-stage guards that make preview_retask return None."""
+    def safe(fn):
+        try:
+            return bool(fn())
+        except (AttributeError, TypeError, ValueError, IndexError):
+            return True
+
+    cap = getattr(live, "_visible_capability", None)
+    package = getattr(getattr(live, "builder", None), "package", None)
+    checks = (
+        ("task_not_authorized", lambda: task != AUTHORIZED_TASK),
+        ("executor_unsupported", lambda: not executor_supported),
+        ("mission_first_disabled", lambda: not live.mission_first_enabled),
+        ("no_visible_provider", lambda: live.visible_provider is None),
+        ("package_mismatch", lambda: not matches_package(cap, package)),
+        ("no_corridor_or_bounds_or_pad", lambda: live.corridor is None or live.retask_bounds is None or live.pad is None),
+        ("oversight_steps_present", lambda: bool(package.document["oversight_steps"])),
+        ("lifecycle_not_none", lambda: lifecycle is not None),
+        ("index_not_boundary", lambda: frame.active_motion_index != len(live.corridor.legs) + 1),
+        ("route_slot_boundary_mismatch", lambda: route_slot.boundary != frame.active_motion_index),
+        ("route_slot_ended", lambda: route_slot.end is not None),
+        ("revision_not_1", lambda: frame.revision != 1),
+        ("retask_boundary_false", lambda: frame.retask_boundary is not True),
+        ("not_fw", lambda: frame.vtol_state != "fw"),
+        ("gimbal_not_ready", lambda: frame.retask_gimbal_ready is not True),
+        ("retask_not_offered", lambda: "retask" not in request["actions"]),
+        ("finding_not_same_ticket", lambda: not _same_ticket_finding(live, frame, request, reading)),
+    )
+    return [label for label, check in checks if safe(check)]
+
+
 def preview_retask(
     live,
     frame,

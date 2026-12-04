@@ -1055,6 +1055,17 @@ class CollectorScenario:
                             lifecycle=lifecycle, route_owner=owner,
                             native_available=self.native is not None,
                             plan_digest=self.decision.plan_digest, offered=offered)
+                        if candidate is None and not source_only:
+                            from .x1_visible_retask import retask_none_reasons
+
+                            self.record({"message_type": "scenario_visible_pr2d_none", "basis": "ASSUMED_SIM",
+                                         "request_id": request.get("request_id"),
+                                         "frame_id": str(getattr(admitted, "frame_id", None)),
+                                         "reasons": retask_none_reasons(
+                                             motion, admitted, request, reading, task=scoped_retask,
+                                             route_slot=self.retask, executor_supported=writer == self.retask.replace_remaining,
+                                             lifecycle=lifecycle),
+                                         "receive_monotonic_ns": time.monotonic_ns()})
                         if decision is None or candidate is None:
                             return candidate
                         if (not candidate.resources_reachable()
