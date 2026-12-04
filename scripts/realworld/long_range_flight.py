@@ -1008,6 +1008,80 @@ def _fw_plane_passage(previous, current, tangent, target_ne):
     return evidence
 
 
+class OffboardWaypointPassageError(RuntimeError):
+    code = "RuntimeError"
+
+    def __init__(self, reason, evidence):
+        super().__init__(reason)
+        self.evidence = evidence
+
+
+def _sample_evidence(sample):
+    if sample is None:
+        return None
+    stamp, along, cross = sample
+    return {"sim_stamp_ns": stamp, "along_past_target_m": along, "cross_track_m": cross}
+
+
+def _wait_retask_orbit_exit(collector, deadline, mission, target, home, *,
+                            wall=time.monotonic, sleep=time.sleep):
+    """Stay in AUTO.LOITER until ground track projects into the inbound corridor."""
+    started = progress = wall()
+    wall_limit = collector._sim_teacher_hard_wall_timeout_s()
+    previous_stamp = None
+    best_cross = None
+
+    def unaligned():
+        # Distinct from a generic retask phase timeout: records how close the ground track got.
+        return collector._X1RetaskTimeout(
+            "orbit_exit_unaligned" + ("" if best_cross is None else f":best_projected_cross_m={best_cross:.1f}"))
+
+    while wall() - started < wall_limit:
+        try:
+            deadline.raise_if_failed()
+        except collector._X1RetaskTimeout as exc:
+            raise unaligned() from exc
+        state = collector._snapshot_mavlink_state(deadline.state)
+        received = state.received_monotonic_ns.get("HEARTBEAT", -1)
+        mode = collector._field(state.get("HEARTBEAT"), "custom_mode", None)
+        if (mode is None or received < 0 or wall() - received / 1e9 > HEARTBEAT_MAX_AGE_S
+                or collector._px4_mode_pair(int(mode)) != AUTO_LOITER_MODE
+                or collector._flight_state_snapshot(state)["vtol_state"] != 4):
+            raise RuntimeError("X1 orbit exit requires confirmed FW AUTO.LOITER")
+        stamp = collector._pose_sim_stamp_ns(state)
+        if stamp is None or (previous_stamp is not None and stamp < previous_stamp):
+            raise RuntimeError("X1 orbit exit lost the PX4 pose clock")
+        if stamp != previous_stamp:
+            previous_stamp, progress = stamp, wall()
+            pose = collector._state_position(state)
+            relative = tuple(value - reference for value, reference in zip(pose, home))
+            agl = mission["x1_cruise_guard"](relative)
+            if not 30.0 <= agl <= MAX_CRUISE_AGL_M:
+                raise RuntimeError(f"fixed-wing cruise left the 30–120 m DEM AGL envelope ({agl:.1f} m)")
+            n, e = target[0] - pose[0], target[1] - pose[1]
+            distance = math.hypot(n, e)
+            position = state.get("LOCAL_POSITION_NED")
+            vn, ve = (collector._field(position, key, None) for key in ("vx", "vy"))
+            if distance >= 1.0 and all(v is not None and math.isfinite(v) for v in (vn, ve)):
+                tangent = n / distance, e / distance
+                forward, lateral = scenario_policy.fw_target_offsets(tangent, (vn, ve))
+                # A constant ground track must point forward and intersect the end plane
+                # within the regular cross-track limit (never the outward allowance).
+                if forward > 0:
+                    cross = abs(lateral) * distance / forward
+                    best_cross = cross if best_cross is None else min(best_cross, cross)
+                if forward > 0 and abs(lateral) * distance <= scenario_policy.FW_PASS_CROSS_M * forward:
+                    deadline.raise_if_failed()
+                    collector._progress("x1_retask_orbit_exit", sim_stamp_ns=stamp,
+                                        position_home_ned_m=relative, tangent_ne=tangent,
+                                        velocity_ne_mps=(vn, ve), projected_cross_m=lateral * distance / forward)
+                    return pose
+        if wall() - progress > 60.0:
+            raise TimeoutError("PX4 simulation clock stalled for 60 wall seconds during X1 orbit exit")
+        sleep(0.05)
+    raise unaligned()
+
+
 def wait_for_leg(command, reader, *, collector, mission, cruise_mps,
                  offboard_streamer=None, fw_pass_tangent=None, on_passage=None,
                  wall=time.monotonic, sleep=time.sleep) -> dict[str, Any]:
@@ -1047,6 +1121,14 @@ def wait_for_leg(command, reader, *, collector, mission, cruise_mps,
     along = cross = None
 
     def reject(reason, **measurements):
+        if "passage_failure" in measurements:
+            evidence = {**measurements, **_sample_evidence((stamp, along, cross)),
+                        "previous_sample": _sample_evidence(previous_sample),
+                        "target_home_ned_m": target_relative, "tangent_ne": fw_pass_tangent}
+            measurements.update(previous_sample=evidence["previous_sample"], tangent_ne=fw_pass_tangent)
+            error = OffboardWaypointPassageError(reason, evidence)
+        else:
+            error = RuntimeError(reason)
         # Batch cleanup drops failed episodes, while flight.stdout.log survives.
         collector._progress(
             "long_range_guard", reason=reason, sim_stamp_ns=stamp,
@@ -1057,7 +1139,7 @@ def wait_for_leg(command, reader, *, collector, mission, cruise_mps,
             **({"along_past_target_m": along, "cross_track_m": cross} if fw_pass_tangent is not None else {}),
             **measurements,
         )
-        raise RuntimeError(reason)
+        raise error
 
     # Retain the initial coherent sample even if the reader publishes again
     # before the first iteration.
@@ -1125,8 +1207,11 @@ def wait_for_leg(command, reader, *, collector, mission, cruise_mps,
                 previous_sample = sample
         elif fw_pass_tangent is not None:
             if along > scenario_policy.FW_PASS_ALONG_M:
-                reject("fixed-wing cruise missed the bounded Offboard waypoint passage")
+                reject("fixed-wing cruise missed the bounded Offboard waypoint passage",
+                       passage_failure="sampled_along_limit")
             arrived = along >= 0 and abs(cross) <= scenario_policy.FW_PASS_CROSS_M
+            if previous_sample is None or stamp > previous_sample[0]:
+                previous_sample = stamp, along, cross
         else:
             arrived = collector._fixed_wing_reposition_complete(
                 dn=dn, de=de, leg_n=leg_n, leg_e=leg_e, distance_m=distance,
@@ -1179,6 +1264,7 @@ def collector_overrides(collector, mission, *, x1_heading_deg=None):
                 offboard_streamer = collector.SetpointStreamer(self.vehicle)
             self.offboard_streamer = offboard_streamer
             self.previous_fw_target = None
+            self._retask_orbit_active = False
 
         def arm_and_takeoff(self, altitude_m=None):
             home_geo, home_ned = self._geo_reference()
@@ -1189,8 +1275,10 @@ def collector_overrides(collector, mission, *, x1_heading_deg=None):
             absolute_up = float(altitude_m if altitude_m is not None else self.altitude_m) - home_ned[2]
             return super().arm_and_takeoff(absolute_up)
 
-        def execute(self, action):
+        def execute(self, action, *, retask_deadline=None):
             nonlocal offboard_active, fw_pass_tangent
+            after_retask_orbit = self._retask_orbit_active
+            self._retask_orbit_active = False
             if (x1_heading_deg is not None and isinstance(action, MotionCommand)
                     and action.kind == "transition" and action.mode == "FW"):
                 reader = self.telemetry_reader
@@ -1223,16 +1311,21 @@ def collector_overrides(collector, mission, *, x1_heading_deg=None):
                     offboard_streamer.stop()
                     offboard_active = False
                 fw_pass_tangent = None
+                self._retask_orbit_active = True
                 result.ack["px4_orbit_mode"] = mode
                 return result
             if not isinstance(action, MotionCommand) or action.kind not in {"reposition", "mc_reposition", "mc_hold"}:
                 if offboard_active and isinstance(action, MotionCommand) and action.kind == "transition":
                     _check_offboard_mode(collector, self.telemetry_reader, offboard_streamer)
                 return super().execute(action)
-            action = bind_target(action, self._geo_reference()[1])
+            home = self._geo_reference()[1]
+            action = bind_target(action, home)
             if action.fly_through_radius_m is not None:
                 if offboard_streamer is None:
                     raise RuntimeError("FW fly-through requires route_preflight")
+                if after_retask_orbit and retask_deadline is not None:
+                    start = _wait_retask_orbit_exit(collector, retask_deadline, mission, action.target_ned, home)
+                    return self._execute_fw_path(action, start=start, deadline=retask_deadline)
                 return self._execute_fw_path(action)
             requested_ns = time.monotonic_ns()
             result = super().execute(action)
@@ -1247,25 +1340,26 @@ def collector_overrides(collector, mission, *, x1_heading_deg=None):
                 self.previous_fw_target = action.target_ned
             return result
 
-        def _execute_fw_path(self, action):
+        def execute_retask_fw_path(self, action, deadline):
+            return self.execute(action, retask_deadline=deadline)
+
+        def _execute_fw_path(self, action, *, start=None, deadline=None):
             nonlocal offboard_active, fw_pass_tangent
             reader = self.telemetry_reader
             if collector._flight_state_snapshot(reader.state)["vtol_state"] != 4:
                 raise RuntimeError("long-range Offboard path requires confirmed VTOL fixed-wing mode")
             started = self._clock()
-            corridor_route = mission.get("corridor_lowering") is not None
-            if "x1_retask_timeout_s" in action.metadata:
-                start = self._position()
-            elif corridor_route and self.previous_fw_target is not None:
-                # A corridor dogleg's next leg starts at the previous commanded
-                # waypoint, not home. Using home would rebuild every tangent
-                # from the departure reference and collapse the final leg to
-                # home into a zero-length path.
-                start = self.previous_fw_target
-            elif x1_heading_deg is not None:
-                start = self._geo_reference()[1]
-            else:
-                start = self.previous_fw_target or self._position()
+            if start is None:
+                corridor_route = mission.get("corridor_lowering") is not None
+                if "x1_retask_timeout_s" in action.metadata:
+                    start = self._position()
+                elif corridor_route and self.previous_fw_target is not None:
+                    # Continue the planned corridor from its previous commanded waypoint.
+                    start = self.previous_fw_target
+                elif x1_heading_deg is not None:
+                    start = self._geo_reference()[1]
+                else:
+                    start = self.previous_fw_target or self._position()
             target = action.target_ned
             dn, de = target[0] - start[0], target[1] - start[1]
             length = math.hypot(dn, de)
@@ -1276,11 +1370,13 @@ def collector_overrides(collector, mission, *, x1_heading_deg=None):
             tangent = (dn / length, de / length)
             if offboard_active:
                 _check_offboard_mode(collector, reader, offboard_streamer)
+            if deadline is not None:
+                deadline.raise_if_failed()
             offboard_streamer.set_path_target(target, tangent)
             if not offboard_active:
                 requested_ns = time.monotonic_ns()
                 offboard_streamer.start()
-                collector._wait_for_offboard(self.vehicle, reader, offboard_streamer, after_ns=requested_ns)
+                collector._wait_for_offboard(self.vehicle, deadline or reader, offboard_streamer, after_ns=requested_ns)
                 _check_offboard_mode(collector, reader, offboard_streamer)
                 offboard_active = True
             fw_pass_tangent = tangent if bounded_pass else None

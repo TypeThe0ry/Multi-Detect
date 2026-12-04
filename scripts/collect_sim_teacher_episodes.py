@@ -9558,6 +9558,10 @@ def run_episode(
                     try:
                         if retask_deadline is not None:  # noqa: B023
                             retask_deadline.raise_if_failed()  # noqa: B023
+                        retask_fw_path = (getattr(executor, "execute_retask_fw_path", None)
+                                          if retask_deadline is not None and motion is not None
+                                          and motion.kind == "reposition" and motion.fly_through_radius_m is not None
+                                          else None)
                         if (
                             strict_delta_smoke
                             and getattr(action, "kind", None) == "translate"
@@ -9580,6 +9584,8 @@ def run_episode(
                             ) if managed_gimbal_action is not None else
                             climb_fault.execute(executor, step_action)  # noqa: B023
                             if inject_climb_timeout  # noqa: B023
+                            else retask_fw_path(action, retask_deadline)  # noqa: B023
+                            if retask_fw_path is not None
                             else executor.execute(action)  # noqa: B023
                         )
                         if (
@@ -9644,6 +9650,13 @@ def run_episode(
                             # recorded result instead of reporting success.
                             executed = _apply_motion_wait_result(executed, motion_wait)
                         result_box.append(executed)  # noqa: B023
+                    except _X1RetaskTimeout as exc:
+                        # Only raised from the scoped retask FW path (phase deadline, orbit-exit
+                        # alignment); recorded as a failed attempt, never as a success.
+                        result_box.append(ExecutionResult("timeout", 0.0, ack={"motion_wait": {  # noqa: B023
+                            "waited": "timeout", "reason": str(exc), "elapsed_s": 0.0,
+                            **retask_deadline.evidence(),  # noqa: B023
+                        }}))
                     except BaseException as exc:
                         execute_error.append(exc)  # noqa: B023
 
