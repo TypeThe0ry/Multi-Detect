@@ -458,7 +458,10 @@ class DecisionTick:
             evidence_gaps = self._visible_evidence_gaps(request, frame, visible_proof, preview)
             self._mark("evidence_gaps", request_sha256=canonical_sha256(request),
                        frame_id=str(frame.frame_id), **evidence_gaps)
-        if self.audit is not None:
+        def _emit_audits():
+            # Shadow audits only; they run after the model request is submitted so the first turn is not delayed.
+            if self.audit is None:
+                return
             if self.executor.visible_wire_enabled:
                 energy = {}
 
@@ -503,6 +506,7 @@ class DecisionTick:
             self.tool_cancel = Event()
             self.future = self.pool.submit(self.tool_runner.run_window, request, self.backend,
                                            request["deadline_ms"], cancelled=self.tool_cancel)
+        _emit_audits()
 
     @staticmethod
     def _visible_evidence_gaps(request, frame, proof, preview):
