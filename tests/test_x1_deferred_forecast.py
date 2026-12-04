@@ -52,10 +52,14 @@ def test_candidate_above_forecast_or_other_finding_is_refused(boundary, change):
     assert not candidate_within_forecast(candidate, forecast)
 
 
-def test_forecast_needs_the_final_leg_of_a_deferred_reading(boundary):
+def test_forecast_needs_an_fw_leg_and_a_deferred_reading(boundary):
     live, t0, request, reading, preview, ctx, _ = prepare(boundary)
-    assert forecast_retask(live, replace(t0, active_motion_index=t0.active_motion_index - 1), request, reading,
-                           preview, **ctx) is None
+    legs = len(live.corridor.legs)
+    # Any FW leg up to the last may open the ticket; the offer is always for the boundary after the last leg.
+    early = forecast_retask(live, replace(t0, active_motion_index=legs - 1), request, reading, preview, **ctx)
+    assert early is not None and early.boundary == legs + 1
+    for index in (0, legs + 1):
+        assert forecast_retask(live, replace(t0, active_motion_index=index), request, reading, preview, **ctx) is None
     assert forecast_retask(live, replace(t0, retask_boundary=True), request, reading, preview, **ctx) is None
     assert forecast_retask(live, t0, request, replace(reading, first_seen_ms=None), preview, **ctx) is None
     assert forecast_retask(live, t0, request, reading, None, **ctx) is None

@@ -290,6 +290,19 @@ def wind_baseline(world_sdf):
     return f"/world/{name}/wind", velocity
 
 
+# SITL-only: a deferred ticket opens when at most this much of the route is left before the retask boundary,
+# so the slowest cruise still reaches the boundary inside the ticket window (RETASK_CPU_DECISION_MS).
+DEFERRED_OPEN_WITHIN_M = 340.0
+
+
+def remaining_route_m(legs, index, position_ne):
+    """Route left to the end of the last corridor leg from an FW leg index (1-based), else infinity."""
+    if type(index) is not int or not 1 <= index <= len(legs):
+        return math.inf
+    return (math.dist(position_ne, legs[index - 1].end_ne)
+            + sum(math.dist(leg.start_ne, leg.end_ne) for leg in legs[index:]))
+
+
 class SitlScenarioTransport:
     """A command runner bound to a collector-owned container, plus local observation gates."""
 
@@ -977,10 +990,10 @@ class CollectorScenario:
             detection_ready = (step_boundary and index == detect_index and vtol.get("vtol_state") == 4
                                and position is not None and math.dist(position[:2], edge) <= 28)
             detection_ready |= self._observed_detection_ms is not None
-            if deferred:
-                # Final FW leg, first tick: the finding is looked at from here on, not only at the boundary.
-                detection_ready |= (not step_boundary and index == detect_index - 1
-                                    and vtol.get("vtol_state") == 4)
+            if deferred and not step_boundary and vtol.get("vtol_state") == 4 and position is not None:
+                # From where the rest of the route to the retask boundary is short enough for one ticket
+                # window, the finding is looked at, not only at the boundary.
+                detection_ready |= remaining_route_m(scoped_corridor.legs, index, position[:2]) <= DEFERRED_OPEN_WITHIN_M
         pose, sampled = None, None
         if deferred and detection_ready:
             row = self._fresh_sample("GLOBAL_POSITION_INT", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
@@ -1156,6 +1169,7 @@ class CollectorScenario:
                                 lifecycle=lifecycle)
 
                         extra["visible_forecast"] = visible_forecast
+                        extra["deferred_boundary"] = len(motion.corridor.legs) + 1
             cadence = {}
             if self.cadence_steps:
                 cadence = {

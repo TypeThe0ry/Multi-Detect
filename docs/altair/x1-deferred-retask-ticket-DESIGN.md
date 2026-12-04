@@ -92,3 +92,11 @@ I1 默认关闭、字节不变（含 `ToolReply`/`_Ticket` 新字段 golden）�
 - forecast 的资源区间取自**已钉住的 `airborne_retask` 上界**（`x1-assumed-sim-bounds-*.json`：`fw_s/orbit_entry_s/transition_s/mc_s/landing_s` 与对应功率上限），区间下界取 0、上界取各相之和。它是 candidate 的上界**由构造成立**（candidate 的 sweep 受同一组 limits 约束），不依赖伪造读回。
 - 代价：上界松，预言机在电量紧时会弃权（保守，不会误放行）。边界 `candidate.j ≤ forecast.j` 与 `resources_reachable()` 照旧。
 - 性质测试改为：对现有 `boundary` 夹具的真实 candidate，`candidate.j[1] ≤ forecast.j[1]` 且 `candidate.j[3] ≤ forecast.j[3]`。
+
+## 14. v3.2 实测修正（第一架 SITL）
+
+第一架零重试 SITL（预言机转发器，slot 7）显示：Iowa dogleg 的最后一条 FW 航段只有约 10 秒（230 m），首次有效观测落在边界 tick，ticket 在边界才开，退化为原路径。拉长航段需要重钉整条 case 的 sha 链（package/motion/template/scope），是地形线的场景工程，且超出 corridor 范围。改为不动场景：
+
+- **开票时机**：任一 FW 航段上，剩余到 retask 边界的航线长度 ≤ `DEFERRED_OPEN_WITHIN_M`（340 m = 28 s × 慢巡航速度）时开 deferred 票据。窗口 ≈ 15–28 s，不超过 ticket 期限 30 s。
+- **跨航段持有**：`_Ticket.boundary_index`（= len(legs)+1）；`forecast_retask` 允许 1 ≤ index ≤ len(legs)，forecast.boundary 恒为 len(legs)+1；`_visible_veto` 要求 `source.index < boundary_index` 且 `frame.index == boundary_index`；DecisionTick 的 `deferred_wait` 在中间航段边界持有（不拒、不应用），`safe_boundary` 对 deferred 改为 `index == boundary_index`（不要求 mav 序号相等）。
+- 仍待 SITL 核实的：T0 路径读回给出 suffix 摘要；forecast 是否让模型看到 ACTION_EXECUTABLE。

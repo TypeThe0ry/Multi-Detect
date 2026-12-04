@@ -33,15 +33,15 @@ def test_deferred_requires_retask_cpu_budget():
 def test_deferred_ticket_needs_profile_event_and_no_open_ticket():
     plain = make(deferred=False)
     with pytest.raises(ValueError):
-        plain.open_request(snapshot(), run_id='t', ticket_kind='event', deferred=True)
+        plain.open_request(snapshot(), run_id='t', ticket_kind='event', deferred=True, boundary_index=3)
     loop = make()
     with pytest.raises(ValueError):
-        loop.open_request(snapshot(), run_id='t', ticket_kind='cadence', deferred=True)
-    request = loop.open_request(snapshot(), run_id='t', ticket_kind='event', deferred=True)
+        loop.open_request(snapshot(), run_id='t', ticket_kind='cadence', deferred=True, boundary_index=3)
+    request = loop.open_request(snapshot(), run_id='t', ticket_kind='event', deferred=True, boundary_index=3)
     assert request['deadline_ms'] == 30990
     assert loop._ticket.deferred is True
     with pytest.raises(ValueError):
-        loop.open_request(snapshot(), run_id='t', ticket_kind='event', deferred=True)
+        loop.open_request(snapshot(), run_id='t', ticket_kind='event', deferred=True, boundary_index=3)
 
 
 def test_default_ticket_is_not_deferred():
@@ -65,7 +65,7 @@ def frame(index, boundary, **kw):
 ])
 def test_visible_veto_deferred_binding(monkeypatch, action, deferred, index, boundary, expected):
     loop = make()
-    loop.open_request(snapshot(), run_id='t', ticket_kind='event', deferred=deferred)
+    loop.open_request(snapshot(), run_id='t', ticket_kind='event', deferred=deferred, boundary_index=3 if deferred else None)
     source = frame(2, False)
     ticket = replace(loop._ticket, visible_request_json='{}', source_frame=source)
     request = {'native_owner': None}

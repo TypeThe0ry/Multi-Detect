@@ -545,6 +545,7 @@ class _Ticket:
     visible_request_json: str | None = None
     source_frame: RuntimeFrame | None = None
     deferred: bool = False
+    boundary_index: int | None = None
 
 
 class X1ContingencyExecutor:
@@ -597,13 +598,15 @@ class X1ContingencyExecutor:
 
     def open_request(self, snapshot: Mapping, *, run_id: str, hold_refs: Sequence[str] = (),
                      remaining_plan_sha256: str | None = None, mission_progress: Mapping | None = None,
-                     ticket_kind: TicketKind | None = None, deferred: bool = False) -> dict:
+                     ticket_kind: TicketKind | None = None, deferred: bool = False,
+                     boundary_index: int | None = None) -> dict:
         """Issue a single-use ticket. Omitted kind preserves the legacy progress inference."""
         if ticket_kind is None:
             ticket_kind = "event" if mission_progress is None else "cadence"
         elif ticket_kind not in ("event", "cadence"):
             raise ValueError("ticket_kind must be event or cadence")
-        if deferred and (not self.retask_deferred or ticket_kind != "event" or self._ticket is not None):
+        if deferred and (not self.retask_deferred or ticket_kind != "event" or self._ticket is not None
+                         or type(boundary_index) is not int or boundary_index < 1):
             raise ValueError("deferred retask ticket needs the deferred profile, an event and no open ticket")
         require_token(run_id)
         if len(run_id) > 24:
@@ -644,7 +647,8 @@ class X1ContingencyExecutor:
         progress = None if mission_progress is None else dict(mission_progress)
         self._seq += 1
         ticket = _Ticket(require_token(f"{run_id}:{self._seq}"), snapshot["revision"], t_ms, event_id,
-                         deadline, standard_deadline, tuple(holds), deferred=deferred)
+                         deadline, standard_deadline, tuple(holds), deferred=deferred,
+                         boundary_index=boundary_index if deferred else None)
         self._ticket = ticket
         request = {"schema": REQUEST_SCHEMA, "request_id": ticket.request_id, "event_id": ticket.event_id,
                    "deadline_ms": ticket.deadline_ms,
@@ -700,7 +704,8 @@ class X1ContingencyExecutor:
         # A deferred retask is only ever decided at the next serial boundary of the same FW leg.
         deferred = ticket.deferred and d.action == 'retask'
         if deferred and (type(source.active_motion_index) is not int
-                         or frame.active_motion_index != source.active_motion_index + 1
+                         or not source.active_motion_index < ticket.boundary_index
+                         or frame.active_motion_index != ticket.boundary_index
                          or frame.retask_boundary is not True):
             return 'visible_v2_live_binding_changed'
         if ((frame.active_motion_index != source.active_motion_index and not deferred)

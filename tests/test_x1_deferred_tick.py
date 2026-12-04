@@ -98,7 +98,8 @@ def test_deferred_ticket_forecast_then_boundary_candidate(boundary, monkeypatch)
         runtime.tick(t0, events=(("target_found", "fault"),),
                      observations=(("target", report["target_status"], "fault"),), step_boundary=False,
                      perception=report, visible_retask=produce, visible_ticket=visible_ticket,
-                     visible_forecast=forecast)
+                     visible_forecast=forecast,
+                     deferred_boundary=len(live.corridor.legs) + 1)
         assert runtime.pending_deferred and runtime.pending_retask is not None
         runtime.future.result(timeout=5)
         assert runtime.pending_retask.steps == () and "retask_menu" in requests[0]
@@ -128,7 +129,8 @@ def run_deferred(boundary, monkeypatch, *, tamper=False, shrink_forecast=False, 
         runtime.tick(t0, events=(("target_found", "fault"),),
                      observations=(("target", report["target_status"], "fault"),), step_boundary=False,
                      perception=report, visible_retask=produce, visible_ticket=visible_ticket,
-                     visible_forecast=maybe_small)
+                     visible_forecast=maybe_small,
+                     deferred_boundary=len(live.corridor.legs) + 1)
         runtime.future.result(timeout=5)
         if new_event:
             runtime.tick(t0, events=(("battery_drop", "mavlink"),), step_boundary=False, perception=report,
@@ -158,7 +160,8 @@ def test_boundary_uses_its_own_fresh_look_not_the_leg_start_reading(boundary, mo
         runtime.tick(t0, events=(("target_found", "fault"),),
                      observations=(("target", report["target_status"], "fault"),), step_boundary=False,
                      perception=report, visible_retask=produce, visible_ticket=visible_ticket,
-                     visible_forecast=forecast)
+                     visible_forecast=forecast,
+                     deferred_boundary=len(live.corridor.legs) + 1)
         runtime.future.result(timeout=5)
         # Three seconds later: the leg-start look is far older than the 500 ms apply gate, the boundary look is not.
         runtime.clk["t"] = 12000
@@ -182,11 +185,33 @@ def test_boundary_without_a_fresh_look_does_not_retask(boundary, monkeypatch):
         runtime.tick(t0, events=(("target_found", "fault"),),
                      observations=(("target", report["target_status"], "fault"),), step_boundary=False,
                      perception=report, visible_retask=produce, visible_ticket=visible_ticket,
-                     visible_forecast=forecast)
+                     visible_forecast=forecast,
+                     deferred_boundary=len(live.corridor.legs) + 1)
         runtime.future.result(timeout=5)
         runtime.clk["t"] = 12000
         runtime.tick(replace(frame, t_ms=12000), step_boundary=True, perception=None, visible_retask=produce)
         assert runtime.recent_receipts[-1]["reason"] == "retask_candidate_stale"
         assert slot.installed_at(4) is None
+    finally:
+        runtime.close()
+
+
+def test_ticket_opened_two_legs_early_waits_through_the_intermediate_boundary(boundary, monkeypatch):
+    runtime, live, frame, report, visible_ticket, produce, forecast, requests, slot = build(boundary, monkeypatch)
+    legs = len(live.corridor.legs)
+    early = replace(frame, active_motion_index=legs - 1, retask_boundary=False)
+    try:
+        runtime.tick(early, events=(("target_found", "fault"),),
+                     observations=(("target", report["target_status"], "fault"),), step_boundary=False,
+                     perception=report, visible_retask=produce, visible_ticket=visible_ticket,
+                     visible_forecast=forecast, deferred_boundary=legs + 1)
+        assert runtime.pending_deferred and runtime.deferred_boundary == legs + 1
+        runtime.future.result(timeout=5)
+        # The leg boundary before the retask boundary is not the place to decide.
+        runtime.tick(replace(frame, active_motion_index=legs, retask_boundary=False), step_boundary=True,
+                     perception=report, visible_retask=produce)
+        assert runtime.pending is not None and not runtime.recent_receipts
+        runtime.tick(frame, step_boundary=True, perception=report, visible_retask=produce)
+        assert runtime.recent_receipts[-1]["reason"] == "mission_plan_replaced"
     finally:
         runtime.close()

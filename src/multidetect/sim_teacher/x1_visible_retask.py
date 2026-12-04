@@ -484,7 +484,7 @@ def forecast_retask(live, frame, request, reading, preview, *, task, route_slot,
         or package.document["oversight_steps"]
         or lifecycle is not None
         or type(index) is not int
-        or index != len(live.corridor.legs)
+        or not 1 <= index <= len(live.corridor.legs)
         or route_slot.end is not None
         or frame.revision != 1
         or frame.retask_boundary is True
@@ -520,7 +520,7 @@ def forecast_retask(live, frame, request, reading, preview, *, task, route_slot,
             PrimitivePreview("deferred retask forecast", "AUTO.LAND", live.pad.point, ()),
         )
         return RetaskPreview(
-            _key(request), captured.capture.scope.frame, preview.installed_suffix_sha256, index + 1, reading,
+            _key(request), captured.capture.scope.frame, preview.installed_suffix_sha256, len(live.corridor.legs) + 1, reading,
             _normalized_digest(plan), "", (), live.pad.point, path, None, tuple(sorted(limits.items())), (),
             constants.battery_capacity_wh, captured.battery_proof.b, preview.clock.h, candidate_id,
         )

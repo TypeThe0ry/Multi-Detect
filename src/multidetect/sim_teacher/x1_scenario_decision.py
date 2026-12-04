@@ -225,6 +225,7 @@ class DecisionTick:
         self.pending_retask = None
         self.pending_deferred = False
         self.deferred_base = None
+        self.deferred_boundary = None
         self.retask_deferred = retask_deferred
         self.installed_visible_retask = None
         if self._policy_configured:
@@ -293,7 +294,7 @@ class DecisionTick:
     def tick(self, frame, *, mav_rows=(), observations=(), events=(), event_current=True, wind=None,
              mission_progress=None, mode=None, cadence_active=True, step_boundary=None, perception=None,
              ticket_kind: TicketKind | None = None, visible_ticket=None, visible_retask=None,
-             visible_forecast=None):
+             visible_forecast=None, deferred_boundary=None):
         """Associate supplied progress with a ticket kind. Current events retain priority.
 
         With no kind, progress is cadence-only as before. Explicit event progress
@@ -347,12 +348,17 @@ class DecisionTick:
                 reply = self.future.result()
                 retask = _is_retask(reply.wire if self.tool_runner is not None else reply)
             previous_index = previous["step"][0]
+            # A deferred ticket rides through the FW legs between its opening and the retask boundary.
+            deferred_wait = bool(self.pending_deferred and type(frame.active_motion_index) is int
+                                 and self.deferred_boundary is not None
+                                 and frame.active_motion_index < self.deferred_boundary)
             # The planned phase may change when the cursor advances. The
             # actual PX4 mode, VTOL state, command owner and revision may not.
             safe_boundary = (
                 retask and step_boundary and changed == "step"
-                and type(previous_index) is int and frame.active_motion_index == previous_index + 1
-                and signature["step"][1] == previous["step"][1]
+                and ((frame.active_motion_index == self.deferred_boundary) if self.pending_deferred
+                     else (type(previous_index) is int and frame.active_motion_index == previous_index + 1
+                           and signature["step"][1] == previous["step"][1]))
                 and event_id == previous["event"] and (cadence_active if cadence else event_current)
                 and signature["mode"][:2] == previous["mode"][:2]
                 and signature["mode"][3:] == previous["mode"][3:]
@@ -362,7 +368,7 @@ class DecisionTick:
                 self._finish(request, now, Admission("rejected", "preempted_by_event"))
             elif cadence and ((changed and not safe_boundary) or not cadence_active):
                 self._finish(request, now, Admission("rejected", f"cadence_{changed or 'flight_state'}_changed"))
-            elif (self.cadence_s > 0 or retask) and changed and not safe_boundary:
+            elif (self.cadence_s > 0 or retask) and changed and not safe_boundary and not deferred_wait:
                 self._finish(request, now, Admission("rejected", f"event_{changed}_changed"))
             elif self.pending_deferred and event_id != previous["event"]:
                 # A newer event owns the single worker; the held deferred ticket never starves it.
@@ -373,6 +379,8 @@ class DecisionTick:
             elif self.future.done():
                 if retask and step_boundary is False and (cadence_active if cadence else event_current):
                     return
+                if retask and deferred_wait:
+                    return  # an intermediate leg boundary: the retask is decided at the boundary tick only
                 current_id = request["event_id"] if cadence else event_id if event_current else 0
                 current_reading = injected_target_reading(perception)
                 # The reading at hand is this tick's own look; it must be the offered target.
@@ -408,17 +416,19 @@ class DecisionTick:
             progress = {**cadence_progress, "recent_receipts": list(self.recent_receipts)}
         last_event = snapshot["events"][-1] if snapshot["events"] else None
         deferred_open = bool(
-            event_due and self.retask_deferred and visible_forecast is not None
+            event_due and self.retask_deferred and visible_forecast is not None and type(deferred_boundary) is int
             and self.scoped_retask_task is not None and self.tool_runner is not None
             and step_boundary is not True and last_event is not None and last_event["type"] == "target_found")
         request = self.executor.open_request(snapshot, run_id=self.run_id, hold_refs=tuple(holds),
                                              remaining_plan_sha256=self.plan_digest if event_due else remaining_sha,
                                              mission_progress=progress,
                                              ticket_kind="event" if event_due else "cadence",
-                                             **({"deferred": True} if deferred_open else {}))
+                                             **({"deferred": True, "boundary_index": deferred_boundary}
+                                                if deferred_open else {}))
         # The boundary proves its candidate against the event-level request: the rendered one names the suffix
         # installed at the leg's start, which is not the suffix installed at the boundary.
         self.deferred_base = request if deferred_open else None
+        self.deferred_boundary = deferred_boundary if deferred_open else None
         visible_proof = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
         preview = None
         if visible_proof is not None:
@@ -830,6 +840,7 @@ class DecisionTick:
         self.pending_retask = None
         self.pending_deferred = False
         self.deferred_base = None
+        self.deferred_boundary = None
         receipt = {"request_id": request["request_id"], "event_id": request["event_id"],
                    "trigger": request.get("trigger", "event"), **asdict(admission)}
         self.recent_receipts.append(receipt)
