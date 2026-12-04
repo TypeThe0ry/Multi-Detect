@@ -1,6 +1,6 @@
-# X1 延迟 retask 票据（deferred_retask）设计 v2
+# X1 延迟 retask 票据（deferred_retask）设计 v3
 
-状态：v1 已被独立评审要求修改（3 个阻断项），本版按评审修订，待第二轮评审。范围：SITL / ASSUMED_SIM / evidence-follow-event-v2 / `--retask-cpu-decision`，新增 flag `--retask-deferred`，默认关闭，关闭时所有路径字节不变。
+状态：v1、v2 各经一轮独立评审（各 3 个阻断项）；第 12 节为 v3 修订，**与前文冲突处以第 12 节为准**。时间门例外（§12.3）需 TT 批准后才可合并/实飞。范围：SITL / ASSUMED_SIM / evidence-follow-event-v2 / `--retask-cpu-decision`，新增 flag `--retask-deferred`，默认关闭，关闭时所有路径字节不变。
 
 ## 1. 问题
 
@@ -72,3 +72,15 @@ I1 默认关闭、字节不变（含 `ToolReply`/`_Ticket` 新字段 golden）�
 ## 11. 测试计划
 
 单元：期限与硬约束校验；`_visible_veto` index==源+1；`open_request` 重复开票抛错；身份比较变体；forecast 上界 ≥ candidate；ToolReply 仅放宽 retask。回放夹具边界结局：①一致→安装 ②plan 不同 ③身份变 ④candidate.j > forecast.j ⑤回复晚于边界 ⑥航段内 revision/后缀变化 ⑦continue ⑧航段内 `return` 回复仍走原新鲜度 ⑨边界 tick 丢失 ⑩航段 >30 s ⑪回复恰在边界 50 ms 内 ⑫`retask_gimbal_ready` 边界不成立。默认路径字节不变（现有 retask 测试全绿）。单架 SITL 零重试（slot 5–7、容器名带 `-slot-N-`、共享飞行锁），再 CPU llama 实飞。
+
+## 12. v3 修订（第二轮评审，以此节为准）
+
+1. **offer 替换**：forecast 只用于渲染请求里的 r 与作为收窄上界；边界全部通过后，用边界 candidate 替换 `pending_retask` 与 `installed_visible_retask`，首发复证（`check_retask_entry` → `reprove_scoped_dispatch`，含 `offer.path.j`、`offer.reading.captured_ms`、`offer.frame_stamp`、`offer.suffix_sha256`）只对 candidate。forecast 与 candidate 的一致性用 `plan_sha256` + 步骤骨架（去掉含高度的字段，`lower_airborne_suffix` 的 `height` 取 `start[2]`）比较，不比 suffix hash。
+2. **多轮工具结果**：2B 模型每轮 3–10 s，前一轮 `look` 在第 3 轮发送时已超 1000 ms，`injected` 缺项使 `tools_match` 必败，放宽 `valid_through` 不解决。deferred 下，每次重发前采集端对 `source=="fault"` 的工具结果以最新再观测重读并刷新 stamp；`tools_match` 与 `_same_ticket_finding` 改为只比身份（class/track/label/位置估计/误差界），不比角度；`ToolReply.deferred` 仅放宽 retask 终答的 `valid_through`。
+3. **时间门例外（需 TT 批准）**：deferred 把“静态靶”假设（`x1_sitl_policy.py:20`）从 2 s 级放大到约 30 s，边界 500/1500 ms 龄门实质依赖采集端再观测。范围限定：SITL-only、`source=="fault"`、仅 evidence-follow-event-v2、静态注入目标、默认关闭。再观测**不得自盖 now**：须绑定独立信号——边界帧位姿下，固定位置估计换算的机体射线落在相机视场内，且位置估计/误差界与注入常量逐位一致；否则再观测失败 → 丢弃。真机路径不适用。
+4. **字段拆分**：`project_target_found` 的 `observed_ms` 目前同时是 captured 与 TTL 来源（`x1_scenario_observation.py` TTL 判定、`injected_target_reading` 取 `report["t_ms"]`，`x1_contingency_replay.py` 亦调用）。deferred 下新增 `reread_ms`；默认路径输出字节不变，replay 保持原语义（golden 覆盖）。
+5. **`_visible_veto` 放宽仅限 `d.action=="retask"`**；非 retask 终答仍由 `standard_deadline`（T0+3 s）挡住，保持现状。测试⑧的断言改为“被 deadline 拒绝且原因不变”。
+6. **新事件抢占**：航段内出现新事件（如 battery_drop）时作废 deferred 票据，审计 `deferred_preempted`，由新事件正常开票。
+7. **forecast 实现**：不手写路径，构造**反事实帧**（`boundary=n+1`、`revision=1`、`retask_boundary=True`、`vtol_state=fw`、位置取终点并在位置误差半径内取沿/横向若干偏移取最大 j）走同一 `retask_sweep`/`_bound_path`；T0 的 shadow admission（`preview_visible_admission` → `source_proof` → `visible_retask(source_only)`）在 deferred 下跳过。性质测试：对随机偏移 `candidate.j ≤ forecast.j`；构造失败则不开 deferred 票据（恒 continue）。
+8. **边界 apply 前**确认 `envelope.veto` 用边界帧的 `remaining_energy_wh`/`remaining_time_s` 复核（b/h 为 T0 冻结值仅供模型/预言机）；补测航段内电池下降。
+9. 其余：`_boundary_waits` 在同一 index 会产生多个边界 tick，每 tick 再观测，测试覆盖；`EVENT_TTL_MS=15000` 对已冻结请求无影响，仅说明；行号修正：`record_proof` 内 `finding != scoped.reading`，`TARGET_FOUND_TTL` 在 `x1_scenario_observation.py:10`。
