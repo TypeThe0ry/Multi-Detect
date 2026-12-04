@@ -315,6 +315,11 @@ def run_worker(spec):
         if case['id'] not in MC_RETURN_57_CASES or not wire_v2 or args.get("cuda_device") is not None:
             raise ValueError("FL17 CPU decision budget requires a scoped 57% return CPU wire-v2 case")
         common += ["--fl17-cpu-decision"]
+    if args.get("retask_cpu_decision"):
+        if (case["id"] != assumptions.RETASK_EVENT_CASE or not wire_v2 or args.get("cuda_device") is not None
+                or args.get("fl17_cpu_decision")):
+            raise ValueError("retask CPU decision budget requires the CPU evidence-follow-event-v2 wire-v2 case")
+        common += ["--retask-cpu-decision"]
     if case.get("assumed_bounds") and not case["assumed"]:
         raise ValueError("custom ASSUMED_SIM bounds require an assumed SITL case")
     if case["assumed"]:
@@ -855,6 +860,8 @@ def parse_args(argv=None):
     parser.add_argument("--planner-timeout-s", type=float, default=180)
     parser.add_argument("--fl17-cpu-decision", action="store_true",
                         help="opt in to the bounded long-57 ASSUMED_SIM CPU decision budget")
+    parser.add_argument("--retask-cpu-decision", action="store_true",
+                        help="opt in to the bounded evidence-follow-event-v2 ASSUMED_SIM CPU decision budget")
     parser.add_argument("--output", type=lambda path: Path(path).resolve())
     parser.add_argument("--plan-only", action="store_true", help="run the real planner and plan-only validation")
     parser.add_argument('--wire-v2', action='store_true',
@@ -887,6 +894,11 @@ def parse_args(argv=None):
         or len(selected) != 1 or selected[0].id not in MC_RETURN_57_CASES
     ):
         parser.error("--fl17-cpu-decision requires --wire-v2, CPU and only one scoped 57% return case")
+    if args.retask_cpu_decision and (
+        not args.decision_wire_v2 or args.cuda_device is not None or args.fl17_cpu_decision
+        or len(selected) != 1 or selected[0].id != assumptions.RETASK_EVENT_CASE
+    ):
+        parser.error("--retask-cpu-decision requires --wire-v2, CPU and only the evidence-follow-event-v2 case")
     args.slots = tuple(args.slot or (7, 6, 5))
     if len(set(args.slots)) != len(args.slots):
         parser.error("--slot values must be unique")
