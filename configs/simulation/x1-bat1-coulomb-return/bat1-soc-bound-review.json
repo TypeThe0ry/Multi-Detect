@@ -1,0 +1,18 @@
+{
+  "schema": "x1.sitl-bat1-soc-bound-review.v1",
+  "decision": "approved",
+  "basis": "ASSUMED_SIM",
+  "scope": "SITL-only",
+  "soc_error_pct": 2,
+  "image_id": "sha256:a855264a6c539ccd15c6791484aa530f4de6049b15b79c542d60c68b9f54f577",
+  "patch_sha256": [
+    "e22a3f2be85359b527f8e479389badcfa3b1c0e06ac2563b6cb171a7d917e18b",
+    "d70d13357ef05a04271e0ec9ac2c8c800c24c425e3405a62fad4da8bb809149a"
+  ],
+  "profile_id": "mc-bat1-coulomb-return-inside-60",
+  "mass_note": "质量偏差 3.72 vs 2.837 kg，悬停功率约 1.5 倍，不外推实机",
+  "reviewer": "算力线会话（独立于地形线，2026-12-03 复算三架 BAT1 MAVLink id=0 原始日志）",
+  "approval_basis": "SOC 与 Q 同源一致，SOC>0 全部样本偏差 <=0.485 pp；2 pp = 取整0.5+mAh量化0.015+500ms帧龄0.42+余量1.0；可回滚（删除本记录回到 54 pp）",
+  "review_report": "/data/scratch/cx/altair/dispatch1125/bat1-soc-bound-review-compute-REPORT.md",
+  "review_report_sha256": "cb3f05e88e760b2fc7031e183a6ffcfbb787b21350875bf0e72a7242255825eb"
+}
