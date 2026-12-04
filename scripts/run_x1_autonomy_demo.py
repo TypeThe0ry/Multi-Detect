@@ -762,7 +762,7 @@ def bounded_battery_reading(package, snapshot):
 
 
 def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decision=False,
-                    retask_cpu_decision=False):
+                    retask_cpu_decision=False, retask_deferred=False):
     """Publish readbacks and labelled SIM fixtures, never collector vehicle ports."""
     from scripts.collect_sim_teacher_episodes import _gimbal_readback
 
@@ -810,9 +810,10 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decis
 
         tool_timing = {"total_ms": FL17_CPU_DECISION_MS, "fl17_cpu_decision": True}
     if retask_cpu_decision:
-        from multidetect.autonomy.x1_sitl_policy import RETASK_CPU_DECISION_MS
+        from multidetect.autonomy.x1_sitl_policy import RETASK_CPU_DECISION_MS, RETASK_DEFERRED_DECISION_MS
 
-        tool_timing = {"total_ms": RETASK_CPU_DECISION_MS, "retask_cpu_decision": True}
+        tool_timing = {"total_ms": RETASK_DEFERRED_DECISION_MS if retask_deferred else RETASK_CPU_DECISION_MS,
+                       "retask_cpu_decision": True, **({"retask_deferred": True} if retask_deferred else {})}
     return (ToolRunner(PerceptionSources(route=lambda: current.route, gimbal=lambda: current.gimbal,
                                          battery_from_snapshot=lambda state: bounded_battery_reading(package, state),
                                          dem=dem, profile=profile,
@@ -902,7 +903,9 @@ def make_scenario(args, mission, steps, record):
                                    **({} if audit_sink is None else {"audit": audit_sink}),
                                    **({"wire_version": 2} if visible_wire else {}),
                                    **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}),
-                                   **({"retask_cpu_decision": True} if retask_cpu_decision else {}))
+                                   **({"retask_cpu_decision": True} if retask_cpu_decision else {}),
+                                   **({"retask_deferred": True} if getattr(args, "retask_deferred", False) else {}),
+                                   **({"constrained_json": True} if getattr(args, "decision_constrained_json", False) else {}))
                    if fixture is None
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
         profile = load_airframe_profile(PROFILE)
@@ -954,6 +957,8 @@ def make_scenario(args, mission, steps, record):
             extra["fl17_cpu_decision"] = True
         if retask_cpu_decision:
             extra["retask_cpu_decision"] = True
+        if getattr(args, "retask_deferred", False):
+            extra["retask_deferred"] = True
         if capability is not None:
             event_path = args.output / "mission-first-events.jsonl"
             with event_path.open("x", encoding="utf-8"):
@@ -983,7 +988,8 @@ def make_scenario(args, mission, steps, record):
             extra["tool_runner"], perception_tick = demo_perception(
                 package, profile, mission["terrain"], steps,
                 **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}),
-                **({"retask_cpu_decision": True} if retask_cpu_decision else {}), **tool_options)
+                **({"retask_cpu_decision": True} if retask_cpu_decision else {}),
+                **({"retask_deferred": True} if getattr(args, "retask_deferred", False) else {}), **tool_options)
         if fixture is not None and cadence_s:
             extra["recorded_cadence_followup"] = True
 
@@ -1725,6 +1731,8 @@ def main(argv=None, *, shared_post=None):
                         help='trusted capability of the checkpoint served by --decision-port (FL13: 1)')
     parser.add_argument("--fl17-cpu-decision", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--retask-cpu-decision", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--retask-deferred", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--decision-constrained-json", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--decision-audit", type=Path, help="append exact decision turns and receipts to JSONL")
     parser.add_argument("--decision-tool-budget", type=int, choices=range(4),
                         help="cap perception calls without extending the decision deadline")
@@ -1782,6 +1790,8 @@ def main(argv=None, *, shared_post=None):
         and not args.fl17_cpu_decision
     ):
         parser.error("--retask-cpu-decision requires the evidence-follow-event-v2 wire-v2 SITL suite")
+    if args.retask_deferred and not args.retask_cpu_decision:
+        parser.error("--retask-deferred requires --retask-cpu-decision")
     if args.fl17_cpu_decision and not (
         shared_post is not None and args.decision_port is not None
         and args.decision_wire_v2 and args.decision_session_wire_version == 2

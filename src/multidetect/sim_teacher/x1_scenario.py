@@ -290,6 +290,20 @@ def wind_baseline(world_sdf):
     return f"/world/{name}/wind", velocity
 
 
+# SITL-only: a deferred ticket opens, on a serial boundary tick (the only ticks with verified v2 evidence), when at
+# most this much of the route is left before the retask boundary, so cruise reaches that boundary inside the
+# ticket window (RETASK_DEFERRED_DECISION_MS).
+DEFERRED_OPEN_WITHIN_M = 460.0
+
+
+def remaining_route_m(legs, index, position_ne):
+    """Route left to the end of the last corridor leg from an FW leg index (1-based), else infinity."""
+    if type(index) is not int or not 1 <= index <= len(legs):
+        return math.inf
+    return (math.dist(position_ne, legs[index - 1].end_ne)
+            + sum(math.dist(leg.start_ne, leg.end_ne) for leg in legs[index:]))
+
+
 class SitlScenarioTransport:
     """A command runner bound to a collector-owned container, plus local observation gates."""
 
@@ -308,6 +322,7 @@ class SitlScenarioTransport:
         self.target_masked = Event()
         self.target_detection = None
         self.target_first_sample = None
+        self.last_look = None
         self.terrain_offset = None
         self.battery_prior = None
         self.battery_params = None
@@ -458,10 +473,31 @@ class SitlScenarioTransport:
     def target_observation(self, observation):
         return {"visible": False, "track_state": "lost"} if self.target_masked.is_set() else observation
 
-    def perception_report(self, now_ms):
+    def perception_report(self, now_ms, pose=None, sampled_ms=None):
         current = self.target_detection
         if current is None or self.target_masked.is_set():
             return None
+        if pose is not None:
+            # Deferred retask tickets (SITL-only, ASSUMED_SIM): look again at the same stationary injected
+            # target. Identity, position estimate and error bound are the injected ones; the body-frame angles
+            # are those of the current pose, and the look fails outside the camera cone. captured is this look,
+            # first_seen the first successful one.
+            from .x1_target_reobserve import look
+
+            seen, facts = look(current, vehicle_wgs84_amsl=pose[0], attitude_rpy_rad=pose[1])
+            self.last_look = {**facts, "sampled_ms": sampled_ms, "now_ms": now_ms}
+            if seen is None:
+                return None
+            previous = self.target_first_sample
+            if previous is None or previous[0] is not current:
+                self.target_first_sample = current, now_ms
+            # captured is when the pose behind this look was sampled, not when this tick ran.
+            # A sample taken after this tick began is, for this tick, taken now.
+            report = project_target_found(seen, observed_ms=now_ms if sampled_ms is None else min(sampled_ms, now_ms),
+                                          now_ms=now_ms)
+            if report is None:
+                self.last_look = {**self.last_look, "reason": "stale_sample"}
+            return report
         previous = self.target_first_sample
         if previous is None or previous[0] is not current:
             self.target_first_sample = current, now_ms
@@ -577,6 +613,8 @@ class CollectorScenario:
         self._retask_entry_mode = None
         self._visible_retask_readback = False
         self._observed_detection_ms = None
+        self._deferred_first_seen = None
+        self._deferred_look_reason = None
         if getattr(motion_evidence, "mc_battery", False) and motion_evidence.visible_provider is not None:
             from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_PROFILE_ID
 
@@ -938,6 +976,7 @@ class CollectorScenario:
         retask_enabled = getattr(self.motion_evidence, "retask_bounds", None) is not None
         scoped_retask = getattr(self.decision, "scoped_retask_task", None)
         detection_ready = any(f.kind == "target_found" for f in self.faults)
+        deferred = bool(scoped_retask is not None and getattr(self.decision, "retask_deferred", False))
         if retask_enabled:
             # Take the one synthetic camera sample at the serial boundary at the
             # end of the admitted FW leg, within the active fault window. Early/late
@@ -952,9 +991,44 @@ class CollectorScenario:
             detection_ready = (step_boundary and index == detect_index and vtol.get("vtol_state") == 4
                                and position is not None and math.dist(position[:2], edge) <= 28)
             detection_ready |= self._observed_detection_ms is not None
-        perception = self.transport.perception_report(now) if detection_ready else None
+            if deferred and step_boundary and vtol.get("vtol_state") == 4 and position is not None:
+                # From where the rest of the route to the retask boundary is short enough for one ticket
+                # window, the finding is looked at, not only at the boundary.
+                detection_ready |= remaining_route_m(scoped_corridor.legs, index, position[:2]) <= DEFERRED_OPEN_WITHIN_M
+        pose, sampled = None, None
+        if deferred and detection_ready:
+            row = self._fresh_sample("GLOBAL_POSITION_INT", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
+                                     state=state, now_ns=now_ns)
+            attitude = samples.get("ATTITUDE") or {}
+            if (row is not None and all(type(row.get(k)) is int for k in ("lat", "lon", "alt"))
+                    and all(type(attitude.get(k)) in (int, float) for k in ("roll", "pitch", "yaw"))):
+                pose = ((row["lat"] / 1e7, row["lon"] / 1e7, row["alt"] / 1000.0),
+                        (attitude["roll"], attitude["pitch"], attitude["yaw"]))
+                stamps = [r.get("receive_monotonic_ns") for r in (row, attitude)]
+                if all(type(v) is int for v in stamps):
+                    sampled = min(stamps) // 1_000_000
+                else:
+                    pose = None
+                    detection_ready = False
+            else:
+                detection_ready = False
+        perception = (self.transport.perception_report(
+            now, **({"pose": pose, "sampled_ms": sampled} if deferred else {})) if detection_ready else None)
+        if deferred and detection_ready:
+            reason = (getattr(self.transport, "last_look", None) or {}).get("reason", "no_pose") if pose is not None else "no_pose"
+            if reason != self._deferred_look_reason:
+                self._deferred_look_reason = reason
+                self.record({"message_type": "scenario_deferred_look", "basis": "ASSUMED_SIM", "step": index,
+                             "step_boundary": step_boundary, "boot_ms": boot_ms,
+                             **(getattr(self.transport, "last_look", None) or {}), "receive_monotonic_ns": time.monotonic_ns()})
         events = (self._new_events(samples, observations, wind, perception=perception)
                   if timeline is not None else [])
+        if deferred and perception is not None:
+            # The finding is first seen when its event is raised, not when the target first comes into view.
+            if self._deferred_first_seen is None and any(kind == "target_found" for kind, _ in events):
+                self._deferred_first_seen = now
+            if self._deferred_first_seen is not None:
+                perception = {**perception, "first_seen_ms": self._deferred_first_seen}
         if perception is not None and not self._target_event_active(timeline, boot_ms):
             perception = None
         if perception is not None and perception["t_ms"] != self._observed_detection_ms:
@@ -1085,6 +1159,26 @@ class CollectorScenario:
                         return proof
 
                     extra["visible_retask"] = visible_retask
+                    if deferred:
+                        def visible_forecast(admitted, request, reading, preview):
+                            from .x1_visible_retask import forecast_none_reasons, forecast_retask
+
+                            writer = self.decision.executor.mission.replace_remaining
+                            args = (motion, admitted, request, reading, preview)
+                            kwargs = dict(task=scoped_retask, route_slot=self.retask,
+                                          executor_supported=writer == self.retask.replace_remaining,
+                                          lifecycle=lifecycle)
+                            offer = forecast_retask(*args, **kwargs)
+                            if offer is None:
+                                self.record({"message_type": "scenario_deferred_forecast_none", "basis": "ASSUMED_SIM",
+                                             "request_id": request.get("request_id"), "step": admitted.active_motion_index,
+                                             "reasons": forecast_none_reasons(*args, **kwargs),
+                                             "preview_gaps": [list(g) for g in getattr(preview, "gaps", ())],
+                                             "receive_monotonic_ns": time.monotonic_ns()})
+                            return offer
+
+                        extra["visible_forecast"] = visible_forecast
+                        extra["deferred_boundary"] = len(motion.corridor.legs) + 1
             cadence = {}
             if self.cadence_steps:
                 cadence = {
@@ -1399,7 +1493,9 @@ class CollectorScenario:
         if (proof is None or provider is None or corridor is None
                 or getattr(getattr(provider, "cap", None), "profile_id", None) != RETASK_EVENT_PROFILE_ID
                 or self.retask.fw_cursor_status() is None or self.retask.boundary != index
-                or index != len(corridor.legs) + 1):
+                # A deferred ticket (SITL-only) opens on an earlier FW leg's serial boundary, not only the last.
+                or not (index == len(corridor.legs) + 1
+                        or (getattr(self.decision, "retask_deferred", False) and 1 <= index <= len(corridor.legs)))):
             return proof
         path = proof.capture.path
         binding = None

@@ -31,7 +31,7 @@ from multidetect.autonomy.x1_perception_tools import TOOL_SCHEMA, ToolProtocolEr
 from multidetect.autonomy.x1_request_wire import V2_LEGEND, VisibleTicketFacts, render_x1_request
 from multidetect.autonomy.x1_visible_recovery import JMask
 
-from .x1_scenario_observation import injected_target_reading
+from .x1_scenario_observation import injected_target_reading, same_finding, tool_identity
 
 QUIET_CADENCE_FLIGHT_STATE_REASONS = frozenset({
     "px4_owns_or_flight_state_unknown",
@@ -47,8 +47,58 @@ def _emit_audit(audit, **record):
         pass
 
 
+def constrained_json_schema(tools, menu_plan=None):
+    """GBNF-grade JSON schema for one model turn: a tool call or an action object (default-off, SITL decode option).
+
+    llama.cpp turns it into a grammar, so braces and brackets balance by construction. Keys are in the sorted order
+    the model emits. With a retask menu on the ticket, a retask turn must carry exactly the offered plan (the prompt
+    already says "use retask_menu.plan unchanged"); whether to retask at all stays the model's choice, and the executor
+    still validates the plan against the recipe.
+    """
+    tool_call = {
+        "type": "object",
+        "properties": {
+            "args": {"type": "object", "additionalProperties": False},
+            "call_index": {"type": "integer"},
+            "request_id": {"type": "string"},
+            "schema": {"const": TOOL_SCHEMA},
+            "tool": {"enum": list(tools)},
+        },
+        "required": ["args", "call_index", "request_id", "schema", "tool"],
+        "additionalProperties": False,
+    }
+    decision = {
+        "type": "object",
+        "properties": {
+            "action": {"enum": ["continue", "return", "land-now", "abort-transition", "loiter", "retask",
+                                "gimbal-retarget"]},
+            "event_id": {"type": "integer"},
+            "mission_id": {"type": "string"},
+            "params": {"type": "object"},
+            "request_id": {"type": "string"},
+            "revision": {"type": "integer"},
+            "schema": {"const": DECISION_SCHEMA},
+        },
+        "required": ["action", "event_id", "mission_id", "params", "request_id", "revision", "schema"],
+        "additionalProperties": False,
+    }
+    if menu_plan is not None:
+        retask = {**decision, "properties": {
+            **decision["properties"], "action": {"const": "retask"},
+            "params": {"type": "object", "properties": {"plan": {"const": menu_plan}}, "required": ["plan"],
+                       "additionalProperties": False}}}
+        others = {**decision, "properties": {
+            **decision["properties"],
+            "action": {"enum": [a for a in decision["properties"]["action"]["enum"] if a != "retask"]}}}
+        branches = [retask, others]
+    else:
+        branches = [decision]
+    return {"anyOf": [tool_call, *branches]} if tools else (
+        {"anyOf": branches} if len(branches) > 1 else branches[0])
+
+
 def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_decision=False,
-                    retask_cpu_decision=False):
+                    retask_cpu_decision=False, retask_deferred=False, constrained_json=False):
     """Return a backend that can synchronously audit each outbound model turn."""
     def post(request):
         rendered = render_x1_request(task=sentence, base_request=request)
@@ -72,7 +122,14 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
                 "[id,WhLo,WhHi,sLo,sHi,mask]; retask requires WhHi <= b[0] and sHi <= h[0] "
                 "or h=[] (no hard deadline). Missing b/h is unknown."
             )
-        body = {"model": "local", "temperature": 0, "max_tokens": 512, "messages": [
+        # A retask reply carries a whole plan (~520 tokens); 512 cut the closing brace off the real model's right answer.
+        perception = request.get("perception")
+        offered_tools = perception.get("tools", []) if isinstance(perception, dict) else []
+        body = {"model": "local", "temperature": 0, "max_tokens": 1024 if retask_cpu_decision else 512,
+                **({"response_format": {"type": "json_schema", "json_schema": {
+                    "name": "x1_turn", "strict": True, "schema": constrained_json_schema(
+                        offered_tools, (request.get("retask_menu") or {}).get("plan"))}}}
+                   if constrained_json else {}), "messages": [
             {"role": "system", "content": (
                 f"You are the onboard Altair planner. Return one {DECISION_SCHEMA} JSON object with "
                 "schema, request_id, event_id, mission_id, revision, action and params. Echo the current "
@@ -87,9 +144,11 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
         if fl17_cpu_decision or retask_cpu_decision:
             # Leave time to parse and return the decision before the absolute ticket deadline.
             remaining_s = (request["deadline_ms"] - time.monotonic_ns() // 1_000_000) / 1000
-            from multidetect.autonomy.x1_sitl_policy import FL17_CPU_DECISION_MS, RETASK_CPU_DECISION_MS
+            from multidetect.autonomy.x1_sitl_policy import (
+                FL17_CPU_DECISION_MS, RETASK_CPU_DECISION_MS, RETASK_DEFERRED_DECISION_MS)
 
-            budget_ms = RETASK_CPU_DECISION_MS if retask_cpu_decision else FL17_CPU_DECISION_MS
+            budget_ms = ((RETASK_DEFERRED_DECISION_MS if retask_deferred else RETASK_CPU_DECISION_MS)
+                         if retask_cpu_decision else FL17_CPU_DECISION_MS)
             timeout_s = min(budget_ms / 1000, remaining_s) - 0.25
             if timeout_s <= 0:
                 raise TimeoutError("no HTTP budget remains on the ticket")
@@ -212,7 +271,7 @@ class DecisionTick:
                  replace_remaining=None, recorded_cadence_followup=False, audit=None, target_cadence_only=False,
                  mission_first_policy=None, mission_first_event=None, scoped_retask_task=None,
                  visible_wire=False, sitl_transport=False, fl17_cpu_decision=False,
-                 retask_cpu_decision=False):
+                 retask_cpu_decision=False, retask_deferred=False):
         if not math.isfinite(decision_cadence_s) or decision_cadence_s < 0:
             raise ValueError("decision cadence must be finite and nonnegative")
         if cpu_replay and (gimbal_port is not None or native_port is not None):
@@ -223,6 +282,10 @@ class DecisionTick:
         self._policy_configured = mission_first_policy is not None
         self.scoped_retask_task = scoped_retask_task if self._policy_configured else None
         self.pending_retask = None
+        self.pending_deferred = False
+        self.deferred_base = None
+        self.deferred_boundary = None
+        self.retask_deferred = retask_deferred
         self.installed_visible_retask = None
         if self._policy_configured:
             self._policy_identity = {
@@ -247,6 +310,7 @@ class DecisionTick:
             sitl_transport=sitl_transport is True and not cpu_replay,
             session_wire_version=getattr(backend, 'x1_wire_version', 1) if visible_wire is True else 1,
             fl17_cpu_decision=fl17_cpu_decision, retask_cpu_decision=retask_cpu_decision,
+            retask_deferred=retask_deferred,
         )
         if self.executor.visible_wire_enabled and self.native is not None:
             self.native.audit_wire_v2 = True
@@ -288,7 +352,8 @@ class DecisionTick:
 
     def tick(self, frame, *, mav_rows=(), observations=(), events=(), event_current=True, wind=None,
              mission_progress=None, mode=None, cadence_active=True, step_boundary=None, perception=None,
-             ticket_kind: TicketKind | None = None, visible_ticket=None, visible_retask=None):
+             ticket_kind: TicketKind | None = None, visible_ticket=None, visible_retask=None,
+             visible_forecast=None, deferred_boundary=None):
         """Associate supplied progress with a ticket kind. Current events retain priority.
 
         With no kind, progress is cadence-only as before. Explicit event progress
@@ -342,12 +407,17 @@ class DecisionTick:
                 reply = self.future.result()
                 retask = _is_retask(reply.wire if self.tool_runner is not None else reply)
             previous_index = previous["step"][0]
+            # A deferred ticket rides through the FW legs between its opening and the retask boundary.
+            deferred_wait = bool(self.pending_deferred and type(frame.active_motion_index) is int
+                                 and self.deferred_boundary is not None
+                                 and frame.active_motion_index < self.deferred_boundary)
             # The planned phase may change when the cursor advances. The
             # actual PX4 mode, VTOL state, command owner and revision may not.
             safe_boundary = (
                 retask and step_boundary and changed == "step"
-                and type(previous_index) is int and frame.active_motion_index == previous_index + 1
-                and signature["step"][1] == previous["step"][1]
+                and ((frame.active_motion_index == self.deferred_boundary) if self.pending_deferred
+                     else (type(previous_index) is int and frame.active_motion_index == previous_index + 1
+                           and signature["step"][1] == previous["step"][1]))
                 and event_id == previous["event"] and (cadence_active if cadence else event_current)
                 and signature["mode"][:2] == previous["mode"][:2]
                 and signature["mode"][3:] == previous["mode"][3:]
@@ -357,15 +427,24 @@ class DecisionTick:
                 self._finish(request, now, Admission("rejected", "preempted_by_event"))
             elif cadence and ((changed and not safe_boundary) or not cadence_active):
                 self._finish(request, now, Admission("rejected", f"cadence_{changed or 'flight_state'}_changed"))
-            elif (self.cadence_s > 0 or retask) and changed and not safe_boundary:
+            elif (self.cadence_s > 0 or retask) and changed and not safe_boundary and not deferred_wait:
                 self._finish(request, now, Admission("rejected", f"event_{changed}_changed"))
+            elif self.pending_deferred and event_id != previous["event"]:
+                # A newer event owns the single worker; the held deferred ticket never starves it.
+                self._mark("deferred_preempted", request_id=request["request_id"], by_event=event_id)
+                self._finish(request, now, Admission("rejected", "deferred_preempted"))
             elif now > request["deadline_ms"]:
                 self._finish(request, now, Admission("rejected", "decision_timeout"))
             elif self.future.done():
                 if retask and step_boundary is False and (cadence_active if cadence else event_current):
                     return
+                if retask and deferred_wait:
+                    return  # an intermediate leg boundary: the retask is decided at the boundary tick only
                 current_id = request["event_id"] if cadence else event_id if event_current else 0
-                finding = (offered_detection if offered_detection == injected_target_reading(perception) else None)
+                current_reading = injected_target_reading(perception)
+                # The reading at hand is this tick's own look; it must be the offered target.
+                finding = (current_reading if same_finding(offered_detection, current_reading,
+                                                           deferred=self.pending_deferred) else None)
                 reply_now = self.now_ms() if self.executor.visible_wire_enabled else now
                 self._apply_reply(request, offered, replace(frame, event_id=current_id), reply_now,
                                   finding=finding, visible_retask=visible_retask)
@@ -389,15 +468,35 @@ class DecisionTick:
                             or (now - self.last_submit_ms) / 1000 >= interval_s))
         if not event_due and not cadence_due:
             return
+        if (event_due and not cadence_due and self.retask_deferred and visible_forecast is not None
+                and self.scoped_retask_task is not None and self.tool_runner is not None
+                and snapshot["events"] and snapshot["events"][-1]["type"] == "target_found"):
+            # A deferred ticket is opened only where its evidence is verified: a serial boundary tick whose path
+            # readback confirms the installed suffix. The event stays due (3 s) for the next such tick.
+            path = getattr(getattr(getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None),
+                                   "capture", None), "path", None)
+            if not (step_boundary is True and getattr(path, "suffix_envelope_verified", False) is True):
+                return
         holds = dict(frame.hold_sites)
         if event_due:
             progress = mission_progress if ticket_kind == "event" else None
         else:
             progress = {**cadence_progress, "recent_receipts": list(self.recent_receipts)}
+        last_event = snapshot["events"][-1] if snapshot["events"] else None
+        deferred_open = bool(
+            event_due and self.retask_deferred and visible_forecast is not None and type(deferred_boundary) is int
+            and self.scoped_retask_task is not None and self.tool_runner is not None
+            and step_boundary is True and last_event is not None and last_event["type"] == "target_found")
         request = self.executor.open_request(snapshot, run_id=self.run_id, hold_refs=tuple(holds),
                                              remaining_plan_sha256=self.plan_digest if event_due else remaining_sha,
                                              mission_progress=progress,
-                                             ticket_kind="event" if event_due else "cadence")
+                                             ticket_kind="event" if event_due else "cadence",
+                                             **({"deferred": True, "boundary_index": deferred_boundary}
+                                                if deferred_open else {}))
+        # The boundary proves its candidate against the event-level request: the rendered one names the suffix
+        # installed at the leg's start, which is not the suffix installed at the boundary.
+        self.deferred_base = request if deferred_open else None
+        self.deferred_boundary = deferred_boundary if deferred_open else None
         visible_proof = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
         preview = None
         if visible_proof is not None:
@@ -431,7 +530,20 @@ class DecisionTick:
                                  "confidence": "T+D", "assumptions": "真机必须重新实测",
                                  **flight_ledger})
         self.pending_retask = None
-        if (self.scoped_retask_task is not None and visible_retask is not None
+        self.pending_deferred = deferred_open
+        if deferred_open:
+            # The final FW leg has just started: offer the forecast. The boundary tick proves the real candidate.
+            self.pending_retask = visible_forecast(frame, request, injected_target_reading(perception), preview)
+            if self.pending_retask is not None:
+                self.record({"message_type": "scenario_deferred_forecast", "basis": "ASSUMED_SIM",
+                             "scope": "SITL-only", "request_key": self.pending_retask.key,
+                             "first_seen_ms": self.pending_retask.reading.first_seen_ms,
+                             "captured_ms": self.pending_retask.reading.captured_ms,
+                             "forecast_j": self.pending_retask.path.j,
+                             "receive_monotonic_ns": time.monotonic_ns()})
+            else:
+                self.pending_deferred = False
+        elif (self.scoped_retask_task is not None and visible_retask is not None
                 and self.tool_runner is not None):
             self.pending_retask = visible_retask(
                 frame, request, injected_target_reading(perception))
@@ -448,7 +560,8 @@ class DecisionTick:
                              "receive_monotonic_ns": time.monotonic_ns(),
                              "frame_id": candidate.frame_stamp.frame_id,
                              "observation_source": "fault",
-                             "observation": asdict(candidate.reading),
+                             "observation": {k: v for k, v in asdict(candidate.reading).items()
+                                             if k != "first_seen_ms" or v is not None},
                              "plan_sha256": candidate.plan_sha256,
                              "install_cas": candidate.install_template(),
                              "j": candidate.path.j})
@@ -513,7 +626,8 @@ class DecisionTick:
         else:
             self.tool_cancel = Event()
             self.future = self.pool.submit(self.tool_runner.run_window, request, self.backend,
-                                           request["deadline_ms"], cancelled=self.tool_cancel)
+                                           request["deadline_ms"], cancelled=self.tool_cancel,
+                                           **({"deferred": True} if self.pending_deferred else {}))
         _emit_audits()
 
     @staticmethod
@@ -655,17 +769,35 @@ class DecisionTick:
         injected_results = ()
         visible_turn = None
         scoped = self.pending_retask
+        proof_request = request
 
         def record_proof(decision, current_frame):
-            nonlocal proof, proved
+            nonlocal proof, proved, scoped, proof_request
             if decision.action == "retask" and self.scoped_retask_task is not None:
                 if scoped is None:
                     raise X1PlanError(
                         "retask_candidate_not_offered", "no scoped candidate on this ticket")
+                if self.pending_deferred:
+                    # The held forecast is not an offer: prove the real candidate on this boundary tick, and
+                    # take it only if it is the forecast's ticket, plan and finding at no more Wh or seconds.
+                    from .x1_visible_retask import candidate_within_forecast
+
+                    proof_request = self.deferred_base
+                    candidate = (visible_retask(current_frame, proof_request, finding)
+                                 if visible_retask is not None and finding is not None else None)
+                    if not candidate_within_forecast(candidate, scoped):
+                        from .x1_visible_retask import candidate_vs_forecast
+
+                        self._mark("deferred_candidate_refused", request_id=request["request_id"],
+                                   checks=candidate_vs_forecast(candidate, scoped))
+                        raise X1PlanError(
+                            "retask_candidate_stale", "boundary candidate is not within the deferred forecast")
+                    scoped = self.pending_retask = candidate
                 if not scoped.matches_plan(decision.plan):
                     raise X1PlanError(
                         "retask_candidate_plan_mismatch", "plan differs from the bound recipe")
-                if not scoped.tools_match(injected_results) or finding != scoped.reading:
+                if (not scoped.tools_match(injected_results, finding if self.pending_deferred else None)
+                        or not same_finding(finding, scoped.reading, deferred=self.pending_deferred)):
                     raise X1PlanError(
                         "retask_candidate_tools_mismatch", "both same-ticket fault readings required")
                 if not scoped.resources_reachable():
@@ -674,7 +806,7 @@ class DecisionTick:
                 if visible_retask is None:
                     raise X1PlanError("retask_candidate_stale", "no fresh scoped runtime evidence")
                 proof = visible_retask(
-                    current_frame, request, finding, offered=scoped, decision=decision)
+                    current_frame, proof_request, finding, offered=scoped, decision=decision)
                 if proof is None:
                     raise X1PlanError(
                         "retask_candidate_stale", "runtime evidence or install slot changed")
@@ -709,7 +841,9 @@ class DecisionTick:
             wire = ""
         if _is_retask(wire) and frame.retask_finding_ne is not None and (
             finding is None or (self.tool_runner is not None and not any(
-                row["tool"] == "target_status" and row["data"] == finding.data("target_status")
+                row["tool"] == "target_status" and (
+                    tool_identity("target_status", row["data"]) == tool_identity("target_status", finding.data("target_status"))
+                    if self.pending_deferred else row["data"] == finding.data("target_status"))
                 for row in injected_results
             ))
         ):
@@ -776,6 +910,9 @@ class DecisionTick:
         self.executor.discard_request(request["request_id"])
         self.pending = None
         self.pending_retask = None
+        self.pending_deferred = False
+        self.deferred_base = None
+        self.deferred_boundary = None
         receipt = {"request_id": request["request_id"], "event_id": request["event_id"],
                    "trigger": request.get("trigger", "event"), **asdict(admission)}
         self.recent_receipts.append(receipt)

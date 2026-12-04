@@ -544,6 +544,8 @@ class _Ticket:
     hold_refs: tuple[str, ...]
     visible_request_json: str | None = None
     source_frame: RuntimeFrame | None = None
+    deferred: bool = False
+    boundary_index: int | None = None
 
 
 class X1ContingencyExecutor:
@@ -558,7 +560,8 @@ class X1ContingencyExecutor:
                  claim_native: Callable[[], bool],
                  capabilities: frozenset[str] = frozenset(),
                  sitl_transport: bool = False, session_wire_version: int = 1,
-                 fl17_cpu_decision: bool = False, retask_cpu_decision: bool = False):
+                 fl17_cpu_decision: bool = False, retask_cpu_decision: bool = False,
+                 retask_deferred: bool = False):
         from .x1_sitl_policy import MC_RETURN_57_PROFILES, RETASK_EVENT_PROFILE_ID, matches_package
 
         self.visible_wire_enabled = (
@@ -571,6 +574,9 @@ class X1ContingencyExecutor:
         if retask_cpu_decision and (fl17_cpu_decision or not self.visible_wire_enabled
                                     or envelope._mission_first_policy.profile_id != RETASK_EVENT_PROFILE_ID):
             raise ValueError("retask CPU decision budget requires the verified evidence-follow-event-v2 SITL scope")
+        if retask_deferred and not retask_cpu_decision:
+            raise ValueError("deferred retask tickets require the retask CPU decision budget")
+        self.retask_deferred = retask_deferred
         self.fl17_cpu_decision = fl17_cpu_decision
         self.retask_cpu_decision = retask_cpu_decision
         self.mission = mission
@@ -592,12 +598,16 @@ class X1ContingencyExecutor:
 
     def open_request(self, snapshot: Mapping, *, run_id: str, hold_refs: Sequence[str] = (),
                      remaining_plan_sha256: str | None = None, mission_progress: Mapping | None = None,
-                     ticket_kind: TicketKind | None = None) -> dict:
+                     ticket_kind: TicketKind | None = None, deferred: bool = False,
+                     boundary_index: int | None = None) -> dict:
         """Issue a single-use ticket. Omitted kind preserves the legacy progress inference."""
         if ticket_kind is None:
             ticket_kind = "event" if mission_progress is None else "cadence"
         elif ticket_kind not in ("event", "cadence"):
             raise ValueError("ticket_kind must be event or cadence")
+        if deferred and (not self.retask_deferred or ticket_kind != "event" or self._ticket is not None
+                         or type(boundary_index) is not int or boundary_index < 1):
+            raise ValueError("deferred retask ticket needs the deferred profile, an event and no open ticket")
         require_token(run_id)
         if len(run_id) > 24:
             raise ValueError("run_id exceeds 24 characters")
@@ -629,15 +639,16 @@ class X1ContingencyExecutor:
 
             deadline = event["t_ms"] + FL17_CPU_DECISION_MS
         elif (self.retask_cpu_decision and ticket_kind == "event" and event["type"] == "target_found"):
-            from .x1_sitl_policy import RETASK_CPU_DECISION_MS
+            from .x1_sitl_policy import RETASK_CPU_DECISION_MS, RETASK_DEFERRED_DECISION_MS
 
-            deadline = event["t_ms"] + RETASK_CPU_DECISION_MS
+            deadline = event["t_ms"] + (RETASK_DEFERRED_DECISION_MS if deferred else RETASK_CPU_DECISION_MS)
         if remaining_plan_sha256 is not None:
             remaining_plan_sha256 = require_sha256(remaining_plan_sha256, "remaining_plan_sha256")
         progress = None if mission_progress is None else dict(mission_progress)
         self._seq += 1
         ticket = _Ticket(require_token(f"{run_id}:{self._seq}"), snapshot["revision"], t_ms, event_id,
-                         deadline, standard_deadline, tuple(holds))
+                         deadline, standard_deadline, tuple(holds), deferred=deferred,
+                         boundary_index=boundary_index if deferred else None)
         self._ticket = ticket
         request = {"schema": REQUEST_SCHEMA, "request_id": ticket.request_id, "event_id": ticket.event_id,
                    "deadline_ms": ticket.deadline_ms,
@@ -690,7 +701,14 @@ class X1ContingencyExecutor:
         if submitted is None or submitted != result.key:
             return 'visible_v2_candidate_mismatch'
         source = ticket.source_frame
-        if (frame.active_motion_index != source.active_motion_index
+        # A deferred retask is only ever decided at the next serial boundary of the same FW leg.
+        deferred = ticket.deferred and d.action == 'retask'
+        if deferred and (type(source.active_motion_index) is not int
+                         or not source.active_motion_index < ticket.boundary_index
+                         or frame.active_motion_index != ticket.boundary_index
+                         or frame.retask_boundary is not True):
+            return 'visible_v2_live_binding_changed'
+        if ((frame.active_motion_index != source.active_motion_index and not deferred)
                 or frame.installed_plan_sha256 != source.installed_plan_sha256
                 or frame.vtol_state != source.vtol_state
                 or frame.native_hold_active != source.native_hold_active
