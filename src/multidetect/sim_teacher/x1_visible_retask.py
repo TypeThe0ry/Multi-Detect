@@ -456,6 +456,30 @@ def retask_limits(live, constants):
 FORECAST_PHASES = ("fw_s", "orbit_entry_s", "transition_s", "mc_s", "landing_s")
 
 
+def forecast_none_reasons(live, frame, request, reading, preview, *, task, route_slot, executor_supported,
+                          lifecycle):
+    """Why forecast_retask would decline (audit only; empty means it can proceed to the bounds)."""
+    package = live.builder.package
+    cap = live._visible_capability
+    index = frame.active_motion_index
+    captured = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
+    gates = {
+        "task": task != AUTHORIZED_TASK, "executor": not executor_supported, "no_visible_proof": captured is None,
+        "no_preview": preview is None,
+        "suffix_unconfirmed": preview is not None and preview.installed_suffix_sha256 is None,
+        "mission_first": not live.mission_first_enabled, "provider": live.visible_provider is None,
+        "package": not matches_package(cap, package), "corridor": live.corridor is None,
+        "bounds": live.retask_bounds is None, "pad": live.pad is None,
+        "oversight": bool(package.document["oversight_steps"]), "lifecycle": lifecycle is not None,
+        "leg_index": not (type(index) is int and live.corridor is not None
+                          and 1 <= index <= len(live.corridor.legs)),
+        "slot_end": route_slot.end is not None, "revision": frame.revision != 1,
+        "not_fw": frame.vtol_state != "fw", "no_retask_action": "retask" not in request["actions"],
+        "reading": reading.first_seen_ms is None,
+    }
+    return [name for name, failed in gates.items() if failed]
+
+
 def forecast_retask(live, frame, request, reading, preview, *, task, route_slot, executor_supported, lifecycle):
     """Deferred tickets (SITL-only): the retask offer as it can be predicted from the final FW leg's start.
 

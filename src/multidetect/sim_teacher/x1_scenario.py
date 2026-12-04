@@ -1161,13 +1161,21 @@ class CollectorScenario:
                     extra["visible_retask"] = visible_retask
                     if deferred:
                         def visible_forecast(admitted, request, reading, preview):
-                            from .x1_visible_retask import forecast_retask
+                            from .x1_visible_retask import forecast_none_reasons, forecast_retask
 
                             writer = self.decision.executor.mission.replace_remaining
-                            return forecast_retask(
-                                motion, admitted, request, reading, preview, task=scoped_retask,
-                                route_slot=self.retask, executor_supported=writer == self.retask.replace_remaining,
-                                lifecycle=lifecycle)
+                            args = (motion, admitted, request, reading, preview)
+                            kwargs = dict(task=scoped_retask, route_slot=self.retask,
+                                          executor_supported=writer == self.retask.replace_remaining,
+                                          lifecycle=lifecycle)
+                            offer = forecast_retask(*args, **kwargs)
+                            if offer is None:
+                                self.record({"message_type": "scenario_deferred_forecast_none", "basis": "ASSUMED_SIM",
+                                             "request_id": request.get("request_id"), "step": admitted.active_motion_index,
+                                             "reasons": forecast_none_reasons(*args, **kwargs),
+                                             "preview_gaps": [list(g) for g in getattr(preview, "gaps", ())],
+                                             "receive_monotonic_ns": time.monotonic_ns()})
+                            return offer
 
                         extra["visible_forecast"] = visible_forecast
                         extra["deferred_boundary"] = len(motion.corridor.legs) + 1
