@@ -9,11 +9,11 @@
         "track_ref": "track:1",
         "class": "survey_marker",
         "bearing_deg": -1.95688,
-        "elevation_deg": -29.785571,
+        "elevation_deg": -32.808726,
         "position_estimate": {
           "lat_deg": 42.016098371,
           "lon_deg": -93.7103380394,
-          "alt_amsl_m": 327,
+          "alt_amsl_m": 317.95,
           "error_bound_m": 5
         }
       }

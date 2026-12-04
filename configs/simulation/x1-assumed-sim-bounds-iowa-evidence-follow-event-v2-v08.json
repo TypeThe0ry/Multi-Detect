@@ -10,7 +10,7 @@
     "profile_sha256": "5e9609a9f32c216b204185d1ef56fdb59af3056eb76a28b85ad8306c3c80997c",
     "base_mission_sha256": "8b1ec127643396d9989993e184318129c766a061e94662bb0b1f4c7f47d89d41",
     "scenarios": {
-      "target_found": "7c603196f99d2cf28a441d6ebd6ca173599d433e1266c233d0008b082766c326"
+      "target_found": "bb77c986d242020814043b8bd67223bfbaff5abcb62c89ed15ac1ffe2f0c27cd"
     },
     "retask_event_faults": [
       {
@@ -22,11 +22,11 @@
           "track_ref": "track:1",
           "class": "survey_marker",
           "bearing_deg": 65.844715,
-          "elevation_deg": -11.678729,
+          "elevation_deg": -24.087226,
           "position_estimate": {
             "lat_deg": 42.0159183102,
             "lon_deg": -93.7082494414,
-            "alt_amsl_m": 362.0,
+            "alt_amsl_m": 319.39,
             "error_bound_m": 8.0
           }
         }
