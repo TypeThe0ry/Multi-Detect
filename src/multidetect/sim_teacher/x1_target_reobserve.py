@@ -12,7 +12,9 @@ import math
 from collections.abc import Mapping
 
 _EARTH_RADIUS_M = 6_378_137.0
-MAX_OFF_AXIS_DEG = 60.0
+# The camera is on a gimbal (gimbal_control), not fixed on the nose: a stationary target is in its reach unless it is
+# above the airframe's own horizontal plane. The real pointing envelope must come from the calibrated gimbal.
+MAX_ELEVATION_DEG = 10.0
 # A small marker is not resolved from kilometres away; a look beyond this range is no look.
 MAX_RANGE_M = 500.0
 
@@ -27,7 +29,7 @@ def _body_frd(north, east, down, roll, pitch, yaw):
     return x, y, z
 
 
-def look(detection: Mapping, *, vehicle_wgs84_amsl, attitude_rpy_rad, max_off_axis_deg=MAX_OFF_AXIS_DEG,
+def look(detection: Mapping, *, vehicle_wgs84_amsl, attitude_rpy_rad, max_elevation_deg=MAX_ELEVATION_DEG,
          max_range_m=MAX_RANGE_M):
     """(re-observed detection or None, audit facts). The facts say why a look failed."""
     lat, lon, alt = vehicle_wgs84_amsl
@@ -44,10 +46,12 @@ def look(detection: Mapping, *, vehicle_wgs84_amsl, attitude_rpy_rad, max_off_ax
     facts = {"range_m": round(norm, 1), "off_axis_deg": round(off_axis, 1)}
     if norm < 1.0 or norm > max_range_m:
         return None, {**facts, "reason": "out_of_range"}
-    if off_axis > max_off_axis_deg:
-        return None, {**facts, "reason": "outside_cone"}
+    elevation = math.degrees(math.atan2(-z, horizontal))
+    facts["elevation_deg"] = round(elevation, 1)
+    if elevation > max_elevation_deg:
+        return None, {**facts, "reason": "above_airframe_plane"}
     return {**detection, "bearing_deg": math.degrees(math.atan2(y, x)),
-            "elevation_deg": math.degrees(math.atan2(-z, horizontal)),
+            "elevation_deg": elevation,
             "position_estimate": dict(target)}, {**facts, "reason": "ok"}
 
 

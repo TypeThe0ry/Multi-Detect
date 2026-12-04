@@ -22,8 +22,15 @@ def test_bearing_follows_yaw_and_identity_is_unchanged():
     assert out["class"] == DET["class"] and DET["bearing_deg"] == 0.0  # input is not mutated
 
 
-def test_outside_cone_or_degenerate_is_rejected():
-    assert reobserve(DET, vehicle_wgs84_amsl=(41.0, -93.0, 400.0), attitude_rpy_rad=(0, 0, math.pi)) is None
+def test_gimbal_reach_is_any_direction_below_the_airframe_plane():
+    # Target behind the aircraft but below it: still reachable by the gimbal.
+    out = reobserve(DET, vehicle_wgs84_amsl=(41.0, -93.0, 400.0), attitude_rpy_rad=(0, 0, math.pi))
+    assert abs(abs(out["bearing_deg"]) - 180) < 1e-3 and out["elevation_deg"] < 0
+    # Rolled over, the same target is above the airframe plane.
+    assert reobserve(DET, vehicle_wgs84_amsl=(41.0, -93.0, 400.0), attitude_rpy_rad=(math.pi, 0, 0)) is None
+
+
+def test_degenerate_is_rejected():
     assert reobserve(DET, vehicle_wgs84_amsl=(41.0027, -93.0, 300.0), attitude_rpy_rad=(0, 0, 0)) is None
     assert reobserve(DET, vehicle_wgs84_amsl=(math.nan, -93.0, 400.0), attitude_rpy_rad=(0, 0, 0)) is None
 
