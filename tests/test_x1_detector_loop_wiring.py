@@ -118,10 +118,13 @@ class Rig:
                 received_monotonic_ns=(self.ms - age_ms) * 1_000_000,
                 camera_info={"fx": 4.0, "fy": 4.0, "cx": 4.0, "cy": 4.0} if calibration else {},
                 joint_state={
+                    # Production shape: gazebo_sensor_stream._frame_joint_state.
+                    "timestamp_ns": stamp_ns,
+                    "source_timestamp_ns": stamp_ns + pose_skew_ms * 1_000_000,
                     "gimbal_joint_state": {
+                        "timestamp_ns": stamp_ns,
                         "source": "gazebo_joint_state",
                         "fresh": True,
-                        "source_timestamp_ns": stamp_ns + pose_skew_ms * 1_000_000,
                         "position_rad": {**LEVEL, "yaw": math.radians(10.0)},
                     }
                 },
