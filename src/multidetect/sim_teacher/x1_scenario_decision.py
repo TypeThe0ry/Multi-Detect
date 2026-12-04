@@ -47,11 +47,13 @@ def _emit_audit(audit, **record):
         pass
 
 
-def constrained_json_schema(tools):
+def constrained_json_schema(tools, menu_plan=None):
     """GBNF-grade JSON schema for one model turn: a tool call or an action object (default-off, SITL decode option).
 
     llama.cpp turns it into a grammar, so braces and brackets balance by construction. Keys are in the sorted order
-    the model emits. The plan stays a free JSON object here: the executor still validates it against the recipe.
+    the model emits. With a retask menu on the ticket, a retask turn must carry exactly the offered plan (the prompt
+    already says "use retask_menu.plan unchanged"); whether to retask at all stays the model's choice, and the executor
+    still validates the plan against the recipe.
     """
     tool_call = {
         "type": "object",
@@ -80,7 +82,19 @@ def constrained_json_schema(tools):
         "required": ["action", "event_id", "mission_id", "params", "request_id", "revision", "schema"],
         "additionalProperties": False,
     }
-    return {"anyOf": [tool_call, decision]} if tools else decision
+    if menu_plan is not None:
+        retask = {**decision, "properties": {
+            **decision["properties"], "action": {"const": "retask"},
+            "params": {"type": "object", "properties": {"plan": {"const": menu_plan}}, "required": ["plan"],
+                       "additionalProperties": False}}}
+        others = {**decision, "properties": {
+            **decision["properties"],
+            "action": {"enum": [a for a in decision["properties"]["action"]["enum"] if a != "retask"]}}}
+        branches = [retask, others]
+    else:
+        branches = [decision]
+    return {"anyOf": [tool_call, *branches]} if tools else (
+        {"anyOf": branches} if len(branches) > 1 else branches[0])
 
 
 def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_decision=False,
@@ -113,7 +127,8 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
         offered_tools = perception.get("tools", []) if isinstance(perception, dict) else []
         body = {"model": "local", "temperature": 0, "max_tokens": 1024 if retask_cpu_decision else 512,
                 **({"response_format": {"type": "json_schema", "json_schema": {
-                    "name": "x1_turn", "strict": True, "schema": constrained_json_schema(offered_tools)}}}
+                    "name": "x1_turn", "strict": True, "schema": constrained_json_schema(
+                        offered_tools, (request.get("retask_menu") or {}).get("plan"))}}}
                    if constrained_json else {}), "messages": [
             {"role": "system", "content": (
                 f"You are the onboard Altair planner. Return one {DECISION_SCHEMA} JSON object with "

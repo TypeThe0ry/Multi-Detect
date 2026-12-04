@@ -246,3 +246,15 @@ def test_constrained_json_schema_orders_keys_and_names_tools():
     assert list(decision["properties"]) == sorted(decision["properties"])
     assert "retask" in decision["properties"]["action"]["enum"]
     assert constrained_json_schema(())["required"][0] == "action"  # no tools offered: a decision only
+
+
+def test_constrained_schema_pins_the_offered_plan_for_retask_only():
+    from multidetect.sim_teacher.x1_scenario_decision import constrained_json_schema
+
+    plan = {"goal": "g", "steps": []}
+    branches = constrained_json_schema((), plan)["anyOf"]
+    retask, others = branches
+    assert retask["properties"]["action"] == {"const": "retask"}
+    assert retask["properties"]["params"]["properties"]["plan"] == {"const": plan}
+    assert "retask" not in others["properties"]["action"]["enum"]
+    assert len(constrained_json_schema(("look",), plan)["anyOf"]) == 3
