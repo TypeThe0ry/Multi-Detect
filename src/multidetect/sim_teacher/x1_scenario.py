@@ -781,6 +781,7 @@ class CollectorScenario:
                     reason = "scoped_retask_install_readback_mismatch"
         self.record({"message_type": "collector_x1_retask_dispatch_blocked", "step_index": index,
                      "revision": self.retask.at(index).revision, "reason": reason,
+                     "reprove_reason": getattr(self.motion_evidence, "_last_reprove_reason", None),
                      "receive_monotonic_ns": time.monotonic_ns()})
         raise RuntimeError(f"X1 retask first dispatch blocked: {reason}")
 

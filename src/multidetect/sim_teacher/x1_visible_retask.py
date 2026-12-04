@@ -584,11 +584,16 @@ def candidate_within_forecast(candidate, forecast):
     )
 
 
+def _reprove_none(live, reason):
+    live._last_reprove_reason = reason
+    return None
+
+
 def reprove_scoped_dispatch(live, decision, frame, offer, steps, *, custom_mode):
     """Read-only first-dispatch check from a fresh fix on the same SIM generation."""
     captured = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
     if captured is None or suffix_sha256(steps) != offer.suffix_sha256 or not frame.position_ok:
-        return None
+        return _reprove_none(live, "no_capture_or_suffix_or_position")
     scope = captured.capture.scope
     if (
         scope.capability is not live._visible_capability
@@ -598,7 +603,7 @@ def reprove_scoped_dispatch(live, decision, frame, offer, steps, *, custom_mode)
         or not _survey_matches(live, scope)
         or frame.t_ms - offer.reading.captured_ms not in range(RETASK_DISPATCH_MAX_AGE_MS + 1)
     ):
-        return None
+        return _reprove_none(live, "scope_or_frame_or_generation_or_survey_or_age")
     observation = _path_observation(captured.capture, frame, px4_mode(custom_mode))
     if (
         observation is None
@@ -612,10 +617,10 @@ def reprove_scoped_dispatch(live, decision, frame, offer, steps, *, custom_mode)
         or observation[3] > captured.constants.max_ground_speed_mps
         or observation[0].native_home_ne_amsl != offer.terminal_home_ne_amsl
     ):
-        return None
+        return _reprove_none(live, "path_observation_or_speed_or_wind_or_home")
     compiled = live.retask_sweep(decision, frame, installed_steps=steps, limits=dict(offer.limits))
     if compiled is None:
-        return None
+        return _reprove_none(live, "retask_sweep_none")
     sweep, anchors, _, _ = compiled
     path = _bound_path(
         live,
@@ -629,10 +634,10 @@ def reprove_scoped_dispatch(live, decision, frame, offer, steps, *, custom_mode)
         retask_anchors=anchors,
     )
     if path is None or path.j[-1] & CLEAR != CLEAR:
-        return None
+        return _reprove_none(live, "bound_path_none_or_not_clear")
     # Runtime may veto a stale offer, but must not widen its energy/time bound.
     if path.j[1] > offer.path.j[1] or path.j[3] > offer.path.j[3]:
-        return None
+        return _reprove_none(live, "offer_bound_widened")
     proof = live.builder.build(
         decision, frame, replace(sweep, legs=path.legs), retask_anchors=anchors
     )
