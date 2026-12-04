@@ -99,7 +99,7 @@ def injected_target_reading(report: Mapping | None) -> InjectedTargetReading | N
     return InjectedTargetReading(report["t_ms"], detection["track_ref"], detection["class"],
                                  detection["bearing_deg"], detection["elevation_deg"],
                                  tuple(position[k] for k in ("lat_deg", "lon_deg", "alt_amsl_m")),
-                                 position["error_bound_m"])
+                                 position["error_bound_m"], report.get("first_seen_ms"))
 
 
 def same_finding(a, b):

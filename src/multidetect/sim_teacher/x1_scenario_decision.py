@@ -212,7 +212,7 @@ class DecisionTick:
                  replace_remaining=None, recorded_cadence_followup=False, audit=None, target_cadence_only=False,
                  mission_first_policy=None, mission_first_event=None, scoped_retask_task=None,
                  visible_wire=False, sitl_transport=False, fl17_cpu_decision=False,
-                 retask_cpu_decision=False):
+                 retask_cpu_decision=False, retask_deferred=False):
         if not math.isfinite(decision_cadence_s) or decision_cadence_s < 0:
             raise ValueError("decision cadence must be finite and nonnegative")
         if cpu_replay and (gimbal_port is not None or native_port is not None):
@@ -223,6 +223,8 @@ class DecisionTick:
         self._policy_configured = mission_first_policy is not None
         self.scoped_retask_task = scoped_retask_task if self._policy_configured else None
         self.pending_retask = None
+        self.pending_deferred = False
+        self.retask_deferred = retask_deferred
         self.installed_visible_retask = None
         if self._policy_configured:
             self._policy_identity = {
@@ -247,6 +249,7 @@ class DecisionTick:
             sitl_transport=sitl_transport is True and not cpu_replay,
             session_wire_version=getattr(backend, 'x1_wire_version', 1) if visible_wire is True else 1,
             fl17_cpu_decision=fl17_cpu_decision, retask_cpu_decision=retask_cpu_decision,
+            retask_deferred=retask_deferred,
         )
         if self.executor.visible_wire_enabled and self.native is not None:
             self.native.audit_wire_v2 = True
@@ -288,7 +291,8 @@ class DecisionTick:
 
     def tick(self, frame, *, mav_rows=(), observations=(), events=(), event_current=True, wind=None,
              mission_progress=None, mode=None, cadence_active=True, step_boundary=None, perception=None,
-             ticket_kind: TicketKind | None = None, visible_ticket=None, visible_retask=None):
+             ticket_kind: TicketKind | None = None, visible_ticket=None, visible_retask=None,
+             visible_forecast=None):
         """Associate supplied progress with a ticket kind. Current events retain priority.
 
         With no kind, progress is cadence-only as before. Explicit event progress
@@ -359,6 +363,10 @@ class DecisionTick:
                 self._finish(request, now, Admission("rejected", f"cadence_{changed or 'flight_state'}_changed"))
             elif (self.cadence_s > 0 or retask) and changed and not safe_boundary:
                 self._finish(request, now, Admission("rejected", f"event_{changed}_changed"))
+            elif self.pending_deferred and event_id != previous["event"]:
+                # A newer event owns the single worker; the held deferred ticket never starves it.
+                self._mark("deferred_preempted", request_id=request["request_id"], by_event=event_id)
+                self._finish(request, now, Admission("rejected", "deferred_preempted"))
             elif now > request["deadline_ms"]:
                 self._finish(request, now, Admission("rejected", "decision_timeout"))
             elif self.future.done():
@@ -395,10 +403,16 @@ class DecisionTick:
             progress = mission_progress if ticket_kind == "event" else None
         else:
             progress = {**cadence_progress, "recent_receipts": list(self.recent_receipts)}
+        last_event = snapshot["events"][-1] if snapshot["events"] else None
+        deferred_open = bool(
+            event_due and self.retask_deferred and visible_forecast is not None
+            and self.scoped_retask_task is not None and self.tool_runner is not None
+            and step_boundary is not True and last_event is not None and last_event["type"] == "target_found")
         request = self.executor.open_request(snapshot, run_id=self.run_id, hold_refs=tuple(holds),
                                              remaining_plan_sha256=self.plan_digest if event_due else remaining_sha,
                                              mission_progress=progress,
-                                             ticket_kind="event" if event_due else "cadence")
+                                             ticket_kind="event" if event_due else "cadence",
+                                             **({"deferred": True} if deferred_open else {}))
         visible_proof = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
         preview = None
         if visible_proof is not None:
@@ -432,7 +446,20 @@ class DecisionTick:
                                  "confidence": "T+D", "assumptions": "真机必须重新实测",
                                  **flight_ledger})
         self.pending_retask = None
-        if (self.scoped_retask_task is not None and visible_retask is not None
+        self.pending_deferred = deferred_open
+        if deferred_open:
+            # The final FW leg has just started: offer the forecast. The boundary tick proves the real candidate.
+            self.pending_retask = visible_forecast(frame, request, injected_target_reading(perception), preview)
+            if self.pending_retask is not None:
+                self.record({"message_type": "scenario_deferred_forecast", "basis": "ASSUMED_SIM",
+                             "scope": "SITL-only", "request_key": self.pending_retask.key,
+                             "first_seen_ms": self.pending_retask.reading.first_seen_ms,
+                             "captured_ms": self.pending_retask.reading.captured_ms,
+                             "forecast_j": self.pending_retask.path.j,
+                             "receive_monotonic_ns": time.monotonic_ns()})
+            else:
+                self.pending_deferred = False
+        elif (self.scoped_retask_task is not None and visible_retask is not None
                 and self.tool_runner is not None):
             self.pending_retask = visible_retask(
                 frame, request, injected_target_reading(perception))
@@ -514,7 +541,8 @@ class DecisionTick:
         else:
             self.tool_cancel = Event()
             self.future = self.pool.submit(self.tool_runner.run_window, request, self.backend,
-                                           request["deadline_ms"], cancelled=self.tool_cancel)
+                                           request["deadline_ms"], cancelled=self.tool_cancel,
+                                           **({"deferred": True} if self.pending_deferred else {}))
         _emit_audits()
 
     @staticmethod
@@ -658,11 +686,22 @@ class DecisionTick:
         scoped = self.pending_retask
 
         def record_proof(decision, current_frame):
-            nonlocal proof, proved
+            nonlocal proof, proved, scoped
             if decision.action == "retask" and self.scoped_retask_task is not None:
                 if scoped is None:
                     raise X1PlanError(
                         "retask_candidate_not_offered", "no scoped candidate on this ticket")
+                if self.pending_deferred:
+                    # The held forecast is not an offer: prove the real candidate on this boundary tick, and
+                    # take it only if it is the forecast's ticket, plan and finding at no more Wh or seconds.
+                    from .x1_visible_retask import candidate_within_forecast
+
+                    candidate = (visible_retask(current_frame, request, finding)
+                                 if visible_retask is not None and finding is not None else None)
+                    if not candidate_within_forecast(candidate, scoped):
+                        raise X1PlanError(
+                            "retask_candidate_stale", "boundary candidate is not within the deferred forecast")
+                    scoped = self.pending_retask = candidate
                 if not scoped.matches_plan(decision.plan):
                     raise X1PlanError(
                         "retask_candidate_plan_mismatch", "plan differs from the bound recipe")
@@ -778,6 +817,7 @@ class DecisionTick:
         self.executor.discard_request(request["request_id"])
         self.pending = None
         self.pending_retask = None
+        self.pending_deferred = False
         receipt = {"request_id": request["request_id"], "event_id": request["event_id"],
                    "trigger": request.get("trigger", "event"), **asdict(admission)}
         self.recent_receipts.append(receipt)

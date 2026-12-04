@@ -458,10 +458,25 @@ class SitlScenarioTransport:
     def target_observation(self, observation):
         return {"visible": False, "track_state": "lost"} if self.target_masked.is_set() else observation
 
-    def perception_report(self, now_ms):
+    def perception_report(self, now_ms, pose=None):
         current = self.target_detection
         if current is None or self.target_masked.is_set():
             return None
+        if pose is not None:
+            # Deferred retask tickets (SITL-only, ASSUMED_SIM): look again at the same stationary injected
+            # target. Identity, position estimate and error bound are the injected ones; the body-frame angles
+            # are those of the current pose, and the look fails outside the camera cone. captured is this look,
+            # first_seen the first successful one.
+            from .x1_target_reobserve import reobserve
+
+            seen = reobserve(current, vehicle_wgs84_amsl=pose[0], attitude_rpy_rad=pose[1])
+            if seen is None:
+                return None
+            previous = self.target_first_sample
+            if previous is None or previous[0] is not current:
+                self.target_first_sample = current, now_ms
+            report = project_target_found(seen, observed_ms=now_ms, now_ms=now_ms)
+            return None if report is None else {**report, "first_seen_ms": self.target_first_sample[1]}
         previous = self.target_first_sample
         if previous is None or previous[0] is not current:
             self.target_first_sample = current, now_ms
@@ -938,6 +953,7 @@ class CollectorScenario:
         retask_enabled = getattr(self.motion_evidence, "retask_bounds", None) is not None
         scoped_retask = getattr(self.decision, "scoped_retask_task", None)
         detection_ready = any(f.kind == "target_found" for f in self.faults)
+        deferred = bool(scoped_retask is not None and getattr(self.decision, "retask_deferred", False))
         if retask_enabled:
             # Take the one synthetic camera sample at the serial boundary at the
             # end of the admitted FW leg, within the active fault window. Early/late
@@ -952,7 +968,23 @@ class CollectorScenario:
             detection_ready = (step_boundary and index == detect_index and vtol.get("vtol_state") == 4
                                and position is not None and math.dist(position[:2], edge) <= 28)
             detection_ready |= self._observed_detection_ms is not None
-        perception = self.transport.perception_report(now) if detection_ready else None
+            if deferred:
+                # Final FW leg, first tick: the finding is looked at from here on, not only at the boundary.
+                detection_ready |= (not step_boundary and index == detect_index - 1
+                                    and vtol.get("vtol_state") == 4)
+        pose = None
+        if deferred and detection_ready:
+            row = self._fresh_sample("GLOBAL_POSITION_INT", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
+                                     state=state, now_ns=now_ns)
+            attitude = samples.get("ATTITUDE") or {}
+            if (row is not None and all(type(row.get(k)) is int for k in ("lat", "lon", "alt"))
+                    and all(type(attitude.get(k)) in (int, float) for k in ("roll", "pitch", "yaw"))):
+                pose = ((row["lat"] / 1e7, row["lon"] / 1e7, row["alt"] / 1000.0),
+                        (attitude["roll"], attitude["pitch"], attitude["yaw"]))
+            else:
+                detection_ready = False
+        perception = (self.transport.perception_report(now, **({"pose": pose} if deferred else {}))
+                      if detection_ready else None)
         events = (self._new_events(samples, observations, wind, perception=perception)
                   if timeline is not None else [])
         if perception is not None and not self._target_event_active(timeline, boot_ms):
@@ -1085,6 +1117,17 @@ class CollectorScenario:
                         return proof
 
                     extra["visible_retask"] = visible_retask
+                    if deferred:
+                        def visible_forecast(admitted, request, reading, preview):
+                            from .x1_visible_retask import forecast_retask
+
+                            writer = self.decision.executor.mission.replace_remaining
+                            return forecast_retask(
+                                motion, admitted, request, reading, preview, task=scoped_retask,
+                                route_slot=self.retask, executor_supported=writer == self.retask.replace_remaining,
+                                lifecycle=lifecycle)
+
+                        extra["visible_forecast"] = visible_forecast
             cadence = {}
             if self.cadence_steps:
                 cadence = {

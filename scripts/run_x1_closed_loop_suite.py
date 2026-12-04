@@ -330,6 +330,8 @@ def run_worker(spec):
                 or args.get("fl17_cpu_decision")):
             raise ValueError("retask CPU decision budget requires the CPU evidence-follow-event-v2 wire-v2 case")
         common += ["--retask-cpu-decision"]
+        if args.get("retask_deferred"):
+            common += ["--retask-deferred"]
     if case.get("assumed_bounds") and not case["assumed"]:
         raise ValueError("custom ASSUMED_SIM bounds require an assumed SITL case")
     if case["assumed"]:
@@ -875,6 +877,8 @@ def parse_args(argv=None):
                         help="opt in to the bounded long-57 ASSUMED_SIM CPU decision budget")
     parser.add_argument("--retask-cpu-decision", action="store_true",
                         help="opt in to the bounded evidence-follow-event-v2 ASSUMED_SIM CPU decision budget")
+    parser.add_argument("--retask-deferred", action="store_true",
+                        help="SITL-only: open the retask ticket at the start of the last FW leg (needs --retask-cpu-decision)")
     parser.add_argument("--output", type=lambda path: Path(path).resolve())
     parser.add_argument("--plan-only", action="store_true", help="run the real planner and plan-only validation")
     parser.add_argument('--wire-v2', action='store_true',
@@ -917,6 +921,8 @@ def parse_args(argv=None):
         or len(selected) != 1 or selected[0].id != assumptions.RETASK_EVENT_CASE
     ):
         parser.error("--retask-cpu-decision requires --wire-v2, CPU and only the evidence-follow-event-v2 case")
+    if args.retask_deferred and not args.retask_cpu_decision:
+        parser.error("--retask-deferred requires --retask-cpu-decision")
     args.slots = tuple(args.slot or (7, 6, 5))
     if len(set(args.slots)) != len(args.slots):
         parser.error("--slot values must be unique")
