@@ -84,3 +84,11 @@ I1 默认关闭、字节不变（含 `ToolReply`/`_Ticket` 新字段 golden）�
 7. **forecast 实现**：不手写路径，构造**反事实帧**（`boundary=n+1`、`revision=1`、`retask_boundary=True`、`vtol_state=fw`、位置取终点并在位置误差半径内取沿/横向若干偏移取最大 j）走同一 `retask_sweep`/`_bound_path`；T0 的 shadow admission（`preview_visible_admission` → `source_proof` → `visible_retask(source_only)`）在 deferred 下跳过。性质测试：对随机偏移 `candidate.j ≤ forecast.j`；构造失败则不开 deferred 票据（恒 continue）。
 8. **边界 apply 前**确认 `envelope.veto` 用边界帧的 `remaining_energy_wh`/`remaining_time_s` 复核（b/h 为 T0 冻结值仅供模型/预言机）；补测航段内电池下降。
 9. 其余：`_boundary_waits` 在同一 index 会产生多个边界 tick，每 tick 再观测，测试覆盖；`EVENT_TTL_MS=15000` 对已冻结请求无影响，仅说明；行号修正：`record_proof` 内 `finding != scoped.reading`，`TARGET_FOUND_TTL` 在 `x1_scenario_observation.py:10`。
+
+## 13. v3.1 实现期修正（forecast 来源）
+
+实现时核实：§12.7 的“反事实帧走同一 `retask_sweep`/`_bound_path`”**不可行**。`_path_observation` 要求 `readback.point_ne_amsl == frame.position_ne_amsl`、`scope.position.fix_ne_m == frame.position_ne_amsl[:2]`、`frame_id == scope.frame.frame_id`（`x1_visible_paths.py:79-93, ticket_preview`），反事实位置需要伪造已验证的读回，不允许。改为：
+
+- forecast 的资源区间取自**已钉住的 `airborne_retask` 上界**（`x1-assumed-sim-bounds-*.json`：`fw_s/orbit_entry_s/transition_s/mc_s/landing_s` 与对应功率上限），区间下界取 0、上界取各相之和。它是 candidate 的上界**由构造成立**（candidate 的 sweep 受同一组 limits 约束），不依赖伪造读回。
+- 代价：上界松，预言机在电量紧时会弃权（保守，不会误放行）。边界 `candidate.j ≤ forecast.j` 与 `resources_reachable()` 照旧。
+- 性质测试改为：对现有 `boundary` 夹具的真实 candidate，`candidate.j[1] ≤ forecast.j[1]` 且 `candidate.j[3] ≤ forecast.j[3]`。
