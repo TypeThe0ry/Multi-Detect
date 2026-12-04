@@ -110,6 +110,10 @@ def summarize_receipts(trace, *, case_id, policy_enabled, events=None, event_err
                         and row.get('reason') == 'visible_v2_candidate_mismatch'
                         and not row.get('native_commands')):
                     counts['verified_abstentions'] += 1
+                elif _installed_retask(row):
+                    # The scoped retask gate is a separate admission path; verify_receipts has already
+                    # bound this receipt to its durable installed event row.
+                    counts['verified_retasks'] = counts.get('verified_retasks', 0) + 1
                 continue
             if evaluated is not True or _policy_key(audit) != ident:
                 raise ValueError('missing or mismatched mission-first audit')
@@ -174,7 +178,16 @@ def summarize_receipts(trace, *, case_id, policy_enabled, events=None, event_err
                        for key, group in sorted(groups.items())]}
 
 
+def _installed_retask(row):
+    admission = row.get('retask_admission')
+    return (row.get('action') == 'retask' and row.get('status') == 'installed'
+            and row.get('reason') == 'mission_plan_replaced' and isinstance(admission, dict)
+            and admission.get('key') == ['retask', row.get('event_id')])
+
+
 def _covered(stats):
+    if stats.get('verified_retasks', 0) > 0:
+        return True
     if 'verified_abstentions' in stats:
         return stats['tickets'] > 0 and stats['verified_abstentions'] == stats['tickets']
     return stats['evaluated'] > 0
