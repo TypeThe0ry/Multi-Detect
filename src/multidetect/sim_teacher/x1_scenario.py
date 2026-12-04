@@ -42,6 +42,9 @@ MECHANISM = {
 }
 
 
+HOME_RECORD_HEARTBEAT_MAX_AGE_MS = 1500
+
+
 def heartbeat_max_age_ms(motion, scoped_retask, step_boundary=False):
     """PX4 emits HEARTBEAT at 1 Hz, so a 500 ms bound drops the mode readback in about half of ticks.
 
@@ -613,13 +616,13 @@ class CollectorScenario:
         state = self.reader.latest_control_state()
         now = time.monotonic_ns()
 
-        def fresh(name):
-            return self._fresh_sample(
-                name, max_age_ms=MOTION_SAMPLE_MAX_AGE_MS, state=state, now_ns=now)
+        def fresh(name, max_age_ms=MOTION_SAMPLE_MAX_AGE_MS):
+            return self._fresh_sample(name, max_age_ms=max_age_ms, state=state, now_ns=now)
 
         row = fresh("GLOBAL_POSITION_INT")
         ext = fresh("EXTENDED_SYS_STATE") or {}
-        heartbeat = fresh("HEARTBEAT") or {}
+        # Post-landing record only; PX4 HEARTBEAT is 1 Hz so the 500 ms bound drops the mode read about half the time.
+        heartbeat = fresh("HEARTBEAT", HOME_RECORD_HEARTBEAT_MAX_AGE_MS) or {}
         point = self._motion_position(row)
         live = self.motion_evidence
         route = self.retask.installed_at(offer.boundary)

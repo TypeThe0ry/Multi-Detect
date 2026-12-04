@@ -15,6 +15,11 @@ MC_BATTERY_PROFILE_ID = "x1-mission-first-mc-battery-v1"
 FL17_CPU_DECISION_MS = 15_000
 # SITL-only: CPU llama needs up to three serial turns (two tool calls + final) for the target_found retask ticket.
 RETASK_CPU_DECISION_MS = 30_000
+# SITL-only: the world wind is verified zero, but the EKF wind estimate the corridor check compares against is
+# never exactly zero (about 0.2 m/s observed). The retask scope accepts estimates up to this value; it is only the
+# live-estimate conflict threshold and the wind_ok gate. Route formulas keep using the profile wind margin and the
+# live estimate plus wind sigma, so no formula number changes.
+RETASK_STILL_AIR_WIND_ESTIMATE_MPS = 0.5
 MC_LONG_RETURN_CASE = "mc-battery-drop-return-long-57"
 MC_LONG_RETURN_PROFILE = "x1-mission-first-mc-battery-return-long-v1"
 MC_SHORT_RETURN_CASE = "mc-battery-drop-return-short-57"
