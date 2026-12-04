@@ -78,6 +78,78 @@ RETASK_EVENT_SCHEDULE_SHA256 = "9b9d919b5a657f590ba0e3639f1ecf4e27f1355b78a3e9de
 RETASK_EVENT_BASE_SHA256 = "8b1ec127643396d9989993e184318129c766a061e94662bb0b1f4c7f47d89d41"
 RETASK_EVENT_MOTION_SHA256 = "b0269c0a6892d4a5c208b271e07b026df664f13aa3f38c9ebe48101e2a169b66"
 RETASK_EVENT_TEMPLATE_SHA256 = "1c25a9862ae72d9af9732618fc31d4a22e3d0cb55b1cecdc44628fb9c6c5fce9"
+RETASK_EVENT_BOUNDS = "configs/simulation/x1-assumed-sim-bounds-iowa-evidence-follow-event-v2.json"
+
+
+@dataclass(frozen=True)
+class RetaskEventPins:
+    schedule: str
+    bounds: str
+    schedule_sha256: str
+    motion_sha256: str
+    template_sha256: str
+
+
+# Motion pins are clearance_scope() over the original lowered launch graph and
+# the selected fault. The compiled base mission is shared by every variant.
+_RETASK_EVENT_VARIANT_SHA256 = {
+    "01": (
+        "3f76000f4abce7cc00b2a422460aec4ce2ddbdd722f8f19758031861ac6d9ab9",
+        "ff3627061adf637b3d1b6fae89076a29a749cd35e0ec4ace04bc3748cffa07e6",
+        "3ac3fad09b84913d40ace3ccf04394adef2b05e3d034025702167c80b7854d6e",
+    ),
+    "02": (
+        "2de11e5b554a463529cae9d57428cd080c6b2e736db9eab6de298221087d697b",
+        "5eeb90767fcb006d1dee541ef0463e52bbf717bb54747d933aa7abda3dffd5f2",
+        "c76f8468abce220b8a2fc94cb9d5a1392beea5cbe8e7258d4d22985d87b4b739",
+    ),
+    "03": (
+        "b24aaa697af75437f347b71f7ce586c5086c989322927ee6c5cac75b3124854d",
+        "c5b9faddfc784741ef3ad622b8208a87866ce83f7b1b3789e0bc7211c48c2917",
+        "af4c882eef67415b35c433e760265a23dd8749e871d8531f0dd8e1443ff7a85f",
+    ),
+    "04": (
+        "bdb00ac7a636d1dbe30a4a9339d8da58e0500f2c73113ed97baaa373142dc5d5",
+        "b682bd4a108d17fabf1412c9bd644b5f19a0fda9bf740a36a53c7c7cc733d806",
+        "b75c52431778ec5acfc17191fe5c3ff54d0371aec2dfc02c05779c47e29fe6b5",
+    ),
+    "05": (
+        "998fde0c2604c06db0a4795e159da722845ee86db25bea603a954f393fd3ec12",
+        "6884193af180cbc62264dcf5099eaad0ff8fc1d2db16394ba6d39c148b5f1aa2",
+        "0cead8069778042c9b9b16578e3112859f699db32cfe670f937f1663742627fb",
+    ),
+    "06": (
+        "67e0cc9945049de55d4a5c928c091f6391a8628b6a9ed82e305358af74480906",
+        "da308d0dc66e7406fc4ad14f022af24027791cba0f65863a6d450670639ecc7f",
+        "425af03d9ad45648b718b978d9c35e0351a50a2c61a39ceeb01b3c6496abd58b",
+    ),
+    "07": (
+        "4848d93d8aceba5be46d3176c2966572559cd762899555970094c5c775aa7997",
+        "961b7737ae5175532e27c173081e5e754f8dab3b1fcb230fd8b362e87fb38501",
+        "81a2dc688f0c34573fafff0e97b505b4c371e4a76ec923240e557da80b99bdfa",
+    ),
+    "08": (
+        "9d6550c992f418d18901618eac7b42640bcf5078efde9f4595ebc31405fa86fe",
+        "bb77c986d242020814043b8bd67223bfbaff5abcb62c89ed15ac1ffe2f0c27cd",
+        "ec8b71289a4a3d2ede444675ccfc7b5af2988beca8a663d0b86fc6f81e441587",
+    ),
+}
+RETASK_EVENT_VARIANTS = tuple(_RETASK_EVENT_VARIANT_SHA256)
+
+
+def retask_event_pins(variant=None):
+    if variant is None:
+        return RetaskEventPins(RETASK_EVENT_SCHEDULE, RETASK_EVENT_BOUNDS, RETASK_EVENT_SCHEDULE_SHA256,
+                               RETASK_EVENT_MOTION_SHA256, RETASK_EVENT_TEMPLATE_SHA256)
+    if variant not in _RETASK_EVENT_VARIANT_SHA256:
+        raise ValueError("unknown evidence-follow-event-v2 variant")
+    return RetaskEventPins(
+        RETASK_EVENT_SCHEDULE.removesuffix(".json") + f"-v{variant}.json",
+        RETASK_EVENT_BOUNDS.removesuffix(".json") + f"-v{variant}.json",
+        *_RETASK_EVENT_VARIANT_SHA256[variant],
+    )
+
+
 CORRIDOR_SCHEMA = "x1.corridor.v1"
 MISSION_FIRST_SCHEMA = "x1.mission-first.v1"
 MISSION_FIRST_PROFILE_ID = "x1-mission-first-continue-gaps-v1"
@@ -472,18 +544,19 @@ def generate_mission_first(*, mode, world, image, profile_path):
     return document
 
 
-def generate_retask_event(*, mode, world, image, profile_path):
+def generate_retask_event(*, mode, world, image, profile_path, retask_variant=None):
     """Separate C1 dogleg scope with one fault-only FW boundary offer."""
     document = generate_mission_first(mode=mode, world=world, image=image, profile_path=profile_path)
     from dataclasses import asdict
 
     from multidetect.sim_teacher.x1_scenario import load_schedule
 
-    schedule = Path(__file__).resolve().parents[1] / RETASK_EVENT_SCHEDULE
-    if hashlib.sha256(schedule.read_bytes()).hexdigest() != RETASK_EVENT_SCHEDULE_SHA256:
+    pins = retask_event_pins(retask_variant)
+    schedule = Path(__file__).resolve().parents[1] / pins.schedule
+    if hashlib.sha256(schedule.read_bytes()).hexdigest() != pins.schedule_sha256:
         raise ValueError("ASSUMED_SIM retask schedule SHA-256 mismatch")
     document["scope"]["base_mission_sha256"] = RETASK_EVENT_BASE_SHA256
-    document["scope"]["scenarios"] = {"target_found": RETASK_EVENT_MOTION_SHA256}
+    document["scope"]["scenarios"] = {"target_found": pins.motion_sha256}
     document["scope"]["retask_event_faults"] = [asdict(fault) for fault in load_schedule(schedule)]
     document["mission_first"]["profile_id"] = RETASK_EVENT_PROFILE_ID
     document["landing_pad"] = assumed(
@@ -646,6 +719,7 @@ def main():
                         choices=("iowa", "longrange", "corridor", "mission-first", "mission-first-mc-battery",
                                  RETASK_EVENT_PROFILE_ID,
                                  *(key for key in MC_BATTERY_SCOPES if key != MC_BATTERY_PROFILE_ID)))
+    parser.add_argument("--retask-variant", choices=RETASK_EVENT_VARIANTS, metavar="NN")
     parser.add_argument("--mc-phase-safety-factor", type=float)
     parser.add_argument("--electrical-counter-bounds", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
@@ -655,6 +729,11 @@ def main():
                  "mission-first": generate_mission_first, RETASK_EVENT_PROFILE_ID: generate_retask_event,
                  "mission-first-mc-battery": generate_mission_first_mc_battery}
         options = dict(mode=args.mode, world=args.world, image=args.image, profile_path=args.profile)
+        if args.retask_variant is not None:
+            if (args.variant != RETASK_EVENT_PROFILE_ID or args.electrical_counter_bounds
+                    or args.mc_phase_safety_factor is not None):
+                raise ValueError("--retask-variant requires the evidence-follow-event-v2 bounds generator")
+            options["retask_variant"] = args.retask_variant
         if args.electrical_counter_bounds:
             if args.mc_phase_safety_factor is not None:
                 raise ValueError("electrical counter companion requires the pinned phase settings")

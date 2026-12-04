@@ -13,7 +13,8 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from dataclasses import asdict, dataclass
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -94,7 +95,7 @@ CORRIDOR_DOGLEG_SENTENCE = (
 )
 
 
-RETASK_EVENT_BOUNDS = "configs/simulation/x1-assumed-sim-bounds-iowa-evidence-follow-event-v2.json"
+RETASK_EVENT_BOUNDS = assumptions.RETASK_EVENT_BOUNDS
 RETASK_EVENT_LAUNCH_PLAN = ROOT / "tests/fixtures/x1_evidence_follow_event_v2_launch_plan.json"
 
 
@@ -282,6 +283,13 @@ def run_worker(spec):
     mc_profile = assumptions.MC_BATTERY_CASE_PROFILES.get(case['id']) if wire_v2 else None
     mc_battery = mc_profile is not None
     retask_event = case["id"] == assumptions.RETASK_EVENT_CASE
+    retask_variant = args.get("retask_variant")
+    if retask_variant is not None and not retask_event:
+        raise ValueError("--retask-variant requires evidence-follow-event-v2")
+    if retask_event:
+        retask_pins = assumptions.retask_event_pins(retask_variant)
+        if (case.get("schedule"), case.get("assumed_bounds")) != (retask_pins.schedule, retask_pins.bounds):
+            raise ValueError("case inputs do not match the pinned retask variant")
     if case['id'] in WIRE_V2_EXPLICIT_CASES and not wire_v2:
         raise ValueError('SITL opt-in cases require --wire-v2')
     if case['id'] == lowpad.CASE_ID:
@@ -303,6 +311,8 @@ def run_worker(spec):
               "--decision-port", str(args["port"]), "--slot", str(spec["slot"]),
               "--decision-cadence-s", str(case["cadence_s"]), "--perception-tools",
               "--decision-tool-budget", str(case["tool_budget"]), "--generate-live-evidence"]
+    if retask_variant is not None:
+        common += ["--retask-variant", retask_variant]
     if wire_v2 and (case['id'] not in WIRE_V2_CASES or not args.get('mission_first')
                     or args.get('decision_session_wire_version') != 2):
         raise ValueError('wire v2 requires an eligible SITL case, mission-first and session wire version 2')
@@ -335,7 +345,7 @@ def run_worker(spec):
                 document = assumptions.generate_mission_first_mc_battery(**options, profile_id=profile)
             elif retask_event:
                 profile = assumptions.RETASK_EVENT_PROFILE_ID
-                document = assumptions.generate_retask_event(**options)
+                document = assumptions.generate_retask_event(**options, retask_variant=retask_variant)
             else:
                 profile = assumptions.MISSION_FIRST_PROFILE_ID
                 document = assumptions.generate_mission_first(**options)
@@ -365,7 +375,7 @@ def run_worker(spec):
     preflight = read_json(output / "preflight/result.json")
     if retask_event:
         scenario = preflight["contingency_scenario"]
-        if (scenario["motion_scope_sha256"] != assumptions.RETASK_EVENT_MOTION_SHA256
+        if (scenario["motion_scope_sha256"] != retask_pins.motion_sha256
                 or scenario["live_evidence"]["base_mission_sha256"] != assumptions.RETASK_EVENT_BASE_SHA256):
             raise ValueError(f"{demo.CORRIDOR_BINDING_ERROR} and pinned retask launch plan")
     elif case.get("assumed_bounds") == CORRIDOR_BOUNDS:
@@ -578,7 +588,8 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
     max_distance_m = None
     if case.id == assumptions.RETASK_EVENT_CASE:
         max_distance_m, _ = demo.verified_assumed_corridor(
-            ROOT / case.assumed_bounds, mission_first_profile=assumptions.RETASK_EVENT_PROFILE_ID)
+            ROOT / case.assumed_bounds, mission_first_profile=assumptions.RETASK_EVENT_PROFILE_ID,
+            retask_variant=getattr(args, "retask_variant", None))
     elif case.assumed_bounds == CORRIDOR_BOUNDS:
         max_distance_m, _ = demo.verified_assumed_corridor(ROOT / case.assumed_bounds)
     elif case.assumed_bounds:
@@ -837,6 +848,8 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list-cases", action="store_true", help="print the case matrix without starting processes")
     parser.add_argument("--case", action="append", default=[], help="select a named case (repeatable)")
+    parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
+                        help="select an opt-in fault schedule (01–08) for evidence-follow-event-v2")
     parser.add_argument("--mission-first", action="store_true",
                         help="use the mission-first SITL template on corridor-dogleg only")
     parser.add_argument("--checkpoint", type=lambda path: Path(path).resolve())
@@ -889,6 +902,11 @@ def parse_args(argv=None):
                                     include_opt_in=args.list_cases)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.retask_variant is not None:
+        if len(selected) != 1 or selected[0].id != assumptions.RETASK_EVENT_CASE:
+            parser.error("--retask-variant requires only --case evidence-follow-event-v2")
+        pins = assumptions.retask_event_pins(args.retask_variant)
+        selected = [replace(selected[0], schedule=pins.schedule, assumed_bounds=pins.bounds)]
     if args.fl17_cpu_decision and (
         not args.decision_wire_v2 or args.cuda_device is not None
         or len(selected) != 1 or selected[0].id not in MC_RETURN_57_CASES
@@ -1012,10 +1030,11 @@ def main(argv=None):
     error = None
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        with Server(args, args.output) as server:
+        recorded_plan_only = args.plan_only and args.retask_variant is not None
+        with (nullcontext() if recorded_plan_only else Server(args, args.output)) as server:
             for case in selected:
                 record, harvest_rows = run_case(case, args, args.output, env,
-                                                server_alive=lambda: server.process.poll() is None)
+                                                server_alive=lambda: server is None or server.process.poll() is None)
                 records.append(record)
                 failures.extend(harvest_rows)
     except KeyboardInterrupt:

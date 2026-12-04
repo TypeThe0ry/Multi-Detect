@@ -415,9 +415,11 @@ def verified_assumed_radius(path):
 CORRIDOR_BINDING_ERROR = "ASSUMED_SIM requires the exact Iowa corridor bounds template"
 MC_BATTERY_BINDING_ERROR = "ASSUMED_SIM requires the exact Iowa mission-first MC battery scope"
 MISSION_FIRST_FLAG = "--mission-first-profile"
-def _corridor_template(raw, data, *, mode, world, image, mission_first_profile):
+def _corridor_template(raw, data, *, mode, world, image, mission_first_profile, retask_variant=None):
     enabled = mission_first_profile is not None
     retask_event = mission_first_profile == assumptions.RETASK_EVENT_PROFILE_ID
+    if retask_variant is not None and not retask_event:
+        raise ValueError("--retask-variant requires the evidence-follow-event-v2 profile")
     if enabled != ("mission_first" in raw) or (
         enabled and mission_first_profile not in (assumptions.MISSION_FIRST_PROFILE_ID,
                                                   assumptions.RETASK_EVENT_PROFILE_ID)
@@ -429,10 +431,13 @@ def _corridor_template(raw, data, *, mode, world, image, mission_first_profile):
         raise ValueError(CORRIDOR_BINDING_ERROR)
     if enabled:
         assumptions.mission_first_policy_section(raw, profile_id=mission_first_profile)
-        generator = assumptions.generate_retask_event if retask_event else assumptions.generate_mission_first
-        digest = (assumptions.RETASK_EVENT_TEMPLATE_SHA256 if retask_event
-                  else assumptions.MISSION_FIRST_TEMPLATE_SHA256)
-        expected = generator(mode=mode, world=world, image=image, profile_path=PROFILE)
+        options = dict(mode=mode, world=world, image=image, profile_path=PROFILE)
+        if retask_event:
+            digest = assumptions.retask_event_pins(retask_variant).template_sha256
+            expected = assumptions.generate_retask_event(**options, retask_variant=retask_variant)
+        else:
+            digest = assumptions.MISSION_FIRST_TEMPLATE_SHA256
+            expected = assumptions.generate_mission_first(**options)
         if set(raw) != set(expected) or hashlib.sha256(data).hexdigest() != digest:
             raise ValueError("ASSUMED_SIM mission-first full template SHA-256 mismatch")
     else:
@@ -443,14 +448,14 @@ def _corridor_template(raw, data, *, mode, world, image, mission_first_profile):
     return radius, bounds
 
 
-def verified_assumed_corridor(path, *, mission_first_profile=None):
+def verified_assumed_corridor(path, *, mission_first_profile=None, retask_variant=None):
     """Preflight the exact corridor template; never issue a policy here."""
     data = path.read_bytes()
     raw = strict_json_loads(data, name=str(path))
     if not isinstance(raw, dict):
         raise ValueError(f"expected a JSON object: {path}")
     return _corridor_template(raw, data, mode="sim", world=assumptions.WORLD, image=IMAGE,
-                              mission_first_profile=mission_first_profile)
+                              mission_first_profile=mission_first_profile, retask_variant=retask_variant)
 
 
 def _mc_battery_template(raw, data, *, mode, world, image, mission_first_profile):
@@ -557,12 +562,13 @@ def verify_retask_home_survey(terrain, home, template, survey):
     return low, high, clearance
 
 
-def matches_assumed_retask_event(*, faults, scope, base_digest, schedule_path):
+def matches_assumed_retask_event(*, faults, scope, base_digest, schedule_path, retask_variant=None):
+    pins = assumptions.retask_event_pins(retask_variant)
     return (tuple(fault.kind for fault in faults) == ("target_found",)
-            and scope == assumptions.RETASK_EVENT_MOTION_SHA256
+            and scope == pins.motion_sha256
             and base_digest == assumptions.RETASK_EVENT_BASE_SHA256
             and schedule_path is not None
-            and schedule_sha256(schedule_path) == assumptions.RETASK_EVENT_SCHEDULE_SHA256)
+            and schedule_sha256(schedule_path) == pins.schedule_sha256)
 
 
 def matches_assumed_mc_battery_plan(*, scope, base_digest, mission_first_profile=MC_BATTERY_PROFILE_ID):
@@ -573,7 +579,7 @@ def matches_assumed_mc_battery_plan(*, scope, base_digest, mission_first_profile
 def load_assumed_sim(
     path, *, package, site, collector_plan, faults, site_bounds, scope, base_digest,
     mission_first_profile=None, allow_assumed_sim=False, site_bounds_path=None,
-    plan=None, steps=None, schedule_path=None,
+    plan=None, steps=None, schedule_path=None, retask_variant=None,
 ):
     """Authorize the generated template only against a verified SITL run and its site inventory."""
     data = path.read_bytes()
@@ -583,6 +589,8 @@ def load_assumed_sim(
     enabled = mission_first_profile is not None
     mc_battery = mission_first_profile in MC_BATTERY_FAULT_PCT
     retask_event = mission_first_profile == assumptions.RETASK_EVENT_PROFILE_ID
+    if retask_variant is not None and not retask_event:
+        raise ValueError("--retask-variant requires the evidence-follow-event-v2 profile")
     if enabled != ("mission_first" in raw):
         raise ValueError("ASSUMED_SIM mission-first requires its named profile and exact template")
     corridor = "assumed_sim_corridor" in raw
@@ -596,7 +604,7 @@ def load_assumed_sim(
     elif corridor:
         envelope, bounds = _corridor_template(
             raw, data, mode=package.mode, world=site.scenario_id, image=collector_plan.image,
-            mission_first_profile=mission_first_profile,
+            mission_first_profile=mission_first_profile, retask_variant=retask_variant,
         )
     else:
         generate = assumptions.generate_long_range if long_range else assumptions.generate
@@ -610,6 +618,7 @@ def load_assumed_sim(
     elif retask_event:
         binding_matches = matches_assumed_retask_event(
             faults=faults, scope=scope, base_digest=base_digest, schedule_path=schedule_path,
+            retask_variant=retask_variant,
         )
     elif corridor:
         binding_matches = matches_assumed_corridor_plan(fault=fault, scope=scope, base_digest=base_digest)
@@ -1416,6 +1425,7 @@ def run(args, *, post, launch=fly):
         assumed_path = getattr(args, "assumed_sim_bounds", None)
         fw_rtl_path = getattr(args, "fw_rtl_host_manifest", None)
         mission_first_profile = getattr(args, "mission_first_profile", None)
+        retask_variant = getattr(args, "retask_variant", None)
         mc_battery = mission_first_profile in MC_BATTERY_FAULT_PCT
         retask_event = mission_first_profile == assumptions.RETASK_EVENT_PROFILE_ID
         if mission_first_profile is not None and (assumed_path is None or fw_rtl_path is not None):
@@ -1448,7 +1458,7 @@ def run(args, *, post, launch=fly):
                 )
             elif "assumed_sim_corridor" in read_object(assumed_path):
                 envelope_max_distance, bounds = verified_assumed_corridor(
-                    assumed_path, mission_first_profile=mission_first_profile,
+                    assumed_path, mission_first_profile=mission_first_profile, retask_variant=retask_variant,
                 )
                 corridor_options = {"assumed_sim_corridor": bounds}
             else:
@@ -1456,6 +1466,7 @@ def run(args, *, post, launch=fly):
                     raise ValueError(CORRIDOR_BINDING_ERROR)
                 envelope_max_distance = verified_assumed_radius(assumed_path)
         if retask_event:
+            retask_pins = assumptions.retask_event_pins(retask_variant)
             if (not generate_evidence or cadence_s or plugin is not None
                     or not getattr(args, "decision_wire_v2", False)
                     or getattr(args, "decision_session_wire_version", 1) != 2
@@ -1464,13 +1475,15 @@ def run(args, *, post, launch=fly):
                     or getattr(args, "decision_tool_budget", None) != 2
                     or getattr(args, "decision_sentence", None) != AUTHORIZED_TASK
                     or tuple(f.kind for f in faults) != ("target_found",)
-                    or record["contingency_scenario"]["sha256"] != assumptions.RETASK_EVENT_SCHEDULE_SHA256
+                    or record["contingency_scenario"]["sha256"] != retask_pins.schedule_sha256
                     or schedule_sha256(args.mission_package) != assumptions.RETASK_EVENT_PACKAGE_SHA256):
                 raise ValueError(CORRIDOR_BINDING_ERROR + ": retask v2 task, package or schedule mismatch")
             record["contingency_scenario"].update(
                 basis="ASSUMED_SIM", mission_first_profile=mission_first_profile,
                 finding_source="fault_injection",
             )
+            if retask_variant is not None:
+                record["contingency_scenario"]["retask_variant"] = retask_variant
         if assumed_path is not None and not args.plan_only and (
                 not generate_evidence or not getattr(args, "live_evidence_bounds", None)):
             raise ValueError("ASSUMED_SIM requires generation and verified site bounds")
@@ -1535,6 +1548,7 @@ def run(args, *, post, launch=fly):
             if not matches_assumed_retask_event(
                 faults=faults, scope=record["contingency_scenario"]["motion_scope_sha256"],
                 base_digest=compiled_mission_digest(package, plan), schedule_path=scenario_path,
+                retask_variant=retask_variant,
             ):
                 raise ValueError(CORRIDOR_BINDING_ERROR + ": compiled retask dogleg mismatch")
         elif mission_first_profile is not None and (
@@ -1563,7 +1577,7 @@ def run(args, *, post, launch=fly):
                     site_bounds=bounds, scope=record["contingency_scenario"]["motion_scope_sha256"],
                     base_digest=base_digest, mission_first_profile=mission_first_profile,
                     allow_assumed_sim=True, site_bounds_path=bounds_path, plan=plan, steps=steps,
-                    schedule_path=scenario_path,
+                    schedule_path=scenario_path, retask_variant=retask_variant,
                 )
                 if fw_rtl_path is not None and mission.get("corridor_lowering") is not None:
                     try:
@@ -1740,7 +1754,11 @@ def main(argv=None, *, shared_post=None):
     parser.add_argument("--target-cadence-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--nominal-mc", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--plan-only", "--dry-run", action="store_true")
+    parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
+                        help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.retask_variant is not None and args.mission_first_profile != assumptions.RETASK_EVENT_PROFILE_ID:
+        parser.error("--retask-variant requires the evidence-follow-event-v2 profile")
     if not math.isfinite(args.decision_cadence_s) or args.decision_cadence_s < 0:
         parser.error("--decision-cadence-s must be finite and nonnegative")
     if args.decision_port is None and args.recorded_retask is None:
