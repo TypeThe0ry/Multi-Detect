@@ -29,3 +29,7 @@ def test_retask_still_air_wind_estimate_bound_is_small_and_below_profile_margin(
     from multidetect.autonomy.x1_sitl_policy import RETASK_STILL_AIR_WIND_ESTIMATE_MPS
 
     assert 0.2 < RETASK_STILL_AIR_WIND_ESTIMATE_MPS <= 0.5
+def test_home_record_heartbeat_bound_covers_one_hz_heartbeat():
+    from multidetect.sim_teacher.x1_scenario import HOME_RECORD_HEARTBEAT_MAX_AGE_MS
+
+    assert 1000 < HOME_RECORD_HEARTBEAT_MAX_AGE_MS <= 1500
