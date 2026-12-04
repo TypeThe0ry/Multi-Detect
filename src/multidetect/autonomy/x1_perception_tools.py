@@ -633,16 +633,17 @@ class ToolRunner:
     def backend_busy(self):
         return self._backend.busy
 
-    def run_window(self, request: dict, backend: Callable, deadline: int, *, cancelled=None) -> ToolReply:
+    def run_window(self, request: dict, backend: Callable, deadline: int, *, cancelled=None,
+                   deferred=False) -> ToolReply:
         """Return the final action and its validity bounds to the collector."""
         if not self._window.acquire(blocking=False):
             raise ToolProtocolError("window_busy")
         try:
-            return self._run(request, backend, deadline, cancelled)
+            return self._run(request, backend, deadline, cancelled, deferred)
         finally:
             self._window.release()
 
-    def _run(self, request, backend, deadline, cancelled):
+    def _run(self, request, backend, deadline, cancelled, deferred=False):
         def require_active():
             if cancelled is not None and cancelled.is_set():
                 raise ToolProtocolError("window_cancelled")
@@ -667,6 +668,12 @@ class ToolRunner:
             now = self._clock()
             if now >= deadline:
                 raise ToolProtocolError("window_timeout")
+            if deferred and results:
+                # A slow model resends earlier tool results many seconds later. The injected stationary target
+                # is looked at again (same identity, angles for the current pose, source=fault) instead of
+                # letting a 1 s age turn the earlier look/target_status into ok=false.
+                results = [self._read_tool(row.tool, deadline, state) if row.source == "fault" else row
+                           for row in results]
             index = len(results)
             message = strict_json_loads(frozen)
             message["perception"] = {
@@ -709,7 +716,7 @@ class ToolRunner:
                 ):
                     raise ToolProtocolError("invalid_final_identity")
                 try:
-                    decode_decision(wire, capabilities=capabilities)
+                    decided = decode_decision(wire, capabilities=capabilities)
                 except (ValueError, RecursionError) as exc:
                     raise ToolProtocolError("invalid_final_action") from exc
                 # A final reply that relied on a result which expired mid-inference
@@ -720,6 +727,11 @@ class ToolRunner:
                      if was_ok),
                     default=None,
                 )
+                if deferred and decided.action == "retask":
+                    # Deferred tickets (SITL-only): a slow model's retask reply is not authority. The serial
+                    # boundary re-proves it from a fresh re-observation, so the 1 s tool-result life ends at
+                    # the moment the results were shown to the model. Every other action keeps the check.
+                    valid_through = None
                 final = ToolReply(raw, deadline, valid_through, injected,
                                   message if request.get('wire_v') == 2 else None)
                 final.check_fresh(self._clock())
