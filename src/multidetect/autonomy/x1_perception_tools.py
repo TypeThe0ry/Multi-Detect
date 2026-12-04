@@ -173,6 +173,13 @@ class InjectedTargetReading:
     elevation_deg: float
     position_wgs84_amsl: tuple[float, float, float]
     error_bound_m: float
+    # Deferred retask tickets only: when the stationary injected target was first seen. captured_ms is then the
+    # latest re-observation of the same target. None keeps the original single-sample meaning.
+    first_seen_ms: int | None = None
+
+    def identity(self):
+        """What the measurement says about the target, without when or from where it was looked at."""
+        return (self.track_id, self.label, tuple(self.position_wgs84_amsl), self.error_bound_m)
 
     def data(self, tool):
         stamp = _stamp(self.captured_ms)

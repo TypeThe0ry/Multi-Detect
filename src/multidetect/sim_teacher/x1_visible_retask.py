@@ -30,13 +30,15 @@ from multidetect.autonomy.x1_retask_menu import (
     recipe,
 )
 from multidetect.autonomy.x1_sitl_policy import (
-    RETASK_APPLY_MAX_AGE_MS, RETASK_DISPATCH_MAX_AGE_MS, RETASK_EVENT_PROFILE_ID, matches_package,
+    RETASK_APPLY_MAX_AGE_MS, RETASK_CPU_DECISION_MS, RETASK_DISPATCH_MAX_AGE_MS, RETASK_EVENT_PROFILE_ID,
+    matches_package,
 )
 from multidetect.autonomy.x1_visible_calibration import FrameStamp
 from multidetect.autonomy.x1_visible_recovery import JMask, PathPreview, PrimitivePreview
 
 from .x1_live_clearance import _replace_proof
 from .x1_native_handoff import px4_mode
+from .x1_scenario_observation import same_finding
 from .x1_visible_paths import _bound_path, _path_observation, _survey_matches, ticket_preview
 
 PRODUCER_ID = "x1-visible-c1-pr2d/v1"
@@ -76,6 +78,17 @@ def _segment_distance(point, a, b):
     return dist(point, tuple(x + f * d for x, d in zip(a, delta, strict=True)))
 
 
+def _tool_identity(tool, data):
+    if not isinstance(data, dict):
+        return None
+    if tool == "look":
+        rows = data.get("detections")
+        return (data.get("track_id"), tuple(row.get("class") for row in rows)
+                if isinstance(rows, list) else None)
+    return (data.get("track_id"), data.get("visible"), tuple(data.get("position_wgs84_amsl") or ()),
+            data.get("error_bound_m"))
+
+
 def _same_ticket_finding(live, frame, request, reading):
     if (
         type(reading) is not InjectedTargetReading
@@ -98,10 +111,12 @@ def _same_ticket_finding(live, frame, request, reading):
             e["id"] == event_id
             and e["type"] == "target_found"
             and e["source"] == "fault"
-            and e["t_ms"] == reading.captured_ms
+            and e["t_ms"] == (reading.captured_ms if reading.first_seen_ms is None else reading.first_seen_ms)
             for e in state["events"]
         )
         or not 0 <= frame.t_ms - reading.captured_ms <= RETASK_APPLY_MAX_AGE_MS
+        or (reading.first_seen_ms is not None
+            and not 0 <= frame.t_ms - reading.first_seen_ms <= RETASK_CPU_DECISION_MS)
         or frame.retask_finding_error_m != reading.error_bound_m
         or not 0 < reading.error_bound_m <= live.retask_bounds["finding_error_m"]
     ):
@@ -153,7 +168,20 @@ class RetaskPreview:
     def matches_plan(self, plan):
         return plan is not None and _normalized_digest(plan) == self.plan_sha256
 
-    def tools_match(self, tool_rows):
+    def tools_match(self, tool_rows, reading=None):
+        # Deferred tickets: the model looked at the stationary target from other poses than the boundary one,
+        # so only the identity fields must agree, never the body-frame angles or the look time.
+        if reading is not None:
+            return all(
+                any(
+                    row.get("tool") == name
+                    and row.get("source") == "fault"
+                    and row.get("ok") is True
+                    and _tool_identity(name, row.get("data")) == _tool_identity(name, reading.data(name))
+                    for row in tool_rows
+                )
+                for name in ("look", "target_status")
+            )
         return all(
             any(
                 row.get("tool") == name
@@ -327,7 +355,7 @@ def preview_retask(
         if offered is not None and (
             offered.key != key
             or offered.boundary != index
-            or offered.reading != reading
+            or not same_finding(offered.reading, reading)
             or offered.previous_suffix_sha256 != paths.installed_suffix_sha256
             or not _same_generations(offered.frame_stamp, stamp)
         ):

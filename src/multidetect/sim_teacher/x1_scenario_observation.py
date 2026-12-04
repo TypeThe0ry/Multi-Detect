@@ -100,3 +100,12 @@ def injected_target_reading(report: Mapping | None) -> InjectedTargetReading | N
                                  detection["bearing_deg"], detection["elevation_deg"],
                                  tuple(position[k] for k in ("lat_deg", "lon_deg", "alt_amsl_m")),
                                  position["error_bound_m"])
+
+
+def same_finding(a, b):
+    """Single-sample readings compare whole; deferred readings (first_seen_ms set) compare identity only."""
+    if a is None or b is None:
+        return a is b
+    if a.first_seen_ms is None and b.first_seen_ms is None:
+        return a == b
+    return a.first_seen_ms == b.first_seen_ms and a.identity() == b.identity()

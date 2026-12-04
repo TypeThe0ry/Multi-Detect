@@ -31,7 +31,7 @@ from multidetect.autonomy.x1_perception_tools import TOOL_SCHEMA, ToolProtocolEr
 from multidetect.autonomy.x1_request_wire import V2_LEGEND, VisibleTicketFacts, render_x1_request
 from multidetect.autonomy.x1_visible_recovery import JMask
 
-from .x1_scenario_observation import injected_target_reading
+from .x1_scenario_observation import injected_target_reading, same_finding
 
 QUIET_CADENCE_FLIGHT_STATE_REASONS = frozenset({
     "px4_owns_or_flight_state_unknown",
@@ -365,7 +365,8 @@ class DecisionTick:
                 if retask and step_boundary is False and (cadence_active if cadence else event_current):
                     return
                 current_id = request["event_id"] if cadence else event_id if event_current else 0
-                finding = (offered_detection if offered_detection == injected_target_reading(perception) else None)
+                finding = (offered_detection if same_finding(offered_detection, injected_target_reading(perception))
+                           else None)
                 reply_now = self.now_ms() if self.executor.visible_wire_enabled else now
                 self._apply_reply(request, offered, replace(frame, event_id=current_id), reply_now,
                                   finding=finding, visible_retask=visible_retask)
@@ -665,7 +666,8 @@ class DecisionTick:
                 if not scoped.matches_plan(decision.plan):
                     raise X1PlanError(
                         "retask_candidate_plan_mismatch", "plan differs from the bound recipe")
-                if not scoped.tools_match(injected_results) or finding != scoped.reading:
+                if (not scoped.tools_match(injected_results, finding if finding is not None and finding.first_seen_ms is not None else None)
+                        or not same_finding(finding, scoped.reading)):
                     raise X1PlanError(
                         "retask_candidate_tools_mismatch", "both same-ticket fault readings required")
                 if not scoped.resources_reachable():
