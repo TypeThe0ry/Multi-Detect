@@ -15,8 +15,8 @@ MC_BATTERY_PROFILE_ID = "x1-mission-first-mc-battery-v1"
 FL17_CPU_DECISION_MS = 15_000
 # SITL-only: CPU llama needs up to three serial turns (two tool calls + final) for the target_found retask ticket.
 RETASK_CPU_DECISION_MS = 30_000
-# SITL-only: a deferred retask ticket stays open from its opening tick to the retask boundary (up to ~46 s of flight).
-RETASK_DEFERRED_DECISION_MS = 60_000
+# SITL-only: a deferred retask ticket stays open from its opening tick to the retask boundary (up to ~65 s of flight).
+RETASK_DEFERRED_DECISION_MS = 90_000
 # Age of the scoped retask finding reading when the offer is applied (install).
 RETASK_APPLY_MAX_AGE_MS = 500
 # SITL-only: age of the same reading at first dispatch. It spans the install (<= RETASK_APPLY_MAX_AGE_MS) plus the
