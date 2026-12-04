@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
-from math import dist, isfinite
+from math import ceil, dist, isfinite
 
 from multidetect.autonomy.mission_plan import validate_mission_plan
 from multidetect.autonomy.serialization import canonical_sha256
@@ -384,12 +384,7 @@ def preview_retask(
             or constants.max_ground_speed_mps > live.retask_bounds["max_ground_speed_mps"]
         ):
             return None
-        limits = {
-            **live.retask_bounds,
-            "transition_s": constants.transition_max_s,
-            "mc_s": max(live.retask_bounds["mc_s"], 18 + live.corridor.runout_m / speed_floor),
-            "landing_s": constants.land_now_max_s,
-        }
+        limits = retask_limits(live, constants)
         compiled = live.retask_sweep(
             d,
             use_frame,
@@ -455,6 +450,108 @@ def preview_retask(
         )
     except (TypeError, ValueError, OSError, RuntimeError):
         return None
+
+
+def retask_limits(live, constants):
+    """The C1 transition/runout bounds, not the evidence-follow 12 s / 90 s values."""
+    return {
+        **live.retask_bounds,
+        "transition_s": constants.transition_max_s,
+        "mc_s": max(live.retask_bounds["mc_s"], 18 + live.corridor.runout_m / constants.continue_route.min_ground_speed_mps),
+        "landing_s": constants.land_now_max_s,
+    }
+
+
+FORECAST_PHASES = ("fw_s", "orbit_entry_s", "transition_s", "mc_s", "landing_s")
+
+
+def forecast_retask(live, frame, request, reading, preview, *, task, route_slot, executor_supported, lifecycle):
+    """Deferred tickets (SITL-only): the retask offer as it can be predicted from the final FW leg's start.
+
+    A prediction, never an authorization. Its resource intervals are upper bounds built from the pinned
+    airborne_retask limits, the recipe's own dwell and the airframe's per-phase maximum power. Clearance bits
+    are asserted as predicted only; the boundary candidate must prove every one of them itself, and may not
+    exceed this forecast's Wh/s upper bounds. The offer carries no steps, sweep or anchors and can never be
+    installed.
+    """
+    package = live.builder.package
+    cap = live._visible_capability
+    index = frame.active_motion_index
+    captured = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
+    if (
+        task != AUTHORIZED_TASK
+        or not executor_supported
+        or captured is None
+        or preview is None
+        or preview.installed_suffix_sha256 is None
+        or not live.mission_first_enabled
+        or live.visible_provider is None
+        or not matches_package(cap, package)
+        or live.corridor is None
+        or live.retask_bounds is None
+        or live.pad is None
+        or package.document["oversight_steps"]
+        or lifecycle is not None
+        or type(index) is not int
+        or index != len(live.corridor.legs)
+        or route_slot.end is not None
+        or frame.revision != 1
+        or frame.retask_boundary is True
+        or frame.vtol_state != "fw"
+        or "retask" not in request["actions"]
+        or reading.first_seen_ms is None
+    ):
+        return None
+    try:
+        constants = captured.constants
+        if (
+            not constants.continue_route.min_ground_speed_mps
+            or constants.transition_max_s is None
+            or constants.land_now_max_s is None
+            or constants.max_ground_speed_mps > live.retask_bounds["max_ground_speed_mps"]
+        ):
+            return None
+        limits = retask_limits(live, constants)
+        candidate_id = SURVEY_RECIPE_ID if cap.profile_id == RETASK_EVENT_PROFILE_ID else RECIPE_ID
+        public_plan = recipe(candidate_id)
+        dwell = sum(step["params"].get("duration_s", 0) for step in public_plan["steps"])
+        seconds = sum(limits[name] for name in FORECAST_PHASES) + dwell
+        e = live.builder.profile.endurance
+        # A bound, not an estimate: every second at the airframe's highest power. Looser than the real
+        # candidate by design; the boundary candidate must still come in under it.
+        top_w = max(e.hover_power_w, e.cruise_power_w, e.loiter_power_w, e.climb_power_w, e.descent_power_w)
+        # Visible intervals are quantized outward (0.1 Wh, whole seconds).
+        wh_hi = ceil(10 * (top_w * seconds / 3600 + e.transition_energy_wh)) / 10
+        seconds = ceil(seconds)
+        plan = validate_mission_plan(public_plan, capabilities=frozenset(package.document["capabilities"]))
+        path = PathPreview(
+            "retask", (0.0, wh_hi, 0, seconds, int(CLEAR)), (), (),
+            PrimitivePreview("deferred retask forecast", "AUTO.LAND", live.pad.point, ()),
+        )
+        return RetaskPreview(
+            _key(request), captured.capture.scope.frame, preview.installed_suffix_sha256, index + 1, reading,
+            _normalized_digest(plan), "", (), live.pad.point, path, None, tuple(sorted(limits.items())), (),
+            constants.battery_capacity_wh, captured.battery_proof.b, preview.clock.h, candidate_id,
+        )
+    except (TypeError, ValueError, OSError, RuntimeError, KeyError):
+        return None
+
+
+def candidate_within_forecast(candidate, forecast):
+    """Boundary candidate vs forecast: same ticket, plan and finding; resources never above the forecast."""
+    return (
+        candidate is not None and forecast is not None
+        and candidate.key[:4] == forecast.key[:4]
+        and candidate.plan_sha256 == forecast.plan_sha256
+        and candidate.candidate_id == forecast.candidate_id
+        and same_finding(candidate.reading, forecast.reading)
+        and candidate.boundary == forecast.boundary
+        and candidate.path.j[-1] & CLEAR == CLEAR
+        and candidate.path.j[1] <= forecast.path.j[1]
+        and candidate.path.j[3] <= forecast.path.j[3]
+        and candidate.b == forecast.b
+        and candidate.h == forecast.h
+    )
 
 
 def reprove_scoped_dispatch(live, decision, frame, offer, steps, *, custom_mode):
