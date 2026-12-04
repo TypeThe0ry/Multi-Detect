@@ -9839,7 +9839,8 @@ def run_episode(
                             f"{json.dumps(failure, sort_keys=True)}"
                         )
                 result = result_box[0]
-                if x1_scenario is not None and motion is not None and result.status == "success":
+                if (x1_scenario is not None and motion is not None and result.status == "success"
+                        and result.ack.get("motion_wait", {}).get("waited") in {"arrived", "transitioned"}):
                     x1_scenario.retask.note_fw_step_done(index, motion)
                 if (installed_mc is not None and installed_mc.is_set() and index == 0
                         and result.status == "success" and result.ack.get("motion_wait", {}).get("waited") == "settled"):

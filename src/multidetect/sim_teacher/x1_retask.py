@@ -138,7 +138,6 @@ class AirborneRouteSlot:
             "confirmed_step_index": index + 1,
             "confirmed_terminal_step_id": suffix[-1].source_step_id,
             "confirmed_terminal_primitive": suffix[-1].primitive,
-            "revision": route.revision,
         }
 
     def fw_cursor_status(self):
