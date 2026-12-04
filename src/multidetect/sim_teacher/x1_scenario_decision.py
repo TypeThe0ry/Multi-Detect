@@ -250,6 +250,14 @@ class DecisionTick:
         )
         if self.executor.visible_wire_enabled and self.native is not None:
             self.native.audit_wire_v2 = True
+        if self.executor.visible_wire_enabled:
+            # The pinned tokenizer is loaded lazily; warm it now so the first event ticket does not pay ~0.6 s.
+            try:
+                from multidetect.autonomy.x1_request_wire import _pinned_tokenizer
+
+                _pinned_tokenizer()
+            except Exception:  # noqa: BLE001 - warm-up only; the render path reports the real error
+                pass
         self.mission_id = package.mission_id
         self.revision = revision
         self.backend, self.record, self.now_ms = backend, record, now_ms
