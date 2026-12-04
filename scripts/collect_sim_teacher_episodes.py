@@ -998,9 +998,9 @@ class CollectionPlan:
         ):
             raise ValueError("gimbal_host_pose_20ms requires X1 host-mode stabilization in a launched container")
         if (type(self.gimbal_host_preview_s) not in (int, float) or not 0.0 <= self.gimbal_host_preview_s <= 0.5
-                or self.gimbal_host_preview_s > 0 and (self.gimbal_bridge_stabilize or self.gimbal_mode is None
+                or self.gimbal_host_preview_s > 0 and (self.gimbal_bridge_stabilize or self.gimbal_mode != "lock"
                                                         or self.airframe != "delta_tailsitter_gimbal_cam")):
-            raise ValueError("gimbal_host_preview_s must be in [0, 0.5] and needs X1 host-mode stabilization")
+            raise ValueError("gimbal_host_preview_s must be in [0, 0.5] and needs X1 host-mode lock stabilization")
         if any(not isinstance(target, WorldTarget) for target in self.track_targets):
             raise ValueError("track_targets must contain WorldTarget values")
         if self.gimbal_eval_track_step is not None and (

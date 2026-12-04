@@ -520,6 +520,11 @@ class HorizonStabilizer:
         if (valid and body_rotation_for_solve is None and self.host_preview_s > 0 and body_rates_rad_s is not None
                 and len(body_rates_rad_s) == 3 and all(math.isfinite(v) for v in body_rates_rad_s)):
             solve_rotation = preview_body_rotation(body_rotation, tuple(body_rates_rad_s), self.host_preview_s)
+            if self.mode == "lock" and self.yaw_mode == "follow":
+                # The follow heading must be the previewed one too, or the yaw joint holds the stale heading.
+                ahead = earth_angles_deg(solve_rotation)
+                if abs(math.cos(math.radians(ahead["pitch"]))) >= 1e-3:
+                    desired = self.desired_rotation(body_deg, heading=ahead["yaw"])
         if not valid:
             reasons.append("attitude_stale_or_invalid_hold_last")
         elif self.mode == "track":
