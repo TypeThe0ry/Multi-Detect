@@ -378,6 +378,8 @@ def _attitude_quaternion(angles):
 
 class HorizonStabilizer:
     source = "host"
+    # Feed-forward preview (s) for the host horizon solve; 0 keeps the solve on the measured attitude.
+    host_preview_s = 0.0
 
     def __init__(
         self,
@@ -469,7 +471,7 @@ class HorizonStabilizer:
         self.track_targets = (target,)
 
     def update(self, body_deg, *, now_s, attitude_time_s, position=None,
-               track_direction_ned=None, target_ref=None, body_rotation_for_solve=None):
+               track_direction_ned=None, target_ref=None, body_rotation_for_solve=None, body_rates_rad_s=None):
         reasons = []
         valid = (
             body_deg is not None
@@ -515,6 +517,9 @@ class HorizonStabilizer:
         bounded_horizon_target = False
         body_rotation = rotation_deg(body_deg) if valid else None
         solve_rotation = body_rotation_for_solve if body_rotation_for_solve is not None else body_rotation
+        if (valid and body_rotation_for_solve is None and self.host_preview_s > 0 and body_rates_rad_s is not None
+                and len(body_rates_rad_s) == 3 and all(math.isfinite(v) for v in body_rates_rad_s)):
+            solve_rotation = preview_body_rotation(body_rotation, tuple(body_rates_rad_s), self.host_preview_s)
         if not valid:
             reasons.append("attitude_stale_or_invalid_hold_last")
         elif self.mode == "track":
