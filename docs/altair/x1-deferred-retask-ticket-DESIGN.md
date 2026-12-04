@@ -114,3 +114,18 @@ I1 默认关闭、字节不变（含 `ToolReply`/`_Ticket` 新字段 golden）�
 
 **真机前必须验证**：真实检测器/跟踪器提供再观测（不是对静止注入目标的几何重算）；云台指向范围、相机视场和测距门限取标定值；forecast 上界在真实功率/风下仍是候选上界；mav 航点序号与 `safe_boundary`；中间航段边界处的持有不会遮蔽真实事件。
 7. 第七架：T0 开票、forecast_j=[0,69.4,0,304,15]、模型（预言机转发器）2 个工具调用 + retask 终答共约 13 ms 到齐，但从第 2 段起点到边界实际用了约 46 s（航线 430 m，含转弯/等待，平均约 9.5 m/s），超过票据 30 s 期限，被 `decision_timeout` 拒绝。窗口距离改为 `DEFERRED_OPEN_WITHIN_M = 300 m`（第 3 段起点，约 19 s）。
+
+## 16. SITL 结果（第十一架之后，rebase 到含 PR 208 的 main）
+
+| 模型 | 设置 | 结果 |
+|---|---|---|
+| 预言机转发器 | deferred | 开票→持有→边界装入→orbit→FW 回家→回切→MC 回家→落地，`verify_x1_evidence_follow` 通过（链路证据，非模型能力） |
+| 真实 ABL-B（CPU llama） | deferred | 内容正确（look→target_status→retask 计划），但 JSON 少一个 `}`（两次一致）→ invalid_backend_json |
+| 真实 FL18 p1 s43 | deferred | 第一架装上：look 6 s、target_status 6 s、retask 计划 14 s（严格 JSON），installed，全程飞完，验证器通过 |
+| 真实 ABL-B | `--decision-constrained-json`（schema） | JSON 合法；但 `goal` 被改写，不原样复制菜单计划 → invalid_final_action |
+| 真实 FL18 p1 s43 | `--decision-constrained-json` | 装上 |
+| 真实 ABL-B | 约束解码 + 钉住菜单计划 | 5 架中第 3 架装上；其余是证据波动（候选 stale ×2：云台就绪；一架请求无电量区间 b：mf_energy_unknown） |
+
+附：不绑核。同一 gguf 在 llama-server 上预填 2.9k token：不绑核 48 线程 9 s；绑 0–23 号核 89 s（被其他项目占用）。CPU 单轮 5–25 s，随主机负载摇摆；deferred 预算 90 s，窗口 460 m（约 46 s）。
+
+已知与本功能无关的失败：`test_x1_assumed_sim::…confined_to_the_scenario_runner`、`test_x1_mission_first_assumed_sim::test_mission_first_ast_allowlist`、`test_x1_model_gate::test_default_gate_output_matches_pre_change_fixture` 在 origin/main 上同样失败。
