@@ -904,7 +904,8 @@ def make_scenario(args, mission, steps, record):
                                    **({"wire_version": 2} if visible_wire else {}),
                                    **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}),
                                    **({"retask_cpu_decision": True} if retask_cpu_decision else {}),
-                                   **({"retask_deferred": True} if getattr(args, "retask_deferred", False) else {}))
+                                   **({"retask_deferred": True} if getattr(args, "retask_deferred", False) else {}),
+                                   **({"constrained_json": True} if getattr(args, "decision_constrained_json", False) else {}))
                    if fixture is None
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
         profile = load_airframe_profile(PROFILE)
@@ -1731,6 +1732,7 @@ def main(argv=None, *, shared_post=None):
     parser.add_argument("--fl17-cpu-decision", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--retask-cpu-decision", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--retask-deferred", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--decision-constrained-json", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--decision-audit", type=Path, help="append exact decision turns and receipts to JSONL")
     parser.add_argument("--decision-tool-budget", type=int, choices=range(4),
                         help="cap perception calls without extending the decision deadline")

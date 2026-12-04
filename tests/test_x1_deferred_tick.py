@@ -234,3 +234,15 @@ def test_deferred_ticket_waits_for_a_verified_suffix_readback(boundary, monkeypa
         assert runtime.pending_deferred and runtime.future is not None
     finally:
         runtime.close()
+
+
+def test_constrained_json_schema_orders_keys_and_names_tools():
+    from multidetect.sim_teacher.x1_scenario_decision import constrained_json_schema
+
+    schema = constrained_json_schema(("look", "target_status"))
+    tool, decision = schema["anyOf"]
+    assert list(tool["properties"]) == sorted(tool["properties"]) and tool["properties"]["tool"]["enum"] == [
+        "look", "target_status"]
+    assert list(decision["properties"]) == sorted(decision["properties"])
+    assert "retask" in decision["properties"]["action"]["enum"]
+    assert constrained_json_schema(())["required"][0] == "action"  # no tools offered: a decision only

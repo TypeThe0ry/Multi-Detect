@@ -325,6 +325,8 @@ def run_worker(spec):
         if case['id'] not in MC_RETURN_57_CASES or not wire_v2 or args.get("cuda_device") is not None:
             raise ValueError("FL17 CPU decision budget requires a scoped 57% return CPU wire-v2 case")
         common += ["--fl17-cpu-decision"]
+    if args.get("decision_constrained_json"):
+        common += ["--decision-constrained-json"]
     if args.get("retask_cpu_decision"):
         if (case["id"] != assumptions.RETASK_EVENT_CASE or not wire_v2 or args.get("cuda_device") is not None
                 or args.get("fl17_cpu_decision")):
@@ -877,6 +879,8 @@ def parse_args(argv=None):
                         help="opt in to the bounded long-57 ASSUMED_SIM CPU decision budget")
     parser.add_argument("--retask-cpu-decision", action="store_true",
                         help="opt in to the bounded evidence-follow-event-v2 ASSUMED_SIM CPU decision budget")
+    parser.add_argument("--decision-constrained-json", action="store_true",
+                        help="SITL decode option: constrain each model turn with a llama.cpp JSON schema (default off)")
     parser.add_argument("--retask-deferred", action="store_true",
                         help="SITL-only: open the retask ticket at the start of the last FW leg (needs --retask-cpu-decision)")
     parser.add_argument("--output", type=lambda path: Path(path).resolve())

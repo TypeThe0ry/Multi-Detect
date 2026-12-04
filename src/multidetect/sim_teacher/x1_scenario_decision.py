@@ -47,8 +47,44 @@ def _emit_audit(audit, **record):
         pass
 
 
+def constrained_json_schema(tools):
+    """GBNF-grade JSON schema for one model turn: a tool call or an action object (default-off, SITL decode option).
+
+    llama.cpp turns it into a grammar, so braces and brackets balance by construction. Keys are in the sorted order
+    the model emits. The plan stays a free JSON object here: the executor still validates it against the recipe.
+    """
+    tool_call = {
+        "type": "object",
+        "properties": {
+            "args": {"type": "object", "additionalProperties": False},
+            "call_index": {"type": "integer"},
+            "request_id": {"type": "string"},
+            "schema": {"const": TOOL_SCHEMA},
+            "tool": {"enum": list(tools)},
+        },
+        "required": ["args", "call_index", "request_id", "schema", "tool"],
+        "additionalProperties": False,
+    }
+    decision = {
+        "type": "object",
+        "properties": {
+            "action": {"enum": ["continue", "return", "land-now", "abort-transition", "loiter", "retask",
+                                "gimbal-retarget"]},
+            "event_id": {"type": "integer"},
+            "mission_id": {"type": "string"},
+            "params": {"type": "object"},
+            "request_id": {"type": "string"},
+            "revision": {"type": "integer"},
+            "schema": {"const": DECISION_SCHEMA},
+        },
+        "required": ["action", "event_id", "mission_id", "params", "request_id", "revision", "schema"],
+        "additionalProperties": False,
+    }
+    return {"anyOf": [tool_call, decision]} if tools else decision
+
+
 def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_decision=False,
-                    retask_cpu_decision=False, retask_deferred=False):
+                    retask_cpu_decision=False, retask_deferred=False, constrained_json=False):
     """Return a backend that can synchronously audit each outbound model turn."""
     def post(request):
         rendered = render_x1_request(task=sentence, base_request=request)
@@ -73,7 +109,12 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
                 "or h=[] (no hard deadline). Missing b/h is unknown."
             )
         # A retask reply carries a whole plan (~520 tokens); 512 cut the closing brace off the real model's right answer.
-        body = {"model": "local", "temperature": 0, "max_tokens": 1024 if retask_cpu_decision else 512, "messages": [
+        perception = request.get("perception")
+        offered_tools = perception.get("tools", []) if isinstance(perception, dict) else []
+        body = {"model": "local", "temperature": 0, "max_tokens": 1024 if retask_cpu_decision else 512,
+                **({"response_format": {"type": "json_schema", "json_schema": {
+                    "name": "x1_turn", "strict": True, "schema": constrained_json_schema(offered_tools)}}}
+                   if constrained_json else {}), "messages": [
             {"role": "system", "content": (
                 f"You are the onboard Altair planner. Return one {DECISION_SCHEMA} JSON object with "
                 "schema, request_id, event_id, mission_id, revision, action and params. Echo the current "
