@@ -32,6 +32,15 @@ class _NominalMC:
     suffix_digests: tuple[str, ...]
 
 
+@dataclass(slots=True)
+class _NominalFW:
+    revision: int
+    plan_sha256: str
+    steps: tuple[X1MissionStep, ...]
+    done: list
+    mismatch: dict | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class NominalMCProgress:
     frame_id: int
@@ -50,6 +59,7 @@ class AirborneRouteSlot:
         self._route = None
         self._nominal_mc = None
         self._nominal_mc_waypoint_completed = False
+        self._nominal_fw = None
         self.boundary = None
         self.prepared = None
 
@@ -92,6 +102,48 @@ class AirborneRouteSlot:
             return None
         return NominalMCProgress(frame.frame_id, route.revision, index, route.plan_sha256, digest, steps,
                                  index == 1 and self._nominal_mc_waypoint_completed)
+
+    def install_nominal_fw(self, revision, plan_sha256, steps):
+        """Collector-owned FW corridor cursor: the runner executes these steps in order (ASSUMED_SIM)."""
+        if self._nominal_fw is not None:
+            raise RuntimeError("nominal FW route is already installed")
+        self._nominal_fw = _NominalFW(revision, plan_sha256, tuple(steps), [])
+
+    def note_fw_step_done(self, index, command):
+        """Record one successfully completed motion command, strictly in order and equal to the plan."""
+        route = self._nominal_fw
+        if route is None or type(index) is not int or index != len(route.done) or index + 1 >= len(route.steps):
+            return False
+        expected = route.steps[index + 1].command
+        if expected is None or command is None or command.to_dict() != expected.to_dict():
+            route.mismatch = {"index": index, "expected": expected.to_dict() if expected is not None else None,
+                              "got": command.to_dict() if command is not None else None}
+            return False
+        route.done.append(index)
+        return True
+
+    def fw_cursor_readback(self, frame, index):
+        """Suffix identity for the boundary tick, only if every earlier motion completed as planned."""
+        route = self._nominal_fw
+        if (route is None or self._route is not None or type(index) is not int or index < 1
+                or route.mismatch is not None or frame.revision != route.revision
+                or frame.active_motion_index != index or len(route.done) != index
+                or index + 1 >= len(route.steps)):
+            return None
+        suffix = route.steps[index + 1:]
+        return {
+            "installed_suffix_sha256": canonical_sha256(
+                {"compiled_plan_sha256": route.plan_sha256, "steps": [asdict(step) for step in suffix]}),
+            "confirmed_step_id": suffix[0].source_step_id,
+            "confirmed_step_index": index + 1,
+            "confirmed_terminal_step_id": suffix[-1].source_step_id,
+            "confirmed_terminal_primitive": suffix[-1].primitive,
+            "revision": route.revision,
+        }
+
+    def fw_cursor_status(self):
+        route = self._nominal_fw
+        return None if route is None else {"done": list(route.done), "mismatch": route.mismatch}
 
     def enter_tick(self, boundary):
         self.boundary = boundary
