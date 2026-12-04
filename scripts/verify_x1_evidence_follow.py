@@ -82,9 +82,14 @@ def _tools_match(receipt, perception, *, scoped=False):
     rows = receipt.get("injected_tool_results")
     if not isinstance(rows, (tuple, list)):
         return False
+    deferred = perception.get("first_seen_ms") is not None  # deferred ticket (SITL): re-looks of the same target
+    if deferred:
+        from multidetect.sim_teacher.x1_scenario_observation import tool_identity
     tools = {row.get("tool") for row in map(_obj, rows)
              if all(row.get(key) == value for key, value in shared.items())
-             and row.get("tool") in expected and row.get("data") == expected[row["tool"]]
+             and row.get("tool") in expected
+             and ((tool_identity(row["tool"], row.get("data")) == tool_identity(row["tool"], expected[row["tool"]]))
+                  if deferred else row.get("data") == expected[row["tool"]])
              and _index(row.get("age_ms")) and row["age_ms"] <= 1000}
     return tools >= ({"look", "target_status"} if scoped else {"target_status"})
 
