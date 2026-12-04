@@ -752,7 +752,8 @@ def bounded_battery_reading(package, snapshot):
     return BatteryReading(float(pct), stamp, remaining_wh, absolute_error_wh, stamp)
 
 
-def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decision=False):
+def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decision=False,
+                    retask_cpu_decision=False):
     """Publish readbacks and labelled SIM fixtures, never collector vehicle ports."""
     from scripts.collect_sim_teacher_episodes import _gimbal_readback
 
@@ -799,6 +800,10 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decis
         from multidetect.autonomy.x1_sitl_policy import FL17_CPU_DECISION_MS
 
         tool_timing = {"total_ms": FL17_CPU_DECISION_MS, "fl17_cpu_decision": True}
+    if retask_cpu_decision:
+        from multidetect.autonomy.x1_sitl_policy import RETASK_CPU_DECISION_MS
+
+        tool_timing = {"total_ms": RETASK_CPU_DECISION_MS, "retask_cpu_decision": True}
     return (ToolRunner(PerceptionSources(route=lambda: current.route, gimbal=lambda: current.gimbal,
                                          battery_from_snapshot=lambda state: bounded_battery_reading(package, state),
                                          dem=dem, profile=profile,
@@ -883,10 +888,12 @@ def make_scenario(args, mission, steps, record):
                     handle.write(json.dumps(row, allow_nan=False) + "\n")
         decision_sentence = getattr(args, "decision_sentence", None) or args.sentence
         fl17_cpu_decision = getattr(args, "fl17_cpu_decision", False)
+        retask_cpu_decision = getattr(args, "retask_cpu_decision", False)
         backend = (llama_decisions(args.decision_port, decision_sentence,
                                    **({} if audit_sink is None else {"audit": audit_sink}),
                                    **({"wire_version": 2} if visible_wire else {}),
-                                   **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}))
+                                   **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}),
+                                   **({"retask_cpu_decision": True} if retask_cpu_decision else {}))
                    if fixture is None
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
         profile = load_airframe_profile(PROFILE)
@@ -936,6 +943,8 @@ def make_scenario(args, mission, steps, record):
                  "target_cadence_only": getattr(args, "target_cadence_only", False)}
         if fl17_cpu_decision:
             extra["fl17_cpu_decision"] = True
+        if retask_cpu_decision:
+            extra["retask_cpu_decision"] = True
         if capability is not None:
             event_path = args.output / "mission-first-events.jsonl"
             with event_path.open("x", encoding="utf-8"):
@@ -964,7 +973,8 @@ def make_scenario(args, mission, steps, record):
                             if getattr(args, "decision_tool_budget", None) is not None else {})
             extra["tool_runner"], perception_tick = demo_perception(
                 package, profile, mission["terrain"], steps,
-                **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}), **tool_options)
+                **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}),
+                **({"retask_cpu_decision": True} if retask_cpu_decision else {}), **tool_options)
         if fixture is not None and cadence_s:
             extra["recorded_cadence_followup"] = True
 
@@ -1380,6 +1390,14 @@ def run(args, *, post, launch=fly):
                     "extended_action": "return", "ticket_and_tool_cap_ms": FL17_CPU_DECISION_MS,
                     "http_deadline_margin_ms": 250,
                 }
+            if getattr(args, "retask_cpu_decision", False):
+                from multidetect.autonomy.x1_sitl_policy import RETASK_CPU_DECISION_MS
+
+                record["contingency_scenario"]["decision_timing"] = {
+                    "basis": "ASSUMED_SIM", "mode": "retask_cpu_decision", "event": "target_found",
+                    "extended_action": "retask", "ticket_and_tool_cap_ms": RETASK_CPU_DECISION_MS,
+                    "http_deadline_margin_ms": 250,
+                }
             if cadence_s:
                 record["contingency_scenario"]["decision_cadence_s"] = cadence_s
             if getattr(args, "perception_tools", False) or getattr(args, "recorded_retask", None) is not None:
@@ -1690,6 +1708,7 @@ def main(argv=None, *, shared_post=None):
     parser.add_argument('--decision-session-wire-version', type=int, choices=(1, 2), default=1,
                         help='trusted capability of the checkpoint served by --decision-port (FL13: 1)')
     parser.add_argument("--fl17-cpu-decision", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--retask-cpu-decision", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--decision-audit", type=Path, help="append exact decision turns and receipts to JSONL")
     parser.add_argument("--decision-tool-budget", type=int, choices=range(4),
                         help="cap perception calls without extending the decision deadline")
@@ -1735,6 +1754,14 @@ def main(argv=None, *, shared_post=None):
         parser.error("--decision-port requires --contingency-scenario or --decision-cadence-s")
     if args.live_evidence_bounds is not None and not args.generate_live_evidence:
         parser.error("--live-evidence-bounds requires --generate-live-evidence")
+    if args.retask_cpu_decision and not (
+        args.decision_port is not None and args.decision_wire_v2 and args.decision_session_wire_version == 2
+        and args.mission_first_profile == assumptions.RETASK_EVENT_PROFILE_ID
+        and args.perception_tools and args.decision_tool_budget == 2
+        and list(args.inject_fault) == ["target_found"] and args.decision_cadence_s == 0
+        and not args.fl17_cpu_decision
+    ):
+        parser.error("--retask-cpu-decision requires the evidence-follow-event-v2 wire-v2 SITL suite")
     if args.fl17_cpu_decision and not (
         shared_post is not None and args.decision_port is not None
         and args.decision_wire_v2 and args.decision_session_wire_version == 2

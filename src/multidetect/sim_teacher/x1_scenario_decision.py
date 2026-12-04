@@ -47,7 +47,8 @@ def _emit_audit(audit, **record):
         pass
 
 
-def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_decision=False):
+def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_decision=False,
+                    retask_cpu_decision=False):
     """Return a backend that can synchronously audit each outbound model turn."""
     def post(request):
         rendered = render_x1_request(task=sentence, base_request=request)
@@ -83,12 +84,13 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
         req = Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
                       {"Content-Type": "application/json"})
         timeout_s = 2.5
-        if fl17_cpu_decision:
+        if fl17_cpu_decision or retask_cpu_decision:
             # Leave time to parse and return the decision before the absolute ticket deadline.
             remaining_s = (request["deadline_ms"] - time.monotonic_ns() // 1_000_000) / 1000
-            from multidetect.autonomy.x1_sitl_policy import FL17_CPU_DECISION_MS
+            from multidetect.autonomy.x1_sitl_policy import FL17_CPU_DECISION_MS, RETASK_CPU_DECISION_MS
 
-            timeout_s = min(FL17_CPU_DECISION_MS / 1000, remaining_s) - 0.25
+            budget_ms = RETASK_CPU_DECISION_MS if retask_cpu_decision else FL17_CPU_DECISION_MS
+            timeout_s = min(budget_ms / 1000, remaining_s) - 0.25
             if timeout_s <= 0:
                 raise TimeoutError("no HTTP budget remains on the ticket")
         if audit is not None:
@@ -97,7 +99,7 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
             identity = {"request_id": request.get("request_id"), "call_index": call_index}
             _emit_audit(audit, kind="turn_sent", **identity, request=request,
                         messages=body["messages"], body=body, body_json=req.data.decode("utf-8"),
-                        **({"sent_monotonic_ns": time.monotonic_ns()} if fl17_cpu_decision else {}))
+                        **({"sent_monotonic_ns": time.monotonic_ns()} if fl17_cpu_decision or retask_cpu_decision else {}))
             started_ns = time.monotonic_ns()
         wire = None
         backend_error = None
@@ -112,7 +114,7 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
             if audit is not None:
                 _emit_audit(audit, kind="turn_result", **identity,
                             latency_ms=(time.monotonic_ns() - started_ns) / 1_000_000,
-                            **({"http_timeout_s": timeout_s} if fl17_cpu_decision else {}),
+                            **({"http_timeout_s": timeout_s} if fl17_cpu_decision or retask_cpu_decision else {}),
                             model_output=wire if backend_error is None else None, backend_error=backend_error)
         return wire
     post.x1_wire_version = wire_version
@@ -209,7 +211,8 @@ class DecisionTick:
                  build_proof=None, cpu_replay=False, native_port=None, decision_cadence_s=0, tool_runner=None,
                  replace_remaining=None, recorded_cadence_followup=False, audit=None, target_cadence_only=False,
                  mission_first_policy=None, mission_first_event=None, scoped_retask_task=None,
-                 visible_wire=False, sitl_transport=False, fl17_cpu_decision=False):
+                 visible_wire=False, sitl_transport=False, fl17_cpu_decision=False,
+                 retask_cpu_decision=False):
         if not math.isfinite(decision_cadence_s) or decision_cadence_s < 0:
             raise ValueError("decision cadence must be finite and nonnegative")
         if cpu_replay and (gimbal_port is not None or native_port is not None):
@@ -243,7 +246,7 @@ class DecisionTick:
             capabilities=frozenset(package.document["capabilities"]),
             sitl_transport=sitl_transport is True and not cpu_replay,
             session_wire_version=getattr(backend, 'x1_wire_version', 1) if visible_wire is True else 1,
-            fl17_cpu_decision=fl17_cpu_decision,
+            fl17_cpu_decision=fl17_cpu_decision, retask_cpu_decision=retask_cpu_decision,
         )
         if self.executor.visible_wire_enabled and self.native is not None:
             self.native.audit_wire_v2 = True

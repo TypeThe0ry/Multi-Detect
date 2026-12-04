@@ -13,6 +13,8 @@ RETASK_EVENT_WATCHDOG_MARGIN_S = 330
 
 MC_BATTERY_PROFILE_ID = "x1-mission-first-mc-battery-v1"
 FL17_CPU_DECISION_MS = 15_000
+# SITL-only: CPU llama needs two serial turns (tool call + final) for the target_found retask ticket.
+RETASK_CPU_DECISION_MS = 30_000
 MC_LONG_RETURN_CASE = "mc-battery-drop-return-long-57"
 MC_LONG_RETURN_PROFILE = "x1-mission-first-mc-battery-return-long-v1"
 MC_SHORT_RETURN_CASE = "mc-battery-drop-return-short-57"

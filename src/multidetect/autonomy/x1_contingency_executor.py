@@ -558,8 +558,8 @@ class X1ContingencyExecutor:
                  claim_native: Callable[[], bool],
                  capabilities: frozenset[str] = frozenset(),
                  sitl_transport: bool = False, session_wire_version: int = 1,
-                 fl17_cpu_decision: bool = False):
-        from .x1_sitl_policy import MC_RETURN_57_PROFILES, matches_package
+                 fl17_cpu_decision: bool = False, retask_cpu_decision: bool = False):
+        from .x1_sitl_policy import MC_RETURN_57_PROFILES, RETASK_EVENT_PROFILE_ID, matches_package
 
         self.visible_wire_enabled = (
             sitl_transport is True and type(session_wire_version) is int and session_wire_version == 2
@@ -568,7 +568,11 @@ class X1ContingencyExecutor:
         if fl17_cpu_decision and (not self.visible_wire_enabled
                 or envelope._mission_first_policy.profile_id not in MC_RETURN_57_PROFILES):
             raise ValueError("FL17 CPU decision budget requires the verified long-57 SITL scope or short-57 SITL scope")
+        if retask_cpu_decision and (fl17_cpu_decision or not self.visible_wire_enabled
+                                    or envelope._mission_first_policy.profile_id != RETASK_EVENT_PROFILE_ID):
+            raise ValueError("retask CPU decision budget requires the verified evidence-follow-event-v2 SITL scope")
         self.fl17_cpu_decision = fl17_cpu_decision
+        self.retask_cpu_decision = retask_cpu_decision
         self.mission = mission
         self.vehicle = vehicle
         self.package = package  # Original operator-admitted package (never from the model).
@@ -624,6 +628,10 @@ class X1ContingencyExecutor:
             from .x1_sitl_policy import FL17_CPU_DECISION_MS
 
             deadline = event["t_ms"] + FL17_CPU_DECISION_MS
+        elif (self.retask_cpu_decision and ticket_kind == "event" and event["type"] == "target_found"):
+            from .x1_sitl_policy import RETASK_CPU_DECISION_MS
+
+            deadline = event["t_ms"] + RETASK_CPU_DECISION_MS
         if remaining_plan_sha256 is not None:
             remaining_plan_sha256 = require_sha256(remaining_plan_sha256, "remaining_plan_sha256")
         progress = None if mission_progress is None else dict(mission_progress)
@@ -744,7 +752,8 @@ class X1ContingencyExecutor:
             return Admission("rejected", "superseded_mission_or_event", d.action)
         if (type(now_ms) is not int or type(frame.t_ms) is not int
                 or not ticket.t_ms <= now_ms <= (
-                    ticket.deadline_ms if d.action == "return" else ticket.standard_deadline_ms)
+                    ticket.deadline_ms if d.action == "return" or (self.retask_cpu_decision and d.action == "retask")
+                    else ticket.standard_deadline_ms)
                 or not ticket.t_ms <= frame.t_ms <= now_ms or now_ms - frame.t_ms > MAX_FRAME_AGE_MS):
             return Admission("rejected", "decision_or_frame_stale", d.action)
         if d.action == "loiter" and d.params["hold_ref"] not in ticket.hold_refs:
