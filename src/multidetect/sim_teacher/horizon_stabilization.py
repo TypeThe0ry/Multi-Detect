@@ -27,6 +27,9 @@ C11_LIMITS = {"roll": (-45.0, 45.0), "pitch": (-135.0, 45.0), "yaw": (-360.0, 36
 LOG = logging.getLogger(__name__)
 BRIDGE_STABILIZE_ENV = "MULTIDETECT_GIMBAL_BRIDGE_STABILIZE"
 BRIDGE_STABILIZE_LABEL = "org.multidetect.gimbal-bridge-stabilize"
+# SITL-only opt-in for the gimbal20 image: the PX4 gz bridge executes host-mode
+# setpoints every 20 ms instead of 200 ms; host stabilization stays host-owned.
+HOST_POSE_20MS_ENV = "MULTIDETECT_GIMBAL_HOST_POSE_20MS"
 READBACK_DIAGNOSTICS_ENV = "MULTIDETECT_X1_GIMBAL_READBACK_DIAGNOSTICS"
 READBACK_FAILURE_MESSAGE = "host_horizon_readback_failure"
 

@@ -87,7 +87,7 @@ from multidetect.sim_teacher.fw_gimbal_control import (
 )
 
 from multidetect.sim_teacher.horizon_stabilization import (  # noqa: E402
-    BRIDGE_STABILIZE_ENV, BRIDGE_STABILIZE_LABEL, BridgeHorizonTarget,
+    BRIDGE_STABILIZE_ENV, BRIDGE_STABILIZE_LABEL, BridgeHorizonTarget, HOST_POSE_20MS_ENV,
     READBACK_DIAGNOSTICS_ENV, HorizonStabilizer, HostHorizonLoop, ReadbackFailure,
     bridge_pose_readback, preflight_preaim_angles_deg,
 )
@@ -966,6 +966,8 @@ class CollectionPlan:
     # None preserves policy-owned stabilization for existing collection tasks.
     gimbal_mode: str | None = None
     gimbal_bridge_stabilize: bool = False
+    # SITL-only opt-in (gimbal20 image): the bridge executes host setpoints at 20 ms.
+    gimbal_host_pose_20ms: bool = False
     track_targets: tuple[WorldTarget, ...] = ()
     gimbal_eval_track_step: int | None = None
     # Opt-in: track a separate planned point during each of the first N FW reposition legs.
@@ -988,6 +990,11 @@ class CollectionPlan:
             raise ValueError("--max-episode-sim-seconds must be between 1 and 86400 seconds")
         if self.gimbal_mode not in {None, "lock", "follow", "track"}:
             raise ValueError("gimbal_mode must be lock, follow or track")
+        if type(self.gimbal_host_pose_20ms) is not bool or self.gimbal_host_pose_20ms and (
+            self.gimbal_bridge_stabilize or self.gimbal_mode is None
+            or self.airframe != "delta_tailsitter_gimbal_cam" or self.attach_container is not None
+        ):
+            raise ValueError("gimbal_host_pose_20ms requires X1 host-mode stabilization in a launched container")
         if any(not isinstance(target, WorldTarget) for target in self.track_targets):
             raise ValueError("track_targets must contain WorldTarget values")
         if self.gimbal_eval_track_step is not None and (
@@ -1034,6 +1041,8 @@ class CollectionPlan:
             result.pop("camera_resolution")
         if not self.gimbal_eval_fw_legs:
             result.pop("gimbal_eval_fw_targets")
+        if not self.gimbal_host_pose_20ms:
+            result.pop("gimbal_host_pose_20ms")
         result["requested_image"] = self.requested_image or self.image
         result["image_identity_status"] = "content_verified" if self.runtime_image_verification else "planned_reference"
         altitude, source = _takeoff_altitude_for_plan(self)
@@ -1399,6 +1408,8 @@ def docker_command(plan: CollectionPlan, *, name: str | None = None) -> list[str
         at = command.index("run") + 1
         if plan.gimbal_bridge_stabilize:
             command[at:at] = ["--env", f"{BRIDGE_STABILIZE_ENV}=1"]
+        if plan.gimbal_host_pose_20ms:
+            command[at:at] = ["--env", f"{HOST_POSE_20MS_ENV}=1"]
         command[at:at] = ["--log-opt", "max-size=5m", "--log-opt", "max-file=2"]
         invocation = os.environ.get("MD_GIMBAL_INVOCATION")
         if invocation is not None:
@@ -1902,6 +1913,8 @@ class DockerSimEnvironment:
                 config = details.get("Config") or {}
                 env = config.get("Env") or []
                 snapshot["gimbal_bridge_stabilize"] = f"{BRIDGE_STABILIZE_ENV}=1" in env
+                if self.plan.gimbal_host_pose_20ms or f"{HOST_POSE_20MS_ENV}=1" in env:
+                    snapshot["gimbal_host_pose_20ms"] = f"{HOST_POSE_20MS_ENV}=1" in env
                 snapshot["gimbal_bridge_capable"] = (config.get("Labels") or {}).get(BRIDGE_STABILIZE_LABEL) == "1"
                 snapshot["state"] = {
                     "running": state.get("Running"),
@@ -1950,6 +1963,10 @@ class DockerSimEnvironment:
         env_enabled = snapshot.get("gimbal_bridge_stabilize")
         capable = snapshot.get("gimbal_bridge_capable")
         mismatch = bool(env_enabled) != requested or (requested and not capable)
+        host_pose_requested = self.plan.gimbal_host_pose_20ms
+        host_pose_env = snapshot.get("gimbal_host_pose_20ms")
+        # Fail closed: a requested 20 ms host-pose run must show the env on the launched container.
+        host_pose_mismatch = bool(host_pose_env) != host_pose_requested
         identity = {
             "container_name": self.name,
             "container_id": snapshot.get("container_id"),
@@ -1966,7 +1983,11 @@ class DockerSimEnvironment:
                 "passed": False if mismatch else (True if env_enabled is not None else None),
             },
         }
-        if mismatch:
+        if host_pose_requested or host_pose_env is not None:
+            identity["host_pose_20ms_check"] = {
+                "requested": host_pose_requested, "env_enabled": host_pose_env, "passed": not host_pose_mismatch,
+            }
+        if mismatch or host_pose_mismatch:
             raise BridgeStabilizeMismatch(identity)
         if self.plan.runtime_image_verification and not self.attached and (
             snapshot.get("image") != self.runtime_image
@@ -10458,6 +10479,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="C11 stabilization mode; omitted keeps the existing policy default")
     parser.add_argument("--gimbal-bridge-stabilize", action="store_true",
                         help="send C11 pose targets to the horizon-enabled PX4 image")
+    parser.add_argument("--gimbal-host-pose-20ms", action="store_true",
+                        help=f"SITL-only: set {HOST_POSE_20MS_ENV}=1 so the gimbal20 PX4 image executes host-mode "
+                        "setpoints every 20 ms (requires --gimbal-mode, not --gimbal-bridge-stabilize)")
     parser.add_argument("--track-target", type=WorldTarget.parse, action="append", default=[],
                         metavar="LAT,LON,ALT_M", help="world target, altitude AMSL metres (repeatable)")
     parser.add_argument(
@@ -10667,6 +10691,8 @@ def main(argv: Iterable[str] | None = None) -> int:
             delegated.extend(("--gimbal-mode", args.gimbal_mode))
         if args.gimbal_bridge_stabilize:
             delegated.append("--gimbal-bridge-stabilize")
+        if args.gimbal_host_pose_20ms:
+            delegated.append("--gimbal-host-pose-20ms")
         if args.image is not None:
             delegated.extend(("--image", args.image))
         if args.camera_resolution is not None:
@@ -10717,6 +10743,10 @@ def main(argv: Iterable[str] | None = None) -> int:
     _airframe_profile(args.airframe)
     if (args.gimbal_mode is not None or args.gimbal_bridge_stabilize) and not _uses_gazebo_gimbal_body_joints(_airframe_profile(args.airframe)):
         raise SystemExit("gimbal stabilization options require the supported C11 simulation gimbal")
+    if args.gimbal_host_pose_20ms and (args.gimbal_bridge_stabilize or args.gimbal_mode is None
+                                       or args.airframe != "delta_tailsitter_gimbal_cam" or args.attach_container):
+        raise SystemExit("--gimbal-host-pose-20ms requires X1 host-mode --gimbal-mode without "
+                         "--gimbal-bridge-stabilize in a launched container")
     _validate_runtime(runtime_path, args.airframe)
     sim_climb_timeout_injection = False
     if args.onboard_config is not None:
@@ -10807,6 +10837,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         operator_port=args.operator_port,
         gimbal_mode=args.gimbal_mode,
         gimbal_bridge_stabilize=args.gimbal_bridge_stabilize,
+        gimbal_host_pose_20ms=args.gimbal_host_pose_20ms,
         track_targets=tuple(args.track_target),
         px4_profile=resolve_px4_profile(args.px4_profile),
     )
