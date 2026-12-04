@@ -62,8 +62,13 @@ def _tracking_frame(frame, sample):
         sample.width, sample.height, *(float(info[key]) for key in ("fx", "fy", "cx", "cy"))
     )
     pose = None
-    joint = (sample.joint_state or {}).get("gimbal_joint_state") or {}
-    source_ns = joint.get("source_timestamp_ns")
+    sidecar = sample.joint_state or {}
+    joint = sidecar.get("gimbal_joint_state") or {}
+    # The sensor stream stamps the joint sample once on the sidecar (gazebo_sensor_stream
+    # _frame_joint_state); the nested gimbal block only carries the frame stamp.
+    source_ns = sidecar.get("source_timestamp_ns")
+    if type(source_ns) is not int:
+        source_ns = joint.get("source_timestamp_ns")
     if (
         joint.get("source") == "gazebo_joint_state"
         and joint.get("fresh") is True
