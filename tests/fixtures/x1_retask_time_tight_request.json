@@ -1,0 +1,206 @@
+{
+ "actions": [
+  "abort-transition",
+  "continue",
+  "gimbal-retarget",
+  "land-now",
+  "loiter",
+  "retask",
+  "return"
+ ],
+ "capabilities": [
+  "airframe:x1",
+  "gimbal_control"
+ ],
+ "deadline_ms": 196685992,
+ "event_id": 1,
+ "hold_refs": [],
+ "native_owner": null,
+ "recovery": {
+  "b": [
+   88.1,
+   88.4
+  ],
+  "f": 19,
+  "h": [],
+  "p": [
+   389,
+   390
+  ],
+  "q": [
+   19.6,
+   90
+  ],
+  "r": [
+   1,
+   0,
+   64.1,
+   0,
+   304,
+   15
+  ]
+ },
+ "remaining_plan_sha256": "bc7c1a11736103fd2710990e5e8cf10b21a2adb18faee904b35cd8f2e9ca3a2b",
+ "request_id": "episode-0000-e2158519:1",
+ "retask_menu": {
+  "finding": "finding:1",
+  "id": 1,
+  "plan": {
+   "goal": "Observe finding and land at home",
+   "plan_version": 1,
+   "report": [],
+   "steps": [
+    {
+     "id": "o",
+     "on_fail": "h",
+     "on_success": "w",
+     "params": {
+      "altitude_agl_m": 80,
+      "duration_s": 12,
+      "radius_m": 56,
+      "target_ref": "finding:1"
+     },
+     "skill": "loiter_observe"
+    },
+    {
+     "id": "w",
+     "on_fail": "h",
+     "on_success": "b",
+     "params": {
+      "altitude_agl_m": 80,
+      "target_ref": "home"
+     },
+     "skill": "fw_goto_waypoint"
+    },
+    {
+     "id": "b",
+     "on_fail": "h",
+     "on_success": "h",
+     "params": {},
+     "skill": "back_transition"
+    },
+    {
+     "id": "h",
+     "on_fail": null,
+     "on_success": null,
+     "params": {},
+     "skill": "return_home"
+    }
+   ]
+  },
+  "track": "track:1"
+ },
+ "scenario_observation": {
+  "age_ms": 0,
+  "detection": {
+   "bearing_deg": 44.0,
+   "class": "survey_marker",
+   "elevation_deg": -23.0,
+   "position_estimate": {
+    "alt_amsl_m": 318.23,
+    "error_bound_m": 8.0,
+    "lat_deg": 42.016,
+    "lon_deg": -93.7087
+   },
+   "track_ref": "track:1"
+  },
+  "source": "fault",
+  "t_ms": 196655992,
+  "target_status": {
+   "track_ref": "track:1",
+   "track_state": "tentative",
+   "visible": true
+  }
+ },
+ "schema": "x1.contingency.request.v1",
+ "state": {
+  "events": [
+   {
+    "confidence": null,
+    "id": 1,
+    "severity": null,
+    "source": "fault",
+    "t_ms": 196655992,
+    "type": "target_found"
+   }
+  ],
+  "host_leg": null,
+  "latest_event_id": 1,
+  "mission_id": "x1-corridor-dogleg",
+  "revision": 1,
+  "schema": "x1.contingency.state.v1",
+  "t_ms": 196655992,
+  "telemetry": {
+   "agl": null,
+   "air": {
+    "age_ms": 6,
+    "airspeed_mps": 16.02,
+    "source": "mavlink"
+   },
+   "battery": {
+    "age_ms": 76,
+    "charge_state": 1,
+    "pct": 93,
+    "source": "mavlink"
+   },
+   "ekf": null,
+   "fc": {
+    "age_ms": 539,
+    "armed": true,
+    "source": "mavlink",
+    "system_status": 4
+   },
+   "gps": {
+    "age_ms": 107,
+    "fix_type": 3,
+    "satellites": 10,
+    "source": "mavlink"
+   },
+   "health": {
+    "age_ms": 535,
+    "source": "mavlink",
+    "system_status": 320915519
+   },
+   "leg": {
+    "age_ms": 641,
+    "progress": null,
+    "seq": 0,
+    "source": "mavlink",
+    "step_id": null,
+    "total": null
+   },
+   "link": {
+    "age_ms": 0,
+    "gcs": "up",
+    "heartbeat_age_ms": 320,
+    "source": "link_monitor"
+   },
+   "navigation": null,
+   "obstacle": null,
+   "target": {
+    "age_ms": 0,
+    "identity_confidence": null,
+    "source": "fault",
+    "track_ref": "track:1",
+    "track_state": "tentative",
+    "visible": true
+   },
+   "terrain": null,
+   "vtol": {
+    "age_ms": 7,
+    "landed_state": 2,
+    "source": "mavlink",
+    "state": "fw"
+   },
+   "wind": {
+    "age_ms": 101,
+    "down_mps": 0.0,
+    "east_mps": 0.06,
+    "north_mps": -0.18,
+    "source": "mavlink"
+   }
+  },
+  "vehicle": "delta_tailsitter_gimbal_cam"
+ },
+ "wire_v": 2
+}
