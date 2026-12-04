@@ -21,7 +21,9 @@ from selectors import DefaultSelector, EVENT_READ
 from threading import Event, Lock, Thread
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
-from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_FAULT_PCT, MC_RETURN_57_PROFILES, is_issued
+from multidetect.autonomy.x1_sitl_policy import (
+    MC_BATTERY_FAULT_PCT, MC_RETURN_57_PROFILES, RETASK_EVENT_PROFILE_ID, RETASK_STILL_AIR_WIND_ESTIMATE_MPS, is_issued,
+)
 from multidetect.autonomy.x1_visible_calibration import (
     BASIS,
     MAX_AGE_US,
@@ -962,7 +964,8 @@ printf '\nX1-VEHICLE-AFTER\n'
             _PX4_SHA,
             params,
             stamp,
-            0.0 if self.still_air else None,
+            ((RETASK_STILL_AIR_WIND_ESTIMATE_MPS if self.cap.profile_id == RETASK_EVENT_PROFILE_ID else 0.0)
+             if self.still_air else None),
             position,
             live_truth.pair if live_truth is not None else None,
         )

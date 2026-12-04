@@ -23,3 +23,9 @@ def test_heartbeat_age(mc_battery, task, boundary, expected):
 def test_default_motion_without_flag_keeps_standard_bound():
     assert heartbeat_max_age_ms(SimpleNamespace(), None) == MOTION_SAMPLE_MAX_AGE_MS
     assert heartbeat_max_age_ms(SimpleNamespace(), "task") == MOTION_SAMPLE_MAX_AGE_MS
+
+
+def test_retask_still_air_wind_estimate_bound_is_small_and_below_profile_margin():
+    from multidetect.autonomy.x1_sitl_policy import RETASK_STILL_AIR_WIND_ESTIMATE_MPS
+
+    assert 0.2 < RETASK_STILL_AIR_WIND_ESTIMATE_MPS <= 0.5
