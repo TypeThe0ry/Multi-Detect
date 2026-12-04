@@ -99,7 +99,9 @@ DOCKER_BUILDKIT=0 docker build --pull=false --network=none --memory=8g --memory-
 image=$(<"$out/image-id.unverified")
 [[ $image =~ ^sha256:[a-f0-9]{64}$ && $image != "$base_id" ]] || die 'No distinct immutable image ID'
 for marker in MULTIDETECT_GIMBAL_HOST_POSE_20MS 'C11 host pose 20 ms bridge interval enabled'; do
-    tr -c '[:print:]' '\n' < "$out/context/overlay/bin/px4" | grep -Fxq -- "$marker" || die "Missing host-pose marker: $marker"
+    # No grep -q: an early exit would SIGPIPE tr and fail the pipeline under pipefail.
+    tr -c '[:print:]' '\n' < "$out/context/overlay/bin/px4" | grep -Fx -- "$marker" >/dev/null ||
+        die "Missing host-pose marker: $marker"
 done
 PYTHONPATH="$repo/src:$repo" "$python" "$repo/scripts/register_x1_fwrtl_sitl.py" verify \
     --mode sim --image "$image" --output "$out/image-check.json"
