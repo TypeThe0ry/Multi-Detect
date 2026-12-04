@@ -1755,7 +1755,7 @@ def main(argv=None, *, shared_post=None):
     if args.live_evidence_bounds is not None and not args.generate_live_evidence:
         parser.error("--live-evidence-bounds requires --generate-live-evidence")
     if args.retask_cpu_decision and not (
-        args.decision_port is not None and args.decision_wire_v2 and args.decision_session_wire_version == 2
+        shared_post is not None and args.decision_port is not None and args.decision_wire_v2 and args.decision_session_wire_version == 2
         and args.mission_first_profile == assumptions.RETASK_EVENT_PROFILE_ID
         and args.perception_tools and args.decision_tool_budget == 2
         and list(args.inject_fault) == ["target_found"] and args.decision_cadence_s == 0

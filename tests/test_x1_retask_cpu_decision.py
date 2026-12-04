@@ -65,6 +65,7 @@ def test_ticket_deadline_only_extends_target_found_event(monkeypatch, enabled, k
     (True, 'retask', 11000, 'continue_unavailable'),
     (True, 'retask', 31991, 'decision_or_frame_stale'),
     (True, 'continue', 11000, 'decision_or_frame_stale'),
+    (True, 'return', 11000, 'decision_or_frame_stale'),
     (False, 'retask', 11000, 'decision_or_frame_stale'),
 ])
 def test_late_retask_still_reaches_live_floors(monkeypatch, enabled, action, now, expected):

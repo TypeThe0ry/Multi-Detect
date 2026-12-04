@@ -752,8 +752,9 @@ class X1ContingencyExecutor:
             return Admission("rejected", "superseded_mission_or_event", d.action)
         if (type(now_ms) is not int or type(frame.t_ms) is not int
                 or not ticket.t_ms <= now_ms <= (
-                    ticket.deadline_ms if d.action == "return" or (self.retask_cpu_decision and d.action == "retask")
-                    else ticket.standard_deadline_ms)
+                    ticket.deadline_ms
+                    if (d.action == "return" and not self.retask_cpu_decision)
+                    or (d.action == "retask" and self.retask_cpu_decision) else ticket.standard_deadline_ms)
                 or not ticket.t_ms <= frame.t_ms <= now_ms or now_ms - frame.t_ms > MAX_FRAME_AGE_MS):
             return Admission("rejected", "decision_or_frame_stale", d.action)
         if d.action == "loiter" and d.params["hold_ref"] not in ticket.hold_refs:
