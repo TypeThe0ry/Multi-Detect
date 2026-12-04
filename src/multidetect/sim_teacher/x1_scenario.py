@@ -7,6 +7,7 @@ import math
 import re
 import subprocess
 import time
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext
@@ -793,6 +794,10 @@ class CollectorScenario:
             self.decision = self.make_decision(self.gimbal, record, episode_id, self.target_peer, **extra)
             if self._visible_nominal_mc:
                 self.retask.install_nominal_mc(self.decision.revision, self.decision.plan_digest, self.cadence_steps)
+            if (getattr(self.decision, "scoped_retask_task", None) is not None
+                    and getattr(self.motion_evidence, "corridor", None) is not None):
+                self.retask.install_nominal_fw(
+                    self.decision.revision, self.decision.plan_digest, self.motion_evidence.corridor.steps)
 
     def prepare(self):
         self.transport.prepare(self.faults)
@@ -1346,6 +1351,7 @@ class CollectorScenario:
                 visible["visible_proof"] = self.motion_evidence.capture_visible_proof(
                     state=state, now_ns=now_ns, boot_ms=max(local_boot, boot_ms), point=preview_point,
                     global_boot_ms=global_boot, index=index)
+                visible["visible_proof"] = self._with_fw_cursor(visible["visible_proof"], index, point)
             provider = getattr(self.motion_evidence, "visible_provider", None)
             if getattr(provider, "electrical_bounds", None) is not None:
                 proof = visible.get("visible_proof")
@@ -1374,6 +1380,44 @@ class CollectorScenario:
         else:
             energy = self.motion_evidence.remaining_energy_wh(battery)
         return point, energy, remaining_time, *sidecar
+
+    def _with_fw_cursor(self, proof, index, point):
+        """Scoped retask FW boundary tick only: add the collector's runner-cursor suffix identity.
+
+        Provenance is collector_runner_cursor/ASSUMED_SIM, not a PX4 readback. It needs every earlier motion
+        completed as planned (arrived/transitioned wait result), no installed retask, the boundary tick of the
+        last corridor slot, and the live corridor admission of this exact point for the continue entry.
+        suffix_envelope_verified here means that cursor plus entry admission only: failure-branch coverage is
+        ASSUMED_SIM, and wind, speed cap and landing target are re-checked later by ticket_preview/preview_retask.
+        The same binding also makes plain `continue` executable on this tick, as intended for the baseline.
+        """
+        from multidetect.autonomy.x1_sitl_policy import RETASK_EVENT_PROFILE_ID
+
+        evidence = self.motion_evidence
+        provider = getattr(evidence, "visible_provider", None)
+        corridor = getattr(evidence, "corridor", None)
+        if (proof is None or provider is None or corridor is None
+                or getattr(getattr(provider, "cap", None), "profile_id", None) != RETASK_EVENT_PROFILE_ID
+                or self.retask.fw_cursor_status() is None or self.retask.boundary != index
+                or index != len(corridor.legs) + 1):
+            return proof
+        path = proof.capture.path
+        binding = None
+        admitted = point is not None and evidence._entered(("continue", index), point)
+        frame = proof.capture.scope.frame
+        if (path is not None and admitted and self.route_gate.owner is None
+                and path.revision == self.decision.revision):
+            binding = self.retask.fw_cursor_readback(
+                SimpleNamespace(revision=self.decision.revision, active_motion_index=index), index)
+        self.record({"message_type": "scenario_visible_fw_cursor", "basis": "ASSUMED_SIM",
+                     "provenance": "collector_runner_cursor", "frame_id": str(frame.frame_id), "index": index,
+                     "entry_admitted": bool(admitted), "cursor": self.retask.fw_cursor_status(),
+                     "binding": None if binding is None else {k: v for k, v in binding.items() if k != "revision"},
+                     "receive_monotonic_ns": time.monotonic_ns()})
+        if binding is None:
+            return proof
+        return replace(proof, capture=replace(proof.capture, path=replace(
+            path, suffix_envelope_verified=True, **binding)))
 
     def _motion_position(self, row):
         if self.terrain is None or row is None:
