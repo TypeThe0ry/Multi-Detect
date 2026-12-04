@@ -10,12 +10,12 @@
     "profile_sha256": "5e9609a9f32c216b204185d1ef56fdb59af3056eb76a28b85ad8306c3c80997c",
     "base_mission_sha256": "8b1ec127643396d9989993e184318129c766a061e94662bb0b1f4c7f47d89d41",
     "scenarios": {
-      "target_found": "b682bd4a108d17fabf1412c9bd644b5f19a0fda9bf740a36a53c7c7cc733d806"
+      "target_found": "77cd9f0b0b8cf31565101f81eead01c891ac9cfe03e3872f0d1a76622a73d69b"
     },
     "retask_event_faults": [
       {
         "at_ms": 1000,
-        "end_ms": 281000,
+        "end_ms": 140000,
         "kind": "target_found",
         "group": "target",
         "values": {

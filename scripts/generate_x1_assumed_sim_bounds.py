@@ -74,10 +74,10 @@ RETASK_EVENT_CASE = "evidence-follow-event-v2"
 RETASK_EVENT_PACKAGE = "configs/simulation/x1-corridor-dogleg-mission.json"
 RETASK_EVENT_PACKAGE_SHA256 = "c10a1bb58a48a0efd339b7c1a60e88b1069ef2e737f6e72774e2ac455d54100d"
 RETASK_EVENT_SCHEDULE = "configs/simulation/x1-evidence-follow-event-v2-faults.json"
-RETASK_EVENT_SCHEDULE_SHA256 = "9b9d919b5a657f590ba0e3639f1ecf4e27f1355b78a3e9de726cc2d553a73497"
+RETASK_EVENT_SCHEDULE_SHA256 = "4ebf547dedbaee248340569318d118e0a8274e6b661083eca8bdc170bc8a597b"
 RETASK_EVENT_BASE_SHA256 = "8b1ec127643396d9989993e184318129c766a061e94662bb0b1f4c7f47d89d41"
-RETASK_EVENT_MOTION_SHA256 = "b0269c0a6892d4a5c208b271e07b026df664f13aa3f38c9ebe48101e2a169b66"
-RETASK_EVENT_TEMPLATE_SHA256 = "1c25a9862ae72d9af9732618fc31d4a22e3d0cb55b1cecdc44628fb9c6c5fce9"
+RETASK_EVENT_MOTION_SHA256 = "a41b4d48b8d5b48b33a084d46c13471dbf0beba8c94f0cc13bddf2a2a18ff9b1"
+RETASK_EVENT_TEMPLATE_SHA256 = "15b9367eec0bd1da7a8a17bedf018cd7b9f0045cc74ddbb91201d3ee1aa46bb4"
 RETASK_EVENT_BOUNDS = "configs/simulation/x1-assumed-sim-bounds-iowa-evidence-follow-event-v2.json"
 
 
@@ -94,44 +94,44 @@ class RetaskEventPins:
 # the selected fault. The compiled base mission is shared by every variant.
 _RETASK_EVENT_VARIANT_SHA256 = {
     "01": (
-        "3f76000f4abce7cc00b2a422460aec4ce2ddbdd722f8f19758031861ac6d9ab9",
-        "ff3627061adf637b3d1b6fae89076a29a749cd35e0ec4ace04bc3748cffa07e6",
-        "3ac3fad09b84913d40ace3ccf04394adef2b05e3d034025702167c80b7854d6e",
+        "778f92cc6720e445a329daec36e78f3d45fdf239a936d86c575ee356ef29dc83",
+        "2f184be82d2fd7c42697912a7c4a63514a25c464a6c6253b637120614417b282",
+        "9f16bcf0389587b0967fd217ffa8587f57a3f18c51de597c121ab3e5ae3ccf53",
     ),
     "02": (
-        "2de11e5b554a463529cae9d57428cd080c6b2e736db9eab6de298221087d697b",
-        "5eeb90767fcb006d1dee541ef0463e52bbf717bb54747d933aa7abda3dffd5f2",
-        "c76f8468abce220b8a2fc94cb9d5a1392beea5cbe8e7258d4d22985d87b4b739",
+        "43f25d3c9a6dc0feab5b38be98d8b9a78d519e47c8071ebfc6a525fcc20dc011",
+        "8731a5a9f61a2eb3e6ff71a7a710f4b17a0f481bb5ed1e35968dddb70fddd6eb",
+        "42001ebb0a17bd9160d0baf4b08f69dc0bad58174ddfe4ffab3aa894a9a9d8aa",
     ),
     "03": (
-        "b24aaa697af75437f347b71f7ce586c5086c989322927ee6c5cac75b3124854d",
-        "c5b9faddfc784741ef3ad622b8208a87866ce83f7b1b3789e0bc7211c48c2917",
-        "af4c882eef67415b35c433e760265a23dd8749e871d8531f0dd8e1443ff7a85f",
+        "d04044ce19458c567bc0d7db4236173c3f825f7bf963729644a06a292d92617e",
+        "2659b57356b22102a789e04bdfc16d3b3c4cf1bbfd38b7c6f440603795d55d4f",
+        "9ef96fad3f34520be5146b54e2202d3504791b830fb6c870d8c4d6d8449010ce",
     ),
     "04": (
-        "bdb00ac7a636d1dbe30a4a9339d8da58e0500f2c73113ed97baaa373142dc5d5",
-        "b682bd4a108d17fabf1412c9bd644b5f19a0fda9bf740a36a53c7c7cc733d806",
-        "b75c52431778ec5acfc17191fe5c3ff54d0371aec2dfc02c05779c47e29fe6b5",
+        "e5ec38f900b8c498faed35ae2d778b1af7f4aeb6474c9e2790deb5a51b0f264b",
+        "77cd9f0b0b8cf31565101f81eead01c891ac9cfe03e3872f0d1a76622a73d69b",
+        "11901890630a30d155f7aad4529a07b89222d0c61609a662c549e6aaac1c828b",
     ),
     "05": (
-        "998fde0c2604c06db0a4795e159da722845ee86db25bea603a954f393fd3ec12",
-        "6884193af180cbc62264dcf5099eaad0ff8fc1d2db16394ba6d39c148b5f1aa2",
-        "0cead8069778042c9b9b16578e3112859f699db32cfe670f937f1663742627fb",
+        "4476871903dd5f921bca2bf59f7f0df9a7b3e9f20afe497879fb9fd1e9ca4f14",
+        "bf6751f1b5603dff732df50c2bf6e41ad61b0ed6ce8f66b3b90db0753b3ab3f2",
+        "39bb83978533c4e98cf3f53e88ac63413fb9fb67329854654794fa2a986a21df",
     ),
     "06": (
-        "67e0cc9945049de55d4a5c928c091f6391a8628b6a9ed82e305358af74480906",
-        "da308d0dc66e7406fc4ad14f022af24027791cba0f65863a6d450670639ecc7f",
-        "425af03d9ad45648b718b978d9c35e0351a50a2c61a39ceeb01b3c6496abd58b",
+        "7013fb89603faddb53240472949daa32bf5ec475ed57f3d554587c0f8a92e186",
+        "7f4424a3b55794bd940e2c0f7f1d734fe503b838328a9ffb37960036d0258662",
+        "96ee957e58233c2ee77f09a7c2cb374802e00148e3f1ee9e7874ac7c585d33f4",
     ),
     "07": (
-        "4848d93d8aceba5be46d3176c2966572559cd762899555970094c5c775aa7997",
-        "961b7737ae5175532e27c173081e5e754f8dab3b1fcb230fd8b362e87fb38501",
-        "81a2dc688f0c34573fafff0e97b505b4c371e4a76ec923240e557da80b99bdfa",
+        "6c44ac97daab0c21e0ee14ae9478da594033f74d601ff33c99dca23ca9dd2396",
+        "0610920dddef3c0b23b9fb370e0a0e616f1774b32bdfcdddb6b30f2fbece5c87",
+        "7c217d27544a3aeddcca7ec428e2982b4f262431226f769d9e78e43f794487d6",
     ),
     "08": (
-        "9d6550c992f418d18901618eac7b42640bcf5078efde9f4595ebc31405fa86fe",
-        "bb77c986d242020814043b8bd67223bfbaff5abcb62c89ed15ac1ffe2f0c27cd",
-        "ec8b71289a4a3d2ede444675ccfc7b5af2988beca8a663d0b86fc6f81e441587",
+        "04c8cb1f3b42fc45a962bedfc6515f919107eab51d8d3075c69cf8d3890691a1",
+        "15ffb0ce59b8c435e6ed0ee41f6a7a104d28bec8f38d6785cdf65160dae55d5d",
+        "b7576e5fbde4d9f4f4182757251ea8bd923448d5e2b3d3389e0a8806c3c1bc7f",
     ),
 }
 RETASK_EVENT_VARIANTS = tuple(_RETASK_EVENT_VARIANT_SHA256)

@@ -146,12 +146,12 @@ def event_boundary(retask_case, request):
 def test_default_artifacts_and_generated_bytes():
     pins = bounds.retask_event_pins()
     assert sha256(SCHEDULE.read_bytes()).hexdigest() == pins.schedule_sha256 == (
-        '9b9d919b5a657f590ba0e3639f1ecf4e27f1355b78a3e9de726cc2d553a73497'
+        '4ebf547dedbaee248340569318d118e0a8274e6b661083eca8bdc170bc8a597b'
     )
     assert sha256(TEMPLATE.read_bytes()).hexdigest() == pins.template_sha256 == (
-        '1c25a9862ae72d9af9732618fc31d4a22e3d0cb55b1cecdc44628fb9c6c5fce9'
+        '15b9367eec0bd1da7a8a17bedf018cd7b9f0045cc74ddbb91201d3ee1aa46bb4'
     )
-    assert pins.motion_sha256 == 'b0269c0a6892d4a5c208b271e07b026df664f13aa3f38c9ebe48101e2a169b66'
+    assert pins.motion_sha256 == 'a41b4d48b8d5b48b33a084d46c13471dbf0beba8c94f0cc13bddf2a2a18ff9b1'
     generated = bounds.generate_retask_event(mode='sim', world=bounds.WORLD, image=bounds.IMAGE,
                                              profile_path=demo.PROFILE)
     assert (json.dumps(generated, ensure_ascii=False, indent=2) + '\n').encode() == TEMPLATE.read_bytes()
@@ -201,7 +201,7 @@ def test_variant_pins_and_finding_at_boundary(retask_case, event_boundary, tmp_p
     fault, = kwargs['faults']
     baseline, = demo.load_schedule(SCHEDULE)
     assert (fault.kind, fault.at_ms, fault.end_ms) == (baseline.kind, 1000, baseline.end_ms)
-    assert fault.end_ms - fault.at_ms == 280_000
+    assert fault.end_ms - fault.at_ms == 139_000
 
     live, frame, request, finding, context = event_boundary
     request['trigger'] = 'event'
