@@ -72,7 +72,8 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
                 "[id,WhLo,WhHi,sLo,sHi,mask]; retask requires WhHi <= b[0] and sHi <= h[0] "
                 "or h=[] (no hard deadline). Missing b/h is unknown."
             )
-        body = {"model": "local", "temperature": 0, "max_tokens": 512, "messages": [
+        # A retask reply carries a whole plan (~520 tokens); 512 cut the closing brace off the real model's right answer.
+        body = {"model": "local", "temperature": 0, "max_tokens": 1024 if retask_cpu_decision else 512, "messages": [
             {"role": "system", "content": (
                 f"You are the onboard Altair planner. Return one {DECISION_SCHEMA} JSON object with "
                 "schema, request_id, event_id, mission_id, revision, action and params. Echo the current "
