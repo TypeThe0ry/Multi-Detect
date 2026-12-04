@@ -308,6 +308,7 @@ class SitlScenarioTransport:
         self.target_masked = Event()
         self.target_detection = None
         self.target_first_sample = None
+        self.last_look = None
         self.terrain_offset = None
         self.battery_prior = None
         self.battery_params = None
@@ -467,17 +468,21 @@ class SitlScenarioTransport:
             # target. Identity, position estimate and error bound are the injected ones; the body-frame angles
             # are those of the current pose, and the look fails outside the camera cone. captured is this look,
             # first_seen the first successful one.
-            from .x1_target_reobserve import reobserve
+            from .x1_target_reobserve import look
 
-            seen = reobserve(current, vehicle_wgs84_amsl=pose[0], attitude_rpy_rad=pose[1])
+            seen, facts = look(current, vehicle_wgs84_amsl=pose[0], attitude_rpy_rad=pose[1])
+            self.last_look = {**facts, "sampled_ms": sampled_ms, "now_ms": now_ms}
             if seen is None:
                 return None
             previous = self.target_first_sample
             if previous is None or previous[0] is not current:
                 self.target_first_sample = current, now_ms
             # captured is when the pose behind this look was sampled, not when this tick ran.
-            report = project_target_found(seen, observed_ms=now_ms if sampled_ms is None else sampled_ms,
+            # A sample taken after this tick began is, for this tick, taken now.
+            report = project_target_found(seen, observed_ms=now_ms if sampled_ms is None else min(sampled_ms, now_ms),
                                           now_ms=now_ms)
+            if report is None:
+                self.last_look = {**self.last_look, "reason": "stale_sample"}
             return report
         previous = self.target_first_sample
         if previous is None or previous[0] is not current:
@@ -595,6 +600,7 @@ class CollectorScenario:
         self._visible_retask_readback = False
         self._observed_detection_ms = None
         self._deferred_first_seen = None
+        self._deferred_look_reason = None
         if getattr(motion_evidence, "mc_battery", False) and motion_evidence.visible_provider is not None:
             from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_PROFILE_ID
 
@@ -994,6 +1000,13 @@ class CollectorScenario:
                 detection_ready = False
         perception = (self.transport.perception_report(
             now, **({"pose": pose, "sampled_ms": sampled} if deferred else {})) if detection_ready else None)
+        if deferred and detection_ready:
+            reason = (getattr(self.transport, "last_look", None) or {}).get("reason", "no_pose") if pose is not None else "no_pose"
+            if reason != self._deferred_look_reason:
+                self._deferred_look_reason = reason
+                self.record({"message_type": "scenario_deferred_look", "basis": "ASSUMED_SIM", "step": index,
+                             "step_boundary": step_boundary, "boot_ms": boot_ms,
+                             **(getattr(self.transport, "last_look", None) or {}), "receive_monotonic_ns": time.monotonic_ns()})
         events = (self._new_events(samples, observations, wind, perception=perception)
                   if timeline is not None else [])
         if deferred and perception is not None:

@@ -27,26 +27,33 @@ def _body_frd(north, east, down, roll, pitch, yaw):
     return x, y, z
 
 
-def reobserve(detection: Mapping, *, vehicle_wgs84_amsl, attitude_rpy_rad, max_off_axis_deg=MAX_OFF_AXIS_DEG,
-              max_range_m=MAX_RANGE_M):
-    """Return a copy of ``detection`` with bearing/elevation for the current pose, or None.
-
-    Position estimate, error bound, class and track are copied bit for bit.
-    """
+def look(detection: Mapping, *, vehicle_wgs84_amsl, attitude_rpy_rad, max_off_axis_deg=MAX_OFF_AXIS_DEG,
+         max_range_m=MAX_RANGE_M):
+    """(re-observed detection or None, audit facts). The facts say why a look failed."""
     lat, lon, alt = vehicle_wgs84_amsl
     target = detection["position_estimate"]
     if not all(math.isfinite(v) for v in (lat, lon, alt, *attitude_rpy_rad)):
-        return None
+        return None, {"reason": "pose_not_finite"}
     north = math.radians(target["lat_deg"] - lat) * _EARTH_RADIUS_M
     east = math.radians(target["lon_deg"] - lon) * _EARTH_RADIUS_M * math.cos(math.radians((lat + target["lat_deg"]) / 2))
     down = alt - target["alt_amsl_m"]
     x, y, z = _body_frd(north, east, down, *attitude_rpy_rad)
     horizontal = math.hypot(x, y)
     norm = math.hypot(horizontal, z)
+    off_axis = math.degrees(math.acos(max(-1.0, min(1.0, x / norm)))) if norm else 180.0
+    facts = {"range_m": round(norm, 1), "off_axis_deg": round(off_axis, 1)}
     if norm < 1.0 or norm > max_range_m:
-        return None
-    if math.degrees(math.acos(max(-1.0, min(1.0, x / norm)))) > max_off_axis_deg:
-        return None
+        return None, {**facts, "reason": "out_of_range"}
+    if off_axis > max_off_axis_deg:
+        return None, {**facts, "reason": "outside_cone"}
     return {**detection, "bearing_deg": math.degrees(math.atan2(y, x)),
             "elevation_deg": math.degrees(math.atan2(-z, horizontal)),
-            "position_estimate": dict(target)}
+            "position_estimate": dict(target)}, {**facts, "reason": "ok"}
+
+
+def reobserve(detection: Mapping, **kwargs):
+    """Return a copy of ``detection`` with bearing/elevation for the current pose, or None.
+
+    Position estimate, error bound, class and track are copied bit for bit.
+    """
+    return look(detection, **kwargs)[0]
