@@ -12,9 +12,10 @@ import math
 from collections.abc import Mapping
 
 _EARTH_RADIUS_M = 6_378_137.0
-# The camera is on a gimbal (gimbal_control), not fixed on the nose: a stationary target is in its reach unless it is
-# above the airframe's own horizontal plane. The real pointing envelope must come from the calibrated gimbal.
-MAX_ELEVATION_DEG = 10.0
+# The camera is on a gimbal (gimbal_control), not fixed on the nose, and a tailsitter's body axes swing through 90 degrees
+# in the transition. The gimbal reaches a stationary target that is at least this far below the local horizontal,
+# whatever the airframe attitude. The real pointing envelope must come from the calibrated gimbal.
+MIN_DEPRESSION_DEG = 5.0
 # A small marker is not resolved from kilometres away; a look beyond this range is no look.
 MAX_RANGE_M = 500.0
 
@@ -29,7 +30,7 @@ def _body_frd(north, east, down, roll, pitch, yaw):
     return x, y, z
 
 
-def look(detection: Mapping, *, vehicle_wgs84_amsl, attitude_rpy_rad, max_elevation_deg=MAX_ELEVATION_DEG,
+def look(detection: Mapping, *, vehicle_wgs84_amsl, attitude_rpy_rad, min_depression_deg=MIN_DEPRESSION_DEG,
          max_range_m=MAX_RANGE_M):
     """(re-observed detection or None, audit facts). The facts say why a look failed."""
     lat, lon, alt = vehicle_wgs84_amsl
@@ -47,9 +48,11 @@ def look(detection: Mapping, *, vehicle_wgs84_amsl, attitude_rpy_rad, max_elevat
     if norm < 1.0 or norm > max_range_m:
         return None, {**facts, "reason": "out_of_range"}
     elevation = math.degrees(math.atan2(-z, horizontal))
+    depression = math.degrees(math.atan2(down, math.hypot(north, east)))
     facts["elevation_deg"] = round(elevation, 1)
-    if elevation > max_elevation_deg:
-        return None, {**facts, "reason": "above_airframe_plane"}
+    facts["depression_deg"] = round(depression, 1)
+    if depression < min_depression_deg:
+        return None, {**facts, "reason": "not_below_horizon"}
     return {**detection, "bearing_deg": math.degrees(math.atan2(y, x)),
             "elevation_deg": elevation,
             "position_estimate": dict(target)}, {**facts, "reason": "ok"}
