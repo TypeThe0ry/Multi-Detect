@@ -93,10 +93,10 @@ def build(boundary, monkeypatch, *, tamper=False):
 
 def test_deferred_ticket_forecast_then_boundary_candidate(boundary, monkeypatch):
     runtime, live, frame, report, visible_ticket, produce, forecast, requests, slot = build(boundary, monkeypatch)
-    t0 = replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=False)
+    t0 = replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=True)
     try:
         runtime.tick(t0, events=(("target_found", "fault"),),
-                     observations=(("target", report["target_status"], "fault"),), step_boundary=False,
+                     observations=(("target", report["target_status"], "fault"),), step_boundary=True,
                      perception=report, visible_retask=produce, visible_ticket=visible_ticket,
                      visible_forecast=forecast,
                      deferred_boundary=len(live.corridor.legs) + 1)
@@ -117,7 +117,7 @@ def run_deferred(boundary, monkeypatch, *, tamper=False, shrink_forecast=False, 
                  new_event=False):
     runtime, live, frame, report, visible_ticket, produce, forecast, requests, slot = build(
         boundary, monkeypatch, tamper=tamper)
-    t0 = replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=False)
+    t0 = replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=True)
 
     def maybe_small(f, request, r, preview):
         offer = forecast(f, request, r, preview)
@@ -127,7 +127,7 @@ def run_deferred(boundary, monkeypatch, *, tamper=False, shrink_forecast=False, 
 
     try:
         runtime.tick(t0, events=(("target_found", "fault"),),
-                     observations=(("target", report["target_status"], "fault"),), step_boundary=False,
+                     observations=(("target", report["target_status"], "fault"),), step_boundary=True,
                      perception=report, visible_retask=produce, visible_ticket=visible_ticket,
                      visible_forecast=maybe_small,
                      deferred_boundary=len(live.corridor.legs) + 1)
@@ -155,10 +155,10 @@ def test_deferred_refusals(boundary, monkeypatch, kwargs, expected):
 
 def test_boundary_uses_its_own_fresh_look_not_the_leg_start_reading(boundary, monkeypatch):
     runtime, live, frame, report, visible_ticket, produce, forecast, requests, slot = build(boundary, monkeypatch)
-    t0 = replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=False)
+    t0 = replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=True)
     try:
         runtime.tick(t0, events=(("target_found", "fault"),),
-                     observations=(("target", report["target_status"], "fault"),), step_boundary=False,
+                     observations=(("target", report["target_status"], "fault"),), step_boundary=True,
                      perception=report, visible_retask=produce, visible_ticket=visible_ticket,
                      visible_forecast=forecast,
                      deferred_boundary=len(live.corridor.legs) + 1)
@@ -180,10 +180,10 @@ def test_boundary_uses_its_own_fresh_look_not_the_leg_start_reading(boundary, mo
 
 def test_boundary_without_a_fresh_look_does_not_retask(boundary, monkeypatch):
     runtime, live, frame, report, visible_ticket, produce, forecast, requests, slot = build(boundary, monkeypatch)
-    t0 = replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=False)
+    t0 = replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=True)
     try:
         runtime.tick(t0, events=(("target_found", "fault"),),
-                     observations=(("target", report["target_status"], "fault"),), step_boundary=False,
+                     observations=(("target", report["target_status"], "fault"),), step_boundary=True,
                      perception=report, visible_retask=produce, visible_ticket=visible_ticket,
                      visible_forecast=forecast,
                      deferred_boundary=len(live.corridor.legs) + 1)
@@ -199,10 +199,10 @@ def test_boundary_without_a_fresh_look_does_not_retask(boundary, monkeypatch):
 def test_ticket_opened_two_legs_early_waits_through_the_intermediate_boundary(boundary, monkeypatch):
     runtime, live, frame, report, visible_ticket, produce, forecast, requests, slot = build(boundary, monkeypatch)
     legs = len(live.corridor.legs)
-    early = replace(frame, active_motion_index=legs - 1, retask_boundary=False)
+    early = replace(frame, active_motion_index=legs - 1, retask_boundary=True)
     try:
         runtime.tick(early, events=(("target_found", "fault"),),
-                     observations=(("target", report["target_status"], "fault"),), step_boundary=False,
+                     observations=(("target", report["target_status"], "fault"),), step_boundary=True,
                      perception=report, visible_retask=produce, visible_ticket=visible_ticket,
                      visible_forecast=forecast, deferred_boundary=legs + 1)
         assert runtime.pending_deferred and runtime.deferred_boundary == legs + 1

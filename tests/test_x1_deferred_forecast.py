@@ -60,6 +60,5 @@ def test_forecast_needs_an_fw_leg_and_a_deferred_reading(boundary):
     assert early is not None and early.boundary == legs + 1
     for index in (0, legs + 1):
         assert forecast_retask(live, replace(t0, active_motion_index=index), request, reading, preview, **ctx) is None
-    assert forecast_retask(live, replace(t0, retask_boundary=True), request, reading, preview, **ctx) is None
     assert forecast_retask(live, t0, request, replace(reading, first_seen_ms=None), preview, **ctx) is None
     assert forecast_retask(live, t0, request, reading, None, **ctx) is None

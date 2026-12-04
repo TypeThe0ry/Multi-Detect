@@ -418,7 +418,7 @@ class DecisionTick:
         deferred_open = bool(
             event_due and self.retask_deferred and visible_forecast is not None and type(deferred_boundary) is int
             and self.scoped_retask_task is not None and self.tool_runner is not None
-            and step_boundary is not True and last_event is not None and last_event["type"] == "target_found")
+            and step_boundary is True and last_event is not None and last_event["type"] == "target_found")
         request = self.executor.open_request(snapshot, run_id=self.run_id, hold_refs=tuple(holds),
                                              remaining_plan_sha256=self.plan_digest if event_due else remaining_sha,
                                              mission_progress=progress,

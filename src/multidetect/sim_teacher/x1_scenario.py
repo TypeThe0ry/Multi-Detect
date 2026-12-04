@@ -290,9 +290,10 @@ def wind_baseline(world_sdf):
     return f"/world/{name}/wind", velocity
 
 
-# SITL-only: a deferred ticket opens when at most this much of the route is left before the retask boundary,
-# so the slowest cruise still reaches the boundary inside the ticket window (RETASK_CPU_DECISION_MS).
-DEFERRED_OPEN_WITHIN_M = 340.0
+# SITL-only: a deferred ticket opens, on a serial boundary tick (the only ticks with verified v2 evidence), when at
+# most this much of the route is left before the retask boundary, so cruise reaches that boundary inside the
+# ticket window (RETASK_CPU_DECISION_MS).
+DEFERRED_OPEN_WITHIN_M = 460.0
 
 
 def remaining_route_m(legs, index, position_ne):
@@ -990,7 +991,7 @@ class CollectorScenario:
             detection_ready = (step_boundary and index == detect_index and vtol.get("vtol_state") == 4
                                and position is not None and math.dist(position[:2], edge) <= 28)
             detection_ready |= self._observed_detection_ms is not None
-            if deferred and not step_boundary and vtol.get("vtol_state") == 4 and position is not None:
+            if deferred and step_boundary and vtol.get("vtol_state") == 4 and position is not None:
                 # From where the rest of the route to the retask boundary is short enough for one ticket
                 # window, the finding is looked at, not only at the boundary.
                 detection_ready |= remaining_route_m(scoped_corridor.legs, index, position[:2]) <= DEFERRED_OPEN_WITHIN_M

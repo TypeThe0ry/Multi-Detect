@@ -487,7 +487,6 @@ def forecast_retask(live, frame, request, reading, preview, *, task, route_slot,
         or not 1 <= index <= len(live.corridor.legs)
         or route_slot.end is not None
         or frame.revision != 1
-        or frame.retask_boundary is True
         or frame.vtol_state != "fw"
         or "retask" not in request["actions"]
         or reading.first_seen_ms is None
