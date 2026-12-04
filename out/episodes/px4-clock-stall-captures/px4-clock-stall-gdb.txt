@@ -1,0 +1,2 @@
+=== GDB snapshot ===
+PX4 gdb not run: docker top succeeded but found no PX4 process.

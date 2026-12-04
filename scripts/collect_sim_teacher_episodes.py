@@ -970,6 +970,8 @@ class CollectionPlan:
     gimbal_host_pose_20ms: bool = False
     # Host-mode feed-forward: solve the horizon for the body attitude this many seconds ahead (gyro rates).
     gimbal_host_preview_s: float = 0.0
+    # SITL-only, pinned by the ASSUMED_SIM retask template: idle PX4 seconds on the pad before arming.
+    pad_hold_s: float = 0.0
     track_targets: tuple[WorldTarget, ...] = ()
     gimbal_eval_track_step: int | None = None
     # Opt-in: track a separate planned point during each of the first N FW reposition legs.
@@ -1001,6 +1003,9 @@ class CollectionPlan:
                 or self.gimbal_host_preview_s > 0 and (self.gimbal_bridge_stabilize or self.gimbal_mode != "lock"
                                                         or self.airframe != "delta_tailsitter_gimbal_cam")):
             raise ValueError("gimbal_host_preview_s must be in [0, 0.5] and needs X1 host-mode lock stabilization")
+        if type(self.pad_hold_s) not in (int, float) or not 0.0 <= self.pad_hold_s <= 120.0 or (
+                self.pad_hold_s and (self.airframe != "delta_tailsitter_gimbal_cam" or self.attach_container is not None)):
+            raise ValueError("pad_hold_s must be in [0, 120] and needs an X1 launched container")
         if any(not isinstance(target, WorldTarget) for target in self.track_targets):
             raise ValueError("track_targets must contain WorldTarget values")
         if self.gimbal_eval_track_step is not None and (
@@ -1051,6 +1056,8 @@ class CollectionPlan:
             result.pop("gimbal_host_pose_20ms")
         if not self.gimbal_host_preview_s:
             result.pop("gimbal_host_preview_s")
+        if not self.pad_hold_s:
+            result.pop("pad_hold_s")
         result["requested_image"] = self.requested_image or self.image
         result["image_identity_status"] = "content_verified" if self.runtime_image_verification else "planned_reference"
         altitude, source = _takeoff_altitude_for_plan(self)
@@ -3286,6 +3293,23 @@ def _x1_retask_timeout_s(command) -> float:
     if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
         raise ValueError("X1 replacement command requires a positive finite x1_retask_timeout_s")
     return float(value)
+
+
+def _hold_on_pad(reader, seconds: float) -> None:
+    """Idle on the pad until PX4's own clock has advanced ``seconds`` (disarmed; no energy is spent)."""
+    start_ns = _pose_sim_stamp_ns(reader.state)
+    started = time.monotonic()
+    wall_limit = _sim_teacher_hard_wall_timeout_s()
+    while time.monotonic() - started < wall_limit:
+        reader.raise_if_failed()
+        stamp_ns = _pose_sim_stamp_ns(reader.state)
+        if start_ns is None:
+            start_ns = stamp_ns
+        elif stamp_ns is not None and stamp_ns - start_ns >= round(seconds * 1e9):
+            _progress("pad_hold_complete", pad_hold_s=seconds, sim_stamp_ns=stamp_ns)
+            return
+        time.sleep(0.2)
+    raise RuntimeError("pad hold exceeded its wall timeout")
 
 
 def _wait_x1_retask_orbit(command, deadline: _X1RetaskDeadline) -> dict[str, Any]:
@@ -8976,6 +9000,8 @@ def run_episode(
                 # SYS_STATUS becomes healthy.  The bounded helper retries and
                 # waits for the armed heartbeat, avoiding a false takeoff
                 # timeout while preserving PX4's pre-arm checks.
+                if plan.pad_hold_s:
+                    _hold_on_pad(mav_reader, plan.pad_hold_s)
                 if isinstance(executor, FixedWingVtolExecutor):
                     confirmed_arm = _arm(
                         telemetry_connection,

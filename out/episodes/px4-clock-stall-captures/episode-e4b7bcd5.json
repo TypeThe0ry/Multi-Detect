@@ -1,0 +1,644 @@
+{
+  "schema_version": 1,
+  "container_name": "md-sim-teacher-episode",
+  "reason": "TimeoutError: PX4 simulation clock stalled",
+  "captured_before_container_removal": true,
+  "px4_clock_diagnostics": null,
+  "capture_budget": {
+    "gdb_total_timeout_s": 30.0,
+    "topic_probe_timeout_s_per_sample": 13.0,
+    "topic_probe_timeout_s_total": 26.0,
+    "delay_s": 3.0,
+    "ordering": [
+      "process_threads_and_transport_procfs",
+      "px4_gdb",
+      "gz_gdb",
+      "clock_topic_info",
+      "clock_topic_sample",
+      "world_stats_topic_sample"
+    ]
+  },
+  "samples": [
+    {
+      "label": "deadline",
+      "host_load_average": [
+        41.96,
+        37.41,
+        38.31
+      ],
+      "host_core_count": 96,
+      "host_load_per_core": [
+        0.4371,
+        0.3897,
+        0.3991
+      ],
+      "transport_probe_order": [
+        "proc_net_sockets",
+        "process_threads",
+        "gz_topic_info"
+      ],
+      "transport_sockets": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "sh",
+          "-c",
+          "self_pid=$$\nfor d in /proc/[0-9]*; do\n  [ -r \"$d/cmdline\" ] || continue\n  pid=${d##*/}; [ \"$pid\" = \"$self_pid\" ] && continue\n  cmd=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null || true)\n  case \"$cmd\" in\n    /opt/px4-gazebo/bin/px4\\ -i\\ 0*) owner=px4 ;;\n    \"gz sim\"*) owner=gz ;;\n    *) continue ;;\n  esac\n  printf 'P\\t%s\\t%s\\n' \"$owner\" \"$pid\"\n  for fd in \"$d\"/fd/[0-9]*; do\n    link=$(readlink \"$fd\" 2>/dev/null || true)\n    case \"$link\" in socket:\\[*\\]) inode=${link#socket:[}; inode=${inode%]} ;; *) continue ;; esac\n    for net in \"$d\"/net/tcp \"$d\"/net/tcp6; do\n      [ -r \"$net\" ] || continue\n      while read -r sl laddr raddr st tx_queue rx_queue tr tm retr uid timeout row_inode rest; do\n        [ \"$sl\" = \"sl\" ] && continue\n        [ -n \"$sl\" ] || continue\n        [ \"$row_inode\" = \"$inode\" ] || continue\n        printf 'S\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$owner\" \"$pid\" \"$cmd\" \"${fd##*/}\" \"$inode\" \"$st\" \"$tx_queue:$rx_queue\" \"$laddr\" \"$raddr\"\n      done < \"$net\"\n    done\n  done\ndone\nif command -v ss >/dev/null 2>&1; then\n  ss -tanp 2>/dev/null | while IFS= read -r line; do printf 'SS\\t%s\\n' \"$line\"; done\nfi"
+        ],
+        "timeout_s": 3.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'sh', '-c', 'self_pid=$$\\nfor d in /proc/[0-9]*; do\\n  [ -r \"$d/cmdline\" ] || continue\\n  pid=${d##*/}; [ \"$pid\" = \"$self_pid\" ] && continue\\n  cmd=$(tr \\'\\\\0\\' \\' \\' < \"$d/cmdline\" 2>/dev/null || true)\\n  case \"$cmd\" in\\n    /opt/px4-gazebo/bin/px4\\\\ -i\\\\ 0*) owner=px4 ;;\\n    \"gz sim\"*) owner=gz ;;\\n    *) continue ;;\\n  esac\\n  printf \\'P\\\\t%s\\\\t%s\\\\n\\' \"$owner\" \"$pid\"\\n  for fd in \"$d\"/fd/[0-9]*; do\\n    link=$(readlink \"$fd\" 2>/dev/null || true)\\n    case \"$link\" in socket:\\\\[*\\\\]) inode=${link#socket:[}; inode=${inode%]} ;; *) continue ;; esac\\n    for net in \"$d\"/net/tcp \"$d\"/net/tcp6; do\\n      [ -r \"$net\" ] || continue\\n      while read -r sl laddr raddr st tx_queue rx_queue tr tm retr uid timeout row_inode rest; do\\n        [ \"$sl\" = \"sl\" ] && continue\\n        [ -n \"$sl\" ] || continue\\n        [ \"$row_inode\" = \"$inode\" ] || continue\\n        printf \\'S\\\\t%s\\\\t%s\\\\t%s\\\\t%s\\\\t%s\\\\t%s\\\\t%s\\\\t%s\\\\t%s\\\\n\\' \"$owner\" \"$pid\" \"$cmd\" \"${fd##*/}\" \"$inode\" \"$st\" \"$tx_queue:$rx_queue\" \"$laddr\" \"$raddr\"\\n      done < \"$net\"\\n    done\\n  done\\ndone\\nif command -v ss >/dev/null 2>&1; then\\n  ss -tanp 2>/dev/null | while IFS= read -r line; do printf \\'SS\\\\t%s\\\\n\\' \"$line\"; done\\nfi']",
+        "timed_out": false,
+        "sockets": [],
+        "process_ids": [],
+        "ss_available": false,
+        "ss_output": [],
+        "ss_process_socket_count": 0,
+        "collection_path": "in_container_proc_net",
+        "sample_wall_time": 1796413048.5906868
+      },
+      "process_threads": {
+        "command": [
+          "docker",
+          "top",
+          "md-sim-teacher-episode",
+          "-eo",
+          "pid,args"
+        ],
+        "timeout_s": 3.0,
+        "returncode": 0,
+        "stdout": "PID COMMAND\n1234 px4\n",
+        "stderr": "",
+        "timed_out": false,
+        "collection_path": "host_proc",
+        "host_pids": [
+          1234
+        ],
+        "sample_wall_time": 1796413048.591046,
+        "threads": {
+          "px4": [],
+          "gz": []
+        }
+      },
+      "captured_wall_time": 1796413048.591046,
+      "px4_process_status": "gone",
+      "gz_process_status": "gone",
+      "cpu_stat": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "sh",
+          "-c",
+          "for f in /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/cpu/cpu.stat; do [ -r \"$f\" ] && cat \"$f\" && exit 0; done; exit 44"
+        ],
+        "timeout_s": 1.5,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'sh', '-c', 'for f in /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/cpu/cpu.stat; do [ -r \"$f\" ] && cat \"$f\" && exit 0; done; exit 44']",
+        "timed_out": false
+      },
+      "memory_events": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "sh",
+          "-c",
+          "for f in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory/memory.events; do [ -r \"$f\" ] && cat \"$f\" && exit 0; done; exit 44"
+        ],
+        "timeout_s": 1.5,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'sh', '-c', 'for f in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory/memory.events; do [ -r \"$f\" ] && cat \"$f\" && exit 0; done; exit 44']",
+        "timed_out": false
+      },
+      "px4_work_queue_status": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "/opt/px4-gazebo/bin/px4-work_queue",
+          "status"
+        ],
+        "timeout_s": 4.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', '/opt/px4-gazebo/bin/px4-work_queue', 'status']",
+        "timed_out": false
+      },
+      "px4_listener_sensor_combined": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "/opt/px4-gazebo/bin/px4-listener",
+          "sensor_combined"
+        ],
+        "timeout_s": 3.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', '/opt/px4-gazebo/bin/px4-listener', 'sensor_combined']",
+        "timed_out": false
+      },
+      "px4_listener_vehicle_status": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "/opt/px4-gazebo/bin/px4-listener",
+          "vehicle_status"
+        ],
+        "timeout_s": 3.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', '/opt/px4-gazebo/bin/px4-listener', 'vehicle_status']",
+        "timed_out": false
+      },
+      "gz_clock_topic_info": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "gz",
+          "topic",
+          "-i",
+          "-t",
+          "/world/default/clock"
+        ],
+        "timeout_s": 3.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'gz', 'topic', '-i', '-t', '/world/default/clock']",
+        "timed_out": false,
+        "publishers": [],
+        "subscribers": [],
+        "publisher_count": 0,
+        "subscriber_count": 0
+      },
+      "gz_clock": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "timeout",
+          "5s",
+          "gz",
+          "topic",
+          "-e",
+          "-n",
+          "1",
+          "-t",
+          "/world/default/clock"
+        ],
+        "timeout_s": 6.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'timeout', '5s', 'gz', 'topic', '-e', '-n', '1', '-t', '/world/default/clock']",
+        "timed_out": false,
+        "sim_time_s": [],
+        "latest_sim_time_s": null
+      },
+      "gz_world_stats": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "timeout",
+          "3s",
+          "gz",
+          "topic",
+          "-e",
+          "-n",
+          "1",
+          "-t",
+          "/world/default/stats"
+        ],
+        "timeout_s": 4.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'timeout', '3s', 'gz', 'topic', '-e', '-n', '1', '-t', '/world/default/stats']",
+        "timed_out": false,
+        "paused": null,
+        "sim_time_s": []
+      }
+    },
+    {
+      "label": "after_3s",
+      "host_load_average": [
+        45.09,
+        38.13,
+        38.54
+      ],
+      "host_core_count": 96,
+      "host_load_per_core": [
+        0.4697,
+        0.3972,
+        0.4015
+      ],
+      "transport_probe_order": [
+        "proc_net_sockets",
+        "process_threads",
+        "gz_topic_info"
+      ],
+      "transport_sockets": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "sh",
+          "-c",
+          "self_pid=$$\nfor d in /proc/[0-9]*; do\n  [ -r \"$d/cmdline\" ] || continue\n  pid=${d##*/}; [ \"$pid\" = \"$self_pid\" ] && continue\n  cmd=$(tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null || true)\n  case \"$cmd\" in\n    /opt/px4-gazebo/bin/px4\\ -i\\ 0*) owner=px4 ;;\n    \"gz sim\"*) owner=gz ;;\n    *) continue ;;\n  esac\n  printf 'P\\t%s\\t%s\\n' \"$owner\" \"$pid\"\n  for fd in \"$d\"/fd/[0-9]*; do\n    link=$(readlink \"$fd\" 2>/dev/null || true)\n    case \"$link\" in socket:\\[*\\]) inode=${link#socket:[}; inode=${inode%]} ;; *) continue ;; esac\n    for net in \"$d\"/net/tcp \"$d\"/net/tcp6; do\n      [ -r \"$net\" ] || continue\n      while read -r sl laddr raddr st tx_queue rx_queue tr tm retr uid timeout row_inode rest; do\n        [ \"$sl\" = \"sl\" ] && continue\n        [ -n \"$sl\" ] || continue\n        [ \"$row_inode\" = \"$inode\" ] || continue\n        printf 'S\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$owner\" \"$pid\" \"$cmd\" \"${fd##*/}\" \"$inode\" \"$st\" \"$tx_queue:$rx_queue\" \"$laddr\" \"$raddr\"\n      done < \"$net\"\n    done\n  done\ndone\nif command -v ss >/dev/null 2>&1; then\n  ss -tanp 2>/dev/null | while IFS= read -r line; do printf 'SS\\t%s\\n' \"$line\"; done\nfi"
+        ],
+        "timeout_s": 3.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'sh', '-c', 'self_pid=$$\\nfor d in /proc/[0-9]*; do\\n  [ -r \"$d/cmdline\" ] || continue\\n  pid=${d##*/}; [ \"$pid\" = \"$self_pid\" ] && continue\\n  cmd=$(tr \\'\\\\0\\' \\' \\' < \"$d/cmdline\" 2>/dev/null || true)\\n  case \"$cmd\" in\\n    /opt/px4-gazebo/bin/px4\\\\ -i\\\\ 0*) owner=px4 ;;\\n    \"gz sim\"*) owner=gz ;;\\n    *) continue ;;\\n  esac\\n  printf \\'P\\\\t%s\\\\t%s\\\\n\\' \"$owner\" \"$pid\"\\n  for fd in \"$d\"/fd/[0-9]*; do\\n    link=$(readlink \"$fd\" 2>/dev/null || true)\\n    case \"$link\" in socket:\\\\[*\\\\]) inode=${link#socket:[}; inode=${inode%]} ;; *) continue ;; esac\\n    for net in \"$d\"/net/tcp \"$d\"/net/tcp6; do\\n      [ -r \"$net\" ] || continue\\n      while read -r sl laddr raddr st tx_queue rx_queue tr tm retr uid timeout row_inode rest; do\\n        [ \"$sl\" = \"sl\" ] && continue\\n        [ -n \"$sl\" ] || continue\\n        [ \"$row_inode\" = \"$inode\" ] || continue\\n        printf \\'S\\\\t%s\\\\t%s\\\\t%s\\\\t%s\\\\t%s\\\\t%s\\\\t%s\\\\t%s\\\\t%s\\\\n\\' \"$owner\" \"$pid\" \"$cmd\" \"${fd##*/}\" \"$inode\" \"$st\" \"$tx_queue:$rx_queue\" \"$laddr\" \"$raddr\"\\n      done < \"$net\"\\n    done\\n  done\\ndone\\nif command -v ss >/dev/null 2>&1; then\\n  ss -tanp 2>/dev/null | while IFS= read -r line; do printf \\'SS\\\\t%s\\\\n\\' \"$line\"; done\\nfi']",
+        "timed_out": false,
+        "sockets": [],
+        "process_ids": [],
+        "ss_available": false,
+        "ss_output": [],
+        "ss_process_socket_count": 0,
+        "collection_path": "in_container_proc_net",
+        "sample_wall_time": 1796413051.5974393
+      },
+      "process_threads": {
+        "command": [
+          "docker",
+          "top",
+          "md-sim-teacher-episode",
+          "-eo",
+          "pid,args"
+        ],
+        "timeout_s": 3.0,
+        "returncode": 0,
+        "stdout": "PID COMMAND\n1234 px4\n",
+        "stderr": "",
+        "timed_out": false,
+        "collection_path": "host_proc",
+        "host_pids": [
+          1234
+        ],
+        "sample_wall_time": 1796413051.5976133,
+        "threads": {
+          "px4": [],
+          "gz": []
+        }
+      },
+      "captured_wall_time": 1796413051.5976133,
+      "px4_process_status": "gone",
+      "gz_process_status": "gone",
+      "cpu_stat": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "sh",
+          "-c",
+          "for f in /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/cpu/cpu.stat; do [ -r \"$f\" ] && cat \"$f\" && exit 0; done; exit 44"
+        ],
+        "timeout_s": 1.5,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'sh', '-c', 'for f in /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/cpu/cpu.stat; do [ -r \"$f\" ] && cat \"$f\" && exit 0; done; exit 44']",
+        "timed_out": false
+      },
+      "memory_events": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "sh",
+          "-c",
+          "for f in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory/memory.events; do [ -r \"$f\" ] && cat \"$f\" && exit 0; done; exit 44"
+        ],
+        "timeout_s": 1.5,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'sh', '-c', 'for f in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory/memory.events; do [ -r \"$f\" ] && cat \"$f\" && exit 0; done; exit 44']",
+        "timed_out": false
+      },
+      "px4_work_queue_status": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "/opt/px4-gazebo/bin/px4-work_queue",
+          "status"
+        ],
+        "timeout_s": 4.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', '/opt/px4-gazebo/bin/px4-work_queue', 'status']",
+        "timed_out": false
+      },
+      "px4_listener_sensor_combined": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "/opt/px4-gazebo/bin/px4-listener",
+          "sensor_combined"
+        ],
+        "timeout_s": 3.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', '/opt/px4-gazebo/bin/px4-listener', 'sensor_combined']",
+        "timed_out": false
+      },
+      "px4_listener_vehicle_status": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "/opt/px4-gazebo/bin/px4-listener",
+          "vehicle_status"
+        ],
+        "timeout_s": 3.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', '/opt/px4-gazebo/bin/px4-listener', 'vehicle_status']",
+        "timed_out": false
+      },
+      "gz_clock_topic_info": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "gz",
+          "topic",
+          "-i",
+          "-t",
+          "/world/default/clock"
+        ],
+        "timeout_s": 3.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'gz', 'topic', '-i', '-t', '/world/default/clock']",
+        "timed_out": false,
+        "publishers": [],
+        "subscribers": [],
+        "publisher_count": 0,
+        "subscriber_count": 0
+      },
+      "gz_clock": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "timeout",
+          "5s",
+          "gz",
+          "topic",
+          "-e",
+          "-n",
+          "1",
+          "-t",
+          "/world/default/clock"
+        ],
+        "timeout_s": 6.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'timeout', '5s', 'gz', 'topic', '-e', '-n', '1', '-t', '/world/default/clock']",
+        "timed_out": false,
+        "sim_time_s": [],
+        "latest_sim_time_s": null
+      },
+      "gz_world_stats": {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "timeout",
+          "3s",
+          "gz",
+          "topic",
+          "-e",
+          "-n",
+          "1",
+          "-t",
+          "/world/default/stats"
+        ],
+        "timeout_s": 4.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'timeout', '3s', 'gz', 'topic', '-e', '-n', '1', '-t', '/world/default/stats']",
+        "timed_out": false,
+        "paused": null,
+        "sim_time_s": []
+      }
+    }
+  ],
+  "futex_owner_configuration": {
+    "status": "disabled",
+    "source": "MD_PX4_STALL_FUTEX_LAYOUT_PROOF",
+    "reason": "no layout proof configured"
+  },
+  "analysis": {
+    "gz_clock_advanced": "unknown",
+    "px4_process_status": "px4_gone",
+    "px4_gone": true,
+    "gz_clock_samples_s": [
+      null,
+      null
+    ],
+    "gz_world_paused_samples": [
+      null,
+      null
+    ],
+    "gz_world_pause_state_observed": false,
+    "gz_world_stopped_while_unpaused": false,
+    "gz_runner_stack_classification": [
+      {
+        "snapshot": "snapshot",
+        "classification": "not_observed",
+        "publish_stats_frame_observed": false,
+        "step_frame_observed": false,
+        "mutex_wait_frame_observed": false
+      }
+    ],
+    "gz_publish_stats_mutex_wait_observed": false,
+    "gz_publish_stats_mutex_wait_both_snapshots": false,
+    "sensor_progress": {
+      "imu": {
+        "before": {
+          "timestamps": [],
+          "latest_timestamp": null,
+          "observed": false,
+          "probe_returncode": null,
+          "probe_timed_out": false
+        },
+        "after": {
+          "timestamps": [],
+          "latest_timestamp": null,
+          "observed": false,
+          "probe_returncode": null,
+          "probe_timed_out": false
+        },
+        "advanced": "unknown"
+      },
+      "vehicle_status": {
+        "before": {
+          "timestamps": [],
+          "latest_timestamp": null,
+          "observed": false,
+          "probe_returncode": null,
+          "probe_timed_out": false
+        },
+        "after": {
+          "timestamps": [],
+          "latest_timestamp": null,
+          "observed": false,
+          "probe_returncode": null,
+          "probe_timed_out": false
+        },
+        "advanced": "unknown"
+      },
+      "camera": {
+        "advanced": "unknown",
+        "reason": "camera topic is not probed by the stall capture"
+      }
+    },
+    "camera_progress": {
+      "advanced": "unknown",
+      "reason": "camera topic is not probed by the stall capture"
+    },
+    "imu_progress": {
+      "before": {
+        "timestamps": [],
+        "latest_timestamp": null,
+        "observed": false,
+        "probe_returncode": null,
+        "probe_timed_out": false
+      },
+      "after": {
+        "timestamps": [],
+        "latest_timestamp": null,
+        "observed": false,
+        "probe_returncode": null,
+        "probe_timed_out": false
+      },
+      "advanced": "unknown"
+    },
+    "sample_interval_s": 3.006567,
+    "thread_deltas": [],
+    "clock_driver_threads": [],
+    "clock_driver_coverage_complete": false,
+    "px4_thread_progress": false,
+    "px4_threads_appear_blocked": false,
+    "px4_blocked_clock_driver_threads": [],
+    "px4_blocked_threads": [],
+    "shared_futex_addresses": {},
+    "clock_thread_top_frames": [],
+    "clock_reception_threads": [],
+    "clock_callback_threads": [],
+    "reception_thread_classification": "unknown",
+    "callback_thread_classification": "not_observed",
+    "transport_topic_info": [
+      {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "gz",
+          "topic",
+          "-i",
+          "-t",
+          "/world/default/clock"
+        ],
+        "timeout_s": 3.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'gz', 'topic', '-i', '-t', '/world/default/clock']",
+        "timed_out": false,
+        "publishers": [],
+        "subscribers": [],
+        "publisher_count": 0,
+        "subscriber_count": 0
+      },
+      {
+        "command": [
+          "docker",
+          "exec",
+          "md-sim-teacher-episode",
+          "gz",
+          "topic",
+          "-i",
+          "-t",
+          "/world/default/clock"
+        ],
+        "timeout_s": 3.0,
+        "error": "AssertionError: ['docker', 'exec', 'md-sim-teacher-episode', 'gz', 'topic', '-i', '-t', '/world/default/clock']",
+        "timed_out": false,
+        "publishers": [],
+        "subscribers": [],
+        "publisher_count": 0,
+        "subscriber_count": 0
+      }
+    ],
+    "transport_socket_rx_queue_bytes": {
+      "px4": [
+        0,
+        0
+      ],
+      "gz": [
+        0,
+        0
+      ]
+    },
+    "transport_socket_rx_queue_delta_bytes": {
+      "px4": 0,
+      "gz": 0
+    },
+    "transport_socket_rx_queue_changes": [],
+    "transport_probe_can_disturb_state": true,
+    "transport_probe_note": "gz topic -i registers and leaves a transient node. Discovery threads may show OnEndRegistration caused by this probe; transport discovery was read before thread/socket state, so those discovery frames are probe-affected and should not be treated as the stall itself.",
+    "messages_stopped_arriving": false,
+    "callback_blocked": false,
+    "callback_blocked_candidate": false,
+    "px4_client_failures": [],
+    "px4_runnable_clock_driver_threads_with_high_wait": [],
+    "cgroup_cpu_throttling_increased": false,
+    "host_load_observed": [
+      [
+        41.96,
+        37.41,
+        38.31
+      ],
+      [
+        45.09,
+        38.13,
+        38.54
+      ]
+    ],
+    "host_load_per_core_observed": [
+      [
+        0.4371,
+        0.3897,
+        0.3991
+      ],
+      [
+        0.4697,
+        0.3972,
+        0.4015
+      ]
+    ],
+    "supports": {
+      "bridge_input_or_lockstep_path": false,
+      "px4_thread_block": false,
+      "messages_stopped_arriving": false,
+      "callback_blocked": false,
+      "scheduling_starvation": false,
+      "gz_publish_stats_mutex_wait": false
+    },
+    "limits": [
+      "Gazebo clock advancing while PX4 clock-driving threads are idle supports a bridge/lockstep boundary, but cannot separate bridge input loss from a PX4-side blocked thread.",
+      "Host load per CPU and cgroup counters are context; starvation support comes from runnable clock-driving threads' scheduler wait and on-CPU deltas.",
+      "The gz topic -i transport probe is stateful: it briefly registers a node and may produce OnEndRegistration discovery frames; those frames are reported as probe-affected.",
+      "WorldStatistics pause state is sampled read-only and may be unavailable if the stats topic does not publish during the stall.",
+      "Camera frames are not directly probed by this capture; camera progress remains unknown unless a separate evidence path records frames.",
+      "PublishStats/Step classification is based only on visible Gazebo GDB frames; it does not identify the mutex owner or prove deadlock."
+    ]
+  },
+  "write_error": "FileNotFoundError: episode directory is unavailable: out/episodes/episode",
+  "gdb": {
+    "pid": null,
+    "timeout_s": 30.0,
+    "snapshots": [
+      {
+        "label": "snapshot",
+        "pid": null,
+        "timeout_s": 30.0,
+        "status": "px4_gone",
+        "error": "docker top succeeded but found no PX4 process"
+      }
+    ],
+    "status": "px4_gone",
+    "error": "docker top succeeded but found no PX4 process",
+    "output_path": "out/episodes/px4-clock-stall-captures/px4-clock-stall-gdb.txt"
+  },
+  "gz_gdb": {
+    "pid": null,
+    "timeout_s": 30.0,
+    "snapshots": [
+      {
+        "label": "snapshot",
+        "pid": null,
+        "timeout_s": 30.0,
+        "status": "gz_gone",
+        "error": "docker top succeeded but found no Gazebo process"
+      }
+    ],
+    "status": "gz_gone",
+    "error": "docker top succeeded but found no Gazebo process",
+    "output_path": "out/episodes/px4-clock-stall-captures/px4-clock-stall-gz-gdb.txt"
+  },
+  "gdb_output_path": "out/episodes/px4-clock-stall-captures/px4-clock-stall-gdb.txt",
+  "gz_gdb_output_path": "out/episodes/px4-clock-stall-captures/px4-clock-stall-gz-gdb.txt",
+  "path": "out/episodes/px4-clock-stall-captures/episode-e4b7bcd5.json"
+}

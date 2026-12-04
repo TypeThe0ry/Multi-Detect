@@ -687,6 +687,7 @@ def load_assumed_sim(
                                                       **raw["px4_native_parameters"]["value"]}}
     if fault == "target_found":
         state["airborne_retask"] = raw["airborne_retask"]["value"]
+        state["pad_hold_s"] = raw.get("scope", {}).get("pad_hold_s", 0)
     if "battery_capacity_wh" in package.document["budget"]:
         raise ValueError("ASSUMED_SIM requires the base mission without a battery capacity override")
     document = {**package.document, "budget": {**package.document["budget"], "battery_capacity_wh": capacity}}
@@ -1629,6 +1630,8 @@ def run(args, *, post, launch=fly):
                     # FW airspeed pins are already in assumed["parameters"]. Extra
                     # manifest-only parameters are measured, not changed. In
                     # particular do not alter the shared MC RTL return altitude.
+                if assumed.get("pad_hold_s"):
+                    collector_plan = replace(collector_plan, pad_hold_s=float(assumed["pad_hold_s"]))
                 collector_plan = replace(collector_plan, extra_sim_params=(
                     *collector_plan.extra_sim_params,
                     *((key, str(value)) for key, value in assumed["parameters"].items()),

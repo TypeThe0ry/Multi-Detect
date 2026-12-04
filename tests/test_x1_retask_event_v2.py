@@ -158,8 +158,9 @@ def test_default_artifacts_and_generated_bytes():
 
 
 def test_variants_are_distinct():
-    assert bounds.RETASK_EVENT_VARIANTS == tuple(f'{i:02}' for i in range(1, 9))
-    pins = [bounds.retask_event_pins(variant) for variant in (None, *bounds.RETASK_EVENT_VARIANTS)]
+    finding_variants = tuple(f'{i:02}' for i in range(1, 9))
+    assert bounds.RETASK_EVENT_VARIANTS == (*finding_variants, *(f't{v}' for v in finding_variants))
+    pins = [bounds.retask_event_pins(variant) for variant in (None, *finding_variants)]
     for field in ('schedule_sha256', 'template_sha256', 'motion_sha256'):
         assert len({getattr(pin, field) for pin in pins}) == len(pins)
     findings = [demo.load_schedule(ROOT / pin.schedule)[0].values for pin in pins[1:]]
@@ -400,3 +401,24 @@ def test_tick_parity_and_cas(event_boundary, variant):
         assert scoped_retask_chain(trace, captured, parity)['missing_or_invalid'] == 'install_and_readback'
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize('number', [f'{i:02}' for i in range(1, 9)])
+def test_pad_hold_variant_changes_only_the_pinned_hold(number):
+    variant = f't{number}'
+    base, hold = bounds.retask_event_pins(number), bounds.retask_event_pins(variant)
+    assert (hold.schedule, hold.schedule_sha256, hold.motion_sha256) == (
+        base.schedule, base.schedule_sha256, base.motion_sha256)
+    assert hold.bounds.endswith(f'-{variant}.json') and hold.template_sha256 != base.template_sha256
+    template = ROOT / hold.bounds
+    assert sha256(template.read_bytes()).hexdigest() == hold.template_sha256
+    generated = bounds.generate_retask_event(mode='sim', world=bounds.WORLD, image=bounds.IMAGE,
+                                             profile_path=demo.PROFILE, retask_variant=variant)
+    assert (json.dumps(generated, ensure_ascii=False, indent=2) + '\n').encode() == template.read_bytes()
+    reference = bounds.generate_retask_event(mode='sim', world=bounds.WORLD, image=bounds.IMAGE,
+                                             profile_path=demo.PROFILE, retask_variant=number)
+    seconds = generated['scope'].pop('pad_hold_s')
+    assert 20 <= seconds <= 60 and generated == reference
+    assert 'pad_hold_s' not in reference['scope']
+    # 540 s budget minus the pad hold leaves less than the 304 s path plus the 90 s time reserve at the ticket.
+    assert 540 - (140 + seconds) < 304 + 90 + 6

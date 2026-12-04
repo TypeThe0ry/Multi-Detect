@@ -135,12 +135,34 @@ _RETASK_EVENT_VARIANT_SHA256 = {
     ),
 }
 RETASK_EVENT_VARIANTS = tuple(_RETASK_EVENT_VARIANT_SHA256)
+# Time-tight variants tNN reuse the finding schedule and motion pin of variant NN. The vehicle idles on the pad for
+# the pinned number of PX4 seconds before arming, so the remaining plan time at the boundary ticket (budget minus
+# PX4 uptime) falls below the retask path plus time reserve (394 s): the retask proposal stays offered while the
+# oracle and executor both refuse it. SITL only; the hold is part of the pinned template bytes.
+_RETASK_PAD_HOLD_S = {"t01": 24, "t02": 28, "t03": 32, "t04": 36, "t05": 40, "t06": 44, "t07": 48, "t08": 52}
+_RETASK_PAD_HOLD_TEMPLATE_SHA256 = {
+    "t01": "9db5a5be6a24b5b939392ea01c082998fb1510503c18a5500c6b9718590f0fb1",
+    "t02": "ede6debb928cc1b76cab0c70f6b840cbf8bdbca0ff3b1461e848e0d8021863b4",
+    "t03": "c1cb2331d88111590fc7d6c903200f6a15723a030b4335d2350dfcdaf7cc40ce",
+    "t04": "125a92049a5f28441d71aa4cf25a38a951f5804440be4b9d9e51a34ed458f7f7",
+    "t05": "dba18b52b4345888a6d09c7213dd2eb75c3d3351e265ee84f44215eca070d9db",
+    "t06": "b2c9644e534c957259cfa6987159bc2a2a60bb4d044ed0648e90a7b36c430b32",
+    "t07": "d501bb1449454a82cdf14a80eac44a5b34247128de56f594972486b0c5643d24",
+    "t08": "fdbdda6699f1bce6d74ed74aafaaacc9c8fe420fec78c470431a1ae76ed81ec4",
+}
+RETASK_EVENT_VARIANTS = (*RETASK_EVENT_VARIANTS, *_RETASK_PAD_HOLD_S)
 
 
 def retask_event_pins(variant=None):
     if variant is None:
         return RetaskEventPins(RETASK_EVENT_SCHEDULE, RETASK_EVENT_BOUNDS, RETASK_EVENT_SCHEDULE_SHA256,
                                RETASK_EVENT_MOTION_SHA256, RETASK_EVENT_TEMPLATE_SHA256)
+    if variant in _RETASK_PAD_HOLD_S:
+        schedule, motion, _ = _RETASK_EVENT_VARIANT_SHA256[variant[1:]]
+        return RetaskEventPins(
+            RETASK_EVENT_SCHEDULE.removesuffix(".json") + f"-v{variant[1:]}.json",
+            RETASK_EVENT_BOUNDS.removesuffix(".json") + f"-{variant}.json",
+            schedule, motion, _RETASK_PAD_HOLD_TEMPLATE_SHA256[variant])
     if variant not in _RETASK_EVENT_VARIANT_SHA256:
         raise ValueError("unknown evidence-follow-event-v2 variant")
     return RetaskEventPins(
@@ -555,6 +577,8 @@ def generate_retask_event(*, mode, world, image, profile_path, retask_variant=No
     schedule = Path(__file__).resolve().parents[1] / pins.schedule
     if hashlib.sha256(schedule.read_bytes()).hexdigest() != pins.schedule_sha256:
         raise ValueError("ASSUMED_SIM retask schedule SHA-256 mismatch")
+    if retask_variant in _RETASK_PAD_HOLD_S:
+        document["scope"]["pad_hold_s"] = _RETASK_PAD_HOLD_S[retask_variant]
     document["scope"]["base_mission_sha256"] = RETASK_EVENT_BASE_SHA256
     document["scope"]["scenarios"] = {"target_found": pins.motion_sha256}
     document["scope"]["retask_event_faults"] = [asdict(fault) for fault in load_schedule(schedule)]
