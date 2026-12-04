@@ -48,7 +48,7 @@ def _emit_audit(audit, **record):
 
 
 def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_decision=False,
-                    retask_cpu_decision=False):
+                    retask_cpu_decision=False, retask_deferred=False):
     """Return a backend that can synchronously audit each outbound model turn."""
     def post(request):
         rendered = render_x1_request(task=sentence, base_request=request)
@@ -87,9 +87,11 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
         if fl17_cpu_decision or retask_cpu_decision:
             # Leave time to parse and return the decision before the absolute ticket deadline.
             remaining_s = (request["deadline_ms"] - time.monotonic_ns() // 1_000_000) / 1000
-            from multidetect.autonomy.x1_sitl_policy import FL17_CPU_DECISION_MS, RETASK_CPU_DECISION_MS
+            from multidetect.autonomy.x1_sitl_policy import (
+                FL17_CPU_DECISION_MS, RETASK_CPU_DECISION_MS, RETASK_DEFERRED_DECISION_MS)
 
-            budget_ms = RETASK_CPU_DECISION_MS if retask_cpu_decision else FL17_CPU_DECISION_MS
+            budget_ms = ((RETASK_DEFERRED_DECISION_MS if retask_deferred else RETASK_CPU_DECISION_MS)
+                         if retask_cpu_decision else FL17_CPU_DECISION_MS)
             timeout_s = min(budget_ms / 1000, remaining_s) - 0.25
             if timeout_s <= 0:
                 raise TimeoutError("no HTTP budget remains on the ticket")

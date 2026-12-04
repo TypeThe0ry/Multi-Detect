@@ -589,6 +589,7 @@ class ToolRunner:
         total_ms=2_500,
         fl17_cpu_decision=False,
         retask_cpu_decision=False,
+        retask_deferred=False,
         max_age_ms=_MAX_OBSERVATION_AGE_MS,
         clock_ms=_now_ms,
         detector_config: DetectorConfig | None = None,
@@ -600,7 +601,9 @@ class ToolRunner:
             raise ValueError("CPU decision budgets are mutually exclusive")
         max_total_ms = FL17_CPU_DECISION_MS if fl17_cpu_decision and max_calls <= 1 else 3_000
         if retask_cpu_decision and max_calls <= 2:
-            max_total_ms = RETASK_CPU_DECISION_MS
+            from .x1_sitl_policy import RETASK_DEFERRED_DECISION_MS
+
+            max_total_ms = RETASK_DEFERRED_DECISION_MS if retask_deferred else RETASK_CPU_DECISION_MS
         for value, lower, upper in (
             (max_calls, 0, _MAX_CALLS),
             (per_call_ms, 1, 3_000),

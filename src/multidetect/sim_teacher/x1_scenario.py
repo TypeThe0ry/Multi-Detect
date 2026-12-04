@@ -292,8 +292,8 @@ def wind_baseline(world_sdf):
 
 # SITL-only: a deferred ticket opens, on a serial boundary tick (the only ticks with verified v2 evidence), when at
 # most this much of the route is left before the retask boundary, so cruise reaches that boundary inside the
-# ticket window (RETASK_CPU_DECISION_MS).
-DEFERRED_OPEN_WITHIN_M = 300.0
+# ticket window (RETASK_DEFERRED_DECISION_MS).
+DEFERRED_OPEN_WITHIN_M = 460.0
 
 
 def remaining_route_m(legs, index, position_ne):

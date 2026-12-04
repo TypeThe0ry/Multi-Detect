@@ -38,7 +38,7 @@ def test_deferred_ticket_needs_profile_event_and_no_open_ticket():
     with pytest.raises(ValueError):
         loop.open_request(snapshot(), run_id='t', ticket_kind='cadence', deferred=True, boundary_index=3)
     request = loop.open_request(snapshot(), run_id='t', ticket_kind='event', deferred=True, boundary_index=3)
-    assert request['deadline_ms'] == 30990
+    assert request['deadline_ms'] == 60990  # deferred tickets stay open to the boundary
     assert loop._ticket.deferred is True
     with pytest.raises(ValueError):
         loop.open_request(snapshot(), run_id='t', ticket_kind='event', deferred=True, boundary_index=3)

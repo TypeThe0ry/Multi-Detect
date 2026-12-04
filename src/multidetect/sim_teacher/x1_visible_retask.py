@@ -30,7 +30,7 @@ from multidetect.autonomy.x1_retask_menu import (
     recipe,
 )
 from multidetect.autonomy.x1_sitl_policy import (
-    RETASK_APPLY_MAX_AGE_MS, RETASK_CPU_DECISION_MS, RETASK_DISPATCH_MAX_AGE_MS, RETASK_EVENT_PROFILE_ID,
+    RETASK_APPLY_MAX_AGE_MS, RETASK_DEFERRED_DECISION_MS, RETASK_DISPATCH_MAX_AGE_MS, RETASK_EVENT_PROFILE_ID,
     matches_package,
 )
 from multidetect.autonomy.x1_visible_calibration import FrameStamp
@@ -105,7 +105,7 @@ def _same_ticket_finding(live, frame, request, reading):
         )
         or not 0 <= frame.t_ms - reading.captured_ms <= RETASK_APPLY_MAX_AGE_MS
         or (reading.first_seen_ms is not None
-            and not 0 <= frame.t_ms - reading.first_seen_ms <= RETASK_CPU_DECISION_MS)
+            and not 0 <= frame.t_ms - reading.first_seen_ms <= RETASK_DEFERRED_DECISION_MS)
         or frame.retask_finding_error_m != reading.error_bound_m
         or not 0 < reading.error_bound_m <= live.retask_bounds["finding_error_m"]
     ):

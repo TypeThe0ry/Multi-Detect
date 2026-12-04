@@ -639,9 +639,9 @@ class X1ContingencyExecutor:
 
             deadline = event["t_ms"] + FL17_CPU_DECISION_MS
         elif (self.retask_cpu_decision and ticket_kind == "event" and event["type"] == "target_found"):
-            from .x1_sitl_policy import RETASK_CPU_DECISION_MS
+            from .x1_sitl_policy import RETASK_CPU_DECISION_MS, RETASK_DEFERRED_DECISION_MS
 
-            deadline = event["t_ms"] + RETASK_CPU_DECISION_MS
+            deadline = event["t_ms"] + (RETASK_DEFERRED_DECISION_MS if deferred else RETASK_CPU_DECISION_MS)
         if remaining_plan_sha256 is not None:
             remaining_plan_sha256 = require_sha256(remaining_plan_sha256, "remaining_plan_sha256")
         progress = None if mission_progress is None else dict(mission_progress)
