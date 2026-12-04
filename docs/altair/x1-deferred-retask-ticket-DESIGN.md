@@ -100,3 +100,16 @@ I1 默认关闭、字节不变（含 `ToolReply`/`_Ticket` 新字段 golden）�
 - **开票时机**：任一 FW 航段上，剩余到 retask 边界的航线长度 ≤ `DEFERRED_OPEN_WITHIN_M`（340 m = 28 s × 慢巡航速度）时开 deferred 票据。窗口 ≈ 15–28 s，不超过 ticket 期限 30 s。
 - **跨航段持有**：`_Ticket.boundary_index`（= len(legs)+1）；`forecast_retask` 允许 1 ≤ index ≤ len(legs)，forecast.boundary 恒为 len(legs)+1；`_visible_veto` 要求 `source.index < boundary_index` 且 `frame.index == boundary_index`；DecisionTick 的 `deferred_wait` 在中间航段边界持有（不拒、不应用），`safe_boundary` 对 deferred 改为 `index == boundary_index`（不要求 mav 序号相等）。
 - 仍待 SITL 核实的：T0 路径读回给出 suffix 摘要；forecast 是否让模型看到 ACTION_EXECUTABLE。
+
+## 15. v3.3 SITL 实测收口（第一至第七架）
+
+零重试 SITL（预言机转发器，Iowa dogleg，slot 7）依次暴露并修复：
+
+1. 最后一条 FW 航段只有约 10 s，目标首次有效观测落在边界 tick → 改为按"剩余航线 ≤ 460 m"开票，跨航段持有（§14）。
+2. 非边界 tick 上的 v2 证据全是未验证（位置超帧龄、路径距离误差未验证）→ **只在串行边界 tick 开票**；中间 tick 只做再观测。
+3. 再观测可达判定：机头 ±60° 锥与云台相机不符（目标在 60–75° 离轴处）→ 改为云台可达：500 m 内且不高于机体水平面（elevation ≤ 10°）。真机前必须换成标定云台的指向范围。
+4. 已安装后缀身份（地形线 #200 运行游标）只在最后一条边界签发 → 对 deferred 放宽到早期 FW 边界（SITL-only）。
+5. 边界 tick 第一拍路径读回缺（45 ms 后下一拍才有）→ **仅在路径读回已验证后缀的边界 tick 才开票**，事件保持 due（3 s）直到该拍。
+6. 飞行脚本的重试条件、主机负载（<60）、/data（>60G）、GPU 租约都是外部门槛，不是代码问题。
+
+**真机前必须验证**：真实检测器/跟踪器提供再观测（不是对静止注入目标的几何重算）；云台指向范围、相机视场和测距门限取标定值；forecast 上界在真实功率/风下仍是候选上界；mav 航点序号与 `safe_boundary`；中间航段边界处的持有不会遮蔽真实事件。
