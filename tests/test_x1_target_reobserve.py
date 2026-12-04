@@ -26,3 +26,9 @@ def test_outside_cone_or_degenerate_is_rejected():
     assert reobserve(DET, vehicle_wgs84_amsl=(41.0, -93.0, 400.0), attitude_rpy_rad=(0, 0, math.pi)) is None
     assert reobserve(DET, vehicle_wgs84_amsl=(41.0027, -93.0, 300.0), attitude_rpy_rad=(0, 0, 0)) is None
     assert reobserve(DET, vehicle_wgs84_amsl=(math.nan, -93.0, 400.0), attitude_rpy_rad=(0, 0, 0)) is None
+
+
+def test_beyond_range_is_no_look():
+    far = {**DET, "position_estimate": {**DET["position_estimate"], "lat_deg": 41.0090}}  # ~1 km
+    assert reobserve(far, vehicle_wgs84_amsl=(41.0, -93.0, 400.0), attitude_rpy_rad=(0, 0, 0)) is None
+    assert reobserve(far, vehicle_wgs84_amsl=(41.0, -93.0, 400.0), attitude_rpy_rad=(0, 0, 0), max_range_m=2000) is not None

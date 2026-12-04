@@ -38,7 +38,7 @@ from multidetect.autonomy.x1_visible_recovery import JMask, PathPreview, Primiti
 
 from .x1_live_clearance import _replace_proof
 from .x1_native_handoff import px4_mode
-from .x1_scenario_observation import same_finding
+from .x1_scenario_observation import same_finding, tool_identity
 from .x1_visible_paths import _bound_path, _path_observation, _survey_matches, ticket_preview
 
 PRODUCER_ID = "x1-visible-c1-pr2d/v1"
@@ -76,17 +76,6 @@ def _segment_distance(point, a, b):
         else 0
     )
     return dist(point, tuple(x + f * d for x, d in zip(a, delta, strict=True)))
-
-
-def _tool_identity(tool, data):
-    if not isinstance(data, dict):
-        return None
-    if tool == "look":
-        rows = data.get("detections")
-        return (data.get("track_id"), tuple(row.get("class") for row in rows)
-                if isinstance(rows, list) else None)
-    return (data.get("track_id"), data.get("visible"), tuple(data.get("position_wgs84_amsl") or ()),
-            data.get("error_bound_m"))
 
 
 def _same_ticket_finding(live, frame, request, reading):
@@ -177,7 +166,7 @@ class RetaskPreview:
                     row.get("tool") == name
                     and row.get("source") == "fault"
                     and row.get("ok") is True
-                    and _tool_identity(name, row.get("data")) == _tool_identity(name, reading.data(name))
+                    and tool_identity(name, row.get("data")) == tool_identity(name, reading.data(name))
                     for row in tool_rows
                 )
                 for name in ("look", "target_status")
@@ -214,6 +203,8 @@ class RetaskPreview:
         return evaluate(Policy(), evidence).resources_reachable
 
     def build_motion_proof(self, live, decision, frame):
+        if not self.steps or self.sweep is None:
+            raise ValueError("a deferred forecast is not an installable offer")
         proof = live.builder.build(
             decision,
             frame,
@@ -355,7 +346,7 @@ def preview_retask(
         if offered is not None and (
             offered.key != key
             or offered.boundary != index
-            or not same_finding(offered.reading, reading)
+            or offered.reading != reading
             or offered.previous_suffix_sha256 != paths.installed_suffix_sha256
             or not _same_generations(offered.frame_stamp, stamp)
         ):
@@ -544,13 +535,11 @@ def candidate_within_forecast(candidate, forecast):
         and candidate.key[:4] == forecast.key[:4]
         and candidate.plan_sha256 == forecast.plan_sha256
         and candidate.candidate_id == forecast.candidate_id
-        and same_finding(candidate.reading, forecast.reading)
+        and same_finding(candidate.reading, forecast.reading, deferred=True)
         and candidate.boundary == forecast.boundary
         and candidate.path.j[-1] & CLEAR == CLEAR
         and candidate.path.j[1] <= forecast.path.j[1]
         and candidate.path.j[3] <= forecast.path.j[3]
-        and candidate.b == forecast.b
-        and candidate.h == forecast.h
     )
 
 

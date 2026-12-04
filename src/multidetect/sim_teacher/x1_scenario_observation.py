@@ -102,10 +102,23 @@ def injected_target_reading(report: Mapping | None) -> InjectedTargetReading | N
                                  position["error_bound_m"], report.get("first_seen_ms"))
 
 
-def same_finding(a, b):
-    """Single-sample readings compare whole; deferred readings (first_seen_ms set) compare identity only."""
+def same_finding(a, b, *, deferred=False):
+    """Whole-reading equality, except on a deferred ticket: there the same stationary target is looked at again
+    from other poses, so only its identity and first-seen time must agree (never angles or look time)."""
     if a is None or b is None:
         return a is b
-    if a.first_seen_ms is None and b.first_seen_ms is None:
+    if not deferred:
         return a == b
-    return a.first_seen_ms == b.first_seen_ms and a.identity() == b.identity()
+    return (a.first_seen_ms is not None and a.first_seen_ms == b.first_seen_ms
+            and a.identity() == b.identity())
+
+
+def tool_identity(tool, data):
+    if not isinstance(data, dict):
+        return None
+    if tool == "look":
+        rows = data.get("detections")
+        return (data.get("track_id"), tuple(row.get("class") for row in rows)
+                if isinstance(rows, list) else None)
+    return (data.get("track_id"), data.get("visible"), tuple(data.get("position_wgs84_amsl") or ()),
+            data.get("error_bound_m"))

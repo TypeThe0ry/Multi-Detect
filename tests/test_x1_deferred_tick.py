@@ -30,7 +30,8 @@ def build(boundary, monkeypatch, *, tamper=False):
     frame = replace(frame, mission_first_inputs=replace(frame.mission_first_inputs,
                                                         visible_proof=replace(captured, capture=capture)))
     slot = context["route_slot"]
-    now = lambda: 9000  # noqa: E731
+    clk = {"t": 9000}
+    now = lambda: clk["t"]  # noqa: E731
     report = project_target_found(
         {"track_ref": reading.track_id, "class": reading.label, "bearing_deg": reading.bearing_deg,
          "elevation_deg": reading.elevation_deg,
@@ -86,6 +87,7 @@ def build(boundary, monkeypatch, *, tamper=False):
         retask_cpu_decision=True, retask_deferred=True,
         tool_runner=ToolRunner(PerceptionSources(injected_target=lambda: held), clock_ms=now,
                                retask_cpu_decision=True, max_calls=2, total_ms=policy.RETASK_CPU_DECISION_MS))
+    runtime.clk = clk
     return runtime, live, frame, report, visible_ticket, produce, forecast, requests, slot
 
 
@@ -147,3 +149,44 @@ def run_deferred(boundary, monkeypatch, *, tamper=False, shrink_forecast=False, 
 ])
 def test_deferred_refusals(boundary, monkeypatch, kwargs, expected):
     assert run_deferred(boundary, monkeypatch, **kwargs) == expected
+
+
+def test_boundary_uses_its_own_fresh_look_not_the_leg_start_reading(boundary, monkeypatch):
+    runtime, live, frame, report, visible_ticket, produce, forecast, requests, slot = build(boundary, monkeypatch)
+    t0 = replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=False)
+    try:
+        runtime.tick(t0, events=(("target_found", "fault"),),
+                     observations=(("target", report["target_status"], "fault"),), step_boundary=False,
+                     perception=report, visible_retask=produce, visible_ticket=visible_ticket,
+                     visible_forecast=forecast)
+        runtime.future.result(timeout=5)
+        # Three seconds later: the leg-start look is far older than the 500 ms apply gate, the boundary look is not.
+        runtime.clk["t"] = 12000
+        look = project_target_found(
+            {"track_ref": report["detection"]["track_ref"], "class": report["detection"]["class"],
+             "bearing_deg": -7.0, "elevation_deg": -25.0, "position_estimate": report["detection"]["position_estimate"]},
+            observed_ms=11800, now_ms=12000)
+        look = {**look, "first_seen_ms": report["first_seen_ms"]}
+        late = replace(frame, t_ms=12000)
+        runtime.tick(late, step_boundary=True, perception=look, visible_retask=produce)
+        assert runtime.recent_receipts[-1]["reason"] == "mission_plan_replaced"
+        assert slot.installed_at(4) is not None
+    finally:
+        runtime.close()
+
+
+def test_boundary_without_a_fresh_look_does_not_retask(boundary, monkeypatch):
+    runtime, live, frame, report, visible_ticket, produce, forecast, requests, slot = build(boundary, monkeypatch)
+    t0 = replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=False)
+    try:
+        runtime.tick(t0, events=(("target_found", "fault"),),
+                     observations=(("target", report["target_status"], "fault"),), step_boundary=False,
+                     perception=report, visible_retask=produce, visible_ticket=visible_ticket,
+                     visible_forecast=forecast)
+        runtime.future.result(timeout=5)
+        runtime.clk["t"] = 12000
+        runtime.tick(replace(frame, t_ms=12000), step_boundary=True, perception=None, visible_retask=produce)
+        assert runtime.recent_receipts[-1]["reason"] == "retask_candidate_stale"
+        assert slot.installed_at(4) is None
+    finally:
+        runtime.close()

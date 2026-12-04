@@ -704,7 +704,7 @@ class X1ContingencyExecutor:
                          or frame.retask_boundary is not True):
             return 'visible_v2_live_binding_changed'
         if ((frame.active_motion_index != source.active_motion_index and not deferred)
-                or (frame.installed_plan_sha256 != source.installed_plan_sha256 and not deferred)
+                or frame.installed_plan_sha256 != source.installed_plan_sha256
                 or frame.vtol_state != source.vtol_state
                 or frame.native_hold_active != source.native_hold_active
                 or self.native_owner != request['native_owner']):

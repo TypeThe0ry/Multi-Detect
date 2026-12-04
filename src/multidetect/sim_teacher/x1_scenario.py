@@ -458,7 +458,7 @@ class SitlScenarioTransport:
     def target_observation(self, observation):
         return {"visible": False, "track_state": "lost"} if self.target_masked.is_set() else observation
 
-    def perception_report(self, now_ms, pose=None):
+    def perception_report(self, now_ms, pose=None, sampled_ms=None):
         current = self.target_detection
         if current is None or self.target_masked.is_set():
             return None
@@ -475,8 +475,10 @@ class SitlScenarioTransport:
             previous = self.target_first_sample
             if previous is None or previous[0] is not current:
                 self.target_first_sample = current, now_ms
-            report = project_target_found(seen, observed_ms=now_ms, now_ms=now_ms)
-            return None if report is None else {**report, "first_seen_ms": self.target_first_sample[1]}
+            # captured is when the pose behind this look was sampled, not when this tick ran.
+            report = project_target_found(seen, observed_ms=now_ms if sampled_ms is None else sampled_ms,
+                                          now_ms=now_ms)
+            return report
         previous = self.target_first_sample
         if previous is None or previous[0] is not current:
             self.target_first_sample = current, now_ms
@@ -592,6 +594,7 @@ class CollectorScenario:
         self._retask_entry_mode = None
         self._visible_retask_readback = False
         self._observed_detection_ms = None
+        self._deferred_first_seen = None
         if getattr(motion_evidence, "mc_battery", False) and motion_evidence.visible_provider is not None:
             from multidetect.autonomy.x1_sitl_policy import MC_BATTERY_PROFILE_ID
 
@@ -972,7 +975,7 @@ class CollectorScenario:
                 # Final FW leg, first tick: the finding is looked at from here on, not only at the boundary.
                 detection_ready |= (not step_boundary and index == detect_index - 1
                                     and vtol.get("vtol_state") == 4)
-        pose = None
+        pose, sampled = None, None
         if deferred and detection_ready:
             row = self._fresh_sample("GLOBAL_POSITION_INT", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
                                      state=state, now_ns=now_ns)
@@ -981,12 +984,24 @@ class CollectorScenario:
                     and all(type(attitude.get(k)) in (int, float) for k in ("roll", "pitch", "yaw"))):
                 pose = ((row["lat"] / 1e7, row["lon"] / 1e7, row["alt"] / 1000.0),
                         (attitude["roll"], attitude["pitch"], attitude["yaw"]))
+                stamps = [r.get("receive_monotonic_ns") for r in (row, attitude)]
+                if all(type(v) is int for v in stamps):
+                    sampled = min(stamps) // 1_000_000
+                else:
+                    pose = None
+                    detection_ready = False
             else:
                 detection_ready = False
-        perception = (self.transport.perception_report(now, **({"pose": pose} if deferred else {}))
-                      if detection_ready else None)
+        perception = (self.transport.perception_report(
+            now, **({"pose": pose, "sampled_ms": sampled} if deferred else {})) if detection_ready else None)
         events = (self._new_events(samples, observations, wind, perception=perception)
                   if timeline is not None else [])
+        if deferred and perception is not None:
+            # The finding is first seen when its event is raised, not when the target first comes into view.
+            if self._deferred_first_seen is None and any(kind == "target_found" for kind, _ in events):
+                self._deferred_first_seen = now
+            if self._deferred_first_seen is not None:
+                perception = {**perception, "first_seen_ms": self._deferred_first_seen}
         if perception is not None and not self._target_event_active(timeline, boot_ms):
             perception = None
         if perception is not None and perception["t_ms"] != self._observed_detection_ms:

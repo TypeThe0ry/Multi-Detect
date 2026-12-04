@@ -13,6 +13,8 @@ from collections.abc import Mapping
 
 _EARTH_RADIUS_M = 6_378_137.0
 MAX_OFF_AXIS_DEG = 60.0
+# A small marker is not resolved from kilometres away; a look beyond this range is no look.
+MAX_RANGE_M = 500.0
 
 
 def _body_frd(north, east, down, roll, pitch, yaw):
@@ -25,7 +27,8 @@ def _body_frd(north, east, down, roll, pitch, yaw):
     return x, y, z
 
 
-def reobserve(detection: Mapping, *, vehicle_wgs84_amsl, attitude_rpy_rad, max_off_axis_deg=MAX_OFF_AXIS_DEG):
+def reobserve(detection: Mapping, *, vehicle_wgs84_amsl, attitude_rpy_rad, max_off_axis_deg=MAX_OFF_AXIS_DEG,
+              max_range_m=MAX_RANGE_M):
     """Return a copy of ``detection`` with bearing/elevation for the current pose, or None.
 
     Position estimate, error bound, class and track are copied bit for bit.
@@ -40,7 +43,7 @@ def reobserve(detection: Mapping, *, vehicle_wgs84_amsl, attitude_rpy_rad, max_o
     x, y, z = _body_frd(north, east, down, *attitude_rpy_rad)
     horizontal = math.hypot(x, y)
     norm = math.hypot(horizontal, z)
-    if norm < 1.0:
+    if norm < 1.0 or norm > max_range_m:
         return None
     if math.degrees(math.acos(max(-1.0, min(1.0, x / norm)))) > max_off_axis_deg:
         return None

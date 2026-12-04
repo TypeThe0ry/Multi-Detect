@@ -18,11 +18,11 @@ def test_single_sample_readings_compare_whole():
 def test_deferred_readings_ignore_angles_and_reread_time_but_not_identity_or_first_seen():
     a = replace(R, first_seen_ms=900)
     b = replace(a, captured_ms=9000, bearing_deg=-30.0, elevation_deg=-10.0)
-    assert same_finding(a, b)
-    assert not same_finding(a, replace(b, first_seen_ms=901))
-    assert not same_finding(a, replace(b, error_bound_m=6.0))
-    assert not same_finding(a, replace(b, position_wgs84_amsl=(41.0, -93.0001, 300.0)))
-    assert not same_finding(a, R)  # a deferred reading never equals a single-sample one
+    assert same_finding(a, b, deferred=True) and not same_finding(a, b)
+    assert not same_finding(a, replace(b, first_seen_ms=901), deferred=True)
+    assert not same_finding(a, replace(b, error_bound_m=6.0), deferred=True)
+    assert not same_finding(a, replace(b, position_wgs84_amsl=(41.0, -93.0001, 300.0)), deferred=True)
+    assert not same_finding(a, R, deferred=True)  # a deferred reading never equals a single-sample one
 
 
 def test_tools_match_deferred_uses_identity_only():
