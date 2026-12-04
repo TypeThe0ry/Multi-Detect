@@ -1331,6 +1331,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gimbal-mode", choices=("lock", "follow", "track"), default="lock")
     parser.add_argument("--gimbal-bridge-stabilize", action="store_true",
                         help="send C11 pose targets to the horizon-enabled PX4 image")
+    parser.add_argument("--gimbal-host-pose-20ms", action="store_true",
+                        help="SITL-only: host-mode setpoints execute every 20 ms on the gimbal20 PX4 image")
     parser.add_argument("--gimbal-eval", action="store_true",
                         help="add a diagnostic target-tracking hover after the X1 MC return")
     parser.add_argument("--gimbal-eval-fw", action="store_true",
@@ -1420,11 +1422,14 @@ def main(argv: list[str] | None = None) -> int:
     is_vtol = mission["airframe"] == DELTA
     if args.gimbal_bridge_stabilize and not is_vtol:
         parser.error("--gimbal-bridge-stabilize requires the Delta C11 gimbal")
+    if args.gimbal_host_pose_20ms and (not is_vtol or args.gimbal_bridge_stabilize):
+        parser.error("--gimbal-host-pose-20ms requires Delta C11 host-mode stabilization")
     if args.gimbal_mode == "track" and not is_vtol:
         parser.error("--gimbal-mode track requires the Delta C11 gimbal")
     if is_vtol:
         plan = replace(plan, gimbal_mode=args.gimbal_mode, track_targets=tuple(args.track_target),
-                       gimbal_bridge_stabilize=args.gimbal_bridge_stabilize)
+                       gimbal_bridge_stabilize=args.gimbal_bridge_stabilize,
+                       gimbal_host_pose_20ms=args.gimbal_host_pose_20ms)
     fw_diagnostics = []
     if args.gimbal_eval:
         try:
@@ -1458,6 +1463,8 @@ def main(argv: list[str] | None = None) -> int:
                               "fw_guidance": "offboard_path"} if mission["route_preflight"] else {}),
                           "gimbal_stabilization": ({"mode": args.gimbal_mode,
                                                      "source": "bridge" if args.gimbal_bridge_stabilize else "host",
+                                                     **({"host_pose_interval_ms": 20}
+                                                        if args.gimbal_host_pose_20ms else {}),
                                                      "yaw_mode": args.gimbal_yaw_mode,
                                                      "track_targets": [asdict(point) for point in plan.track_targets],
                                                      "target_pitch_deg": mission["gimbal_pitch_deg"]}

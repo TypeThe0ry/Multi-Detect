@@ -1,0 +1,25 @@
+diff --git a/src/modules/simulation/gz_bridge/GZGimbal.cpp b/src/modules/simulation/gz_bridge/GZGimbal.cpp
+--- a/src/modules/simulation/gz_bridge/GZGimbal.cpp
++++ b/src/modules/simulation/gz_bridge/GZGimbal.cpp
+@@ -261,12 +261,20 @@
+ 	const char *enabled = std::getenv("MULTIDETECT_GIMBAL_BRIDGE_STABILIZE");
+ 	_stabilize = enabled && std::strcmp(enabled, "1") == 0;
+ 	_last_pose_update = hrt_absolute_time();
+-	ScheduleOnInterval(_stabilize ? PoseInterval : 200_ms);
++	// SITL-only opt-in: execute host-controlled setpoints at the pose interval too.
++	// Only the schedule changes; _pose_active stays false and joints follow the host.
++	const char *host_pose = std::getenv("MULTIDETECT_GIMBAL_HOST_POSE_20MS");
++	const bool host_pose_20ms = !_stabilize && host_pose && std::strcmp(host_pose, "1") == 0;
++	ScheduleOnInterval((_stabilize || host_pose_20ms) ? PoseInterval : 200_ms);
+ 
+ 	if (_stabilize) {
+ 		PX4_INFO("C11 bridge stabilization enabled (20 ms pose interval)");
+ 	}
+ 
++	if (host_pose_20ms) {
++		PX4_INFO("C11 host pose 20 ms bridge interval enabled");
++	}
++
+ 	// Schedule on vehicle command messages
+ 	if (!_vehicle_command_sub.registerCallback()) {
+ 		return false;
