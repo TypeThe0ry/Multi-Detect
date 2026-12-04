@@ -1692,6 +1692,8 @@ def run(args, *, post, launch=fly):
         return 0 if passed else 1
     except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
         failure = {"code": getattr(exc, "code", type(exc).__name__), "reason": str(exc)}
+        if isinstance(exc, long_range.OffboardWaypointPassageError):
+            failure["passage_failure"] = exc.evidence
         if record["validator"]["verdict"] == "accepted":
             record["flight"].update(status="error", **failure)
         else:
