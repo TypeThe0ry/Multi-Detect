@@ -968,6 +968,8 @@ class CollectionPlan:
     gimbal_bridge_stabilize: bool = False
     # SITL-only opt-in (gimbal20 image): the bridge executes host setpoints at 20 ms.
     gimbal_host_pose_20ms: bool = False
+    # Host-mode feed-forward: solve the horizon for the body attitude this many seconds ahead (gyro rates).
+    gimbal_host_preview_s: float = 0.0
     track_targets: tuple[WorldTarget, ...] = ()
     gimbal_eval_track_step: int | None = None
     # Opt-in: track a separate planned point during each of the first N FW reposition legs.
@@ -995,6 +997,10 @@ class CollectionPlan:
             or self.airframe != "delta_tailsitter_gimbal_cam" or self.attach_container is not None
         ):
             raise ValueError("gimbal_host_pose_20ms requires X1 host-mode stabilization in a launched container")
+        if (type(self.gimbal_host_preview_s) not in (int, float) or not 0.0 <= self.gimbal_host_preview_s <= 0.5
+                or self.gimbal_host_preview_s > 0 and (self.gimbal_bridge_stabilize or self.gimbal_mode != "lock"
+                                                        or self.airframe != "delta_tailsitter_gimbal_cam")):
+            raise ValueError("gimbal_host_preview_s must be in [0, 0.5] and needs X1 host-mode lock stabilization")
         if any(not isinstance(target, WorldTarget) for target in self.track_targets):
             raise ValueError("track_targets must contain WorldTarget values")
         if self.gimbal_eval_track_step is not None and (
@@ -1043,6 +1049,8 @@ class CollectionPlan:
             result.pop("gimbal_eval_fw_targets")
         if not self.gimbal_host_pose_20ms:
             result.pop("gimbal_host_pose_20ms")
+        if not self.gimbal_host_preview_s:
+            result.pop("gimbal_host_preview_s")
         result["requested_image"] = self.requested_image or self.image
         result["image_identity_status"] = "content_verified" if self.runtime_image_verification else "planned_reference"
         altitude, source = _takeoff_altitude_for_plan(self)
@@ -7931,6 +7939,8 @@ def run_episode(
                 # Publish stabilizer before requesting message intervals and acquiring
                 # the manager so 50 Hz c11_hdeg bridge status warms up before preflight polling.
                 horizon_stabilizer = stabilizer
+                if plan.gimbal_host_preview_s > 0 and not plan.gimbal_bridge_stabilize:
+                    stabilizer.host_preview_s = float(plan.gimbal_host_preview_s)
                 # Request ATTITUDE, gimbal readback, and bridge status before acquisition
                 # so streams are already warm when the horizon control loop begins.
                 attitude_interval_us = 20_000
@@ -8040,7 +8050,7 @@ def run_episode(
                     position = (_fresh_track_position(state, now_ns=time.monotonic_ns())
                                 if detector_config is None else None)
                     sample_tail = (position,)
-                    if plan.gimbal_bridge_stabilize:
+                    if plan.gimbal_bridge_stabilize or plan.gimbal_host_preview_s > 0:
                         # Body-frame rates (rad/s) for the track-pose preview; unused outside eval.
                         sample_tail += (tuple(float(_field(attitude, k, math.nan))
                                               for k in ("rollspeed", "pitchspeed", "yawspeed")),)
@@ -10482,6 +10492,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gimbal-host-pose-20ms", action="store_true",
                         help=f"SITL-only: set {HOST_POSE_20MS_ENV}=1 so the gimbal20 PX4 image executes host-mode "
                         "setpoints every 20 ms (requires --gimbal-mode, not --gimbal-bridge-stabilize)")
+    parser.add_argument("--gimbal-host-preview-s", type=float, default=0.0,
+                        help="host-mode feed-forward: solve the horizon for the body attitude this many seconds ahead "
+                        "using the gyro rates (0 disables; max 0.5)")
     parser.add_argument("--track-target", type=WorldTarget.parse, action="append", default=[],
                         metavar="LAT,LON,ALT_M", help="world target, altitude AMSL metres (repeatable)")
     parser.add_argument(
@@ -10693,6 +10706,8 @@ def main(argv: Iterable[str] | None = None) -> int:
             delegated.append("--gimbal-bridge-stabilize")
         if args.gimbal_host_pose_20ms:
             delegated.append("--gimbal-host-pose-20ms")
+        if args.gimbal_host_preview_s:
+            delegated.extend(("--gimbal-host-preview-s", repr(args.gimbal_host_preview_s)))
         if args.image is not None:
             delegated.extend(("--image", args.image))
         if args.camera_resolution is not None:
@@ -10838,6 +10853,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         gimbal_mode=args.gimbal_mode,
         gimbal_bridge_stabilize=args.gimbal_bridge_stabilize,
         gimbal_host_pose_20ms=args.gimbal_host_pose_20ms,
+        gimbal_host_preview_s=args.gimbal_host_preview_s,
         track_targets=tuple(args.track_target),
         px4_profile=resolve_px4_profile(args.px4_profile),
     )

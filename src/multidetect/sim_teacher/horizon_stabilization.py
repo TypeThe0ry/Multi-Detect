@@ -378,6 +378,8 @@ def _attitude_quaternion(angles):
 
 class HorizonStabilizer:
     source = "host"
+    # Feed-forward preview (s) for the host horizon solve; 0 keeps the solve on the measured attitude.
+    host_preview_s = 0.0
 
     def __init__(
         self,
@@ -469,7 +471,7 @@ class HorizonStabilizer:
         self.track_targets = (target,)
 
     def update(self, body_deg, *, now_s, attitude_time_s, position=None,
-               track_direction_ned=None, target_ref=None, body_rotation_for_solve=None):
+               track_direction_ned=None, target_ref=None, body_rotation_for_solve=None, body_rates_rad_s=None):
         reasons = []
         valid = (
             body_deg is not None
@@ -515,6 +517,14 @@ class HorizonStabilizer:
         bounded_horizon_target = False
         body_rotation = rotation_deg(body_deg) if valid else None
         solve_rotation = body_rotation_for_solve if body_rotation_for_solve is not None else body_rotation
+        if (valid and body_rotation_for_solve is None and self.host_preview_s > 0 and body_rates_rad_s is not None
+                and len(body_rates_rad_s) == 3 and all(math.isfinite(v) for v in body_rates_rad_s)):
+            solve_rotation = preview_body_rotation(body_rotation, tuple(body_rates_rad_s), self.host_preview_s)
+            if self.mode == "lock" and self.yaw_mode == "follow":
+                # The follow heading must be the previewed one too, or the yaw joint holds the stale heading.
+                ahead = earth_angles_deg(solve_rotation)
+                if abs(math.cos(math.radians(ahead["pitch"]))) >= 1e-3:
+                    desired = self.desired_rotation(body_deg, heading=ahead["yaw"])
         if not valid:
             reasons.append("attitude_stale_or_invalid_hold_last")
         elif self.mode == "track":
@@ -567,6 +577,10 @@ class HorizonStabilizer:
             self.last_joint[axis] = value
         self.last_time = now_s
         measured = _mat_mul(body_rotation, c11_rotation_deg(self.last_joint)) if valid else None
+        # With feed-forward the joints aim at the previewed attitude on purpose: classify the solve against that
+        # rotation, while horizon_error_deg in the frame annotation keeps using the actual measured body.
+        solved = (_mat_mul(solve_rotation, c11_rotation_deg(self.last_joint))
+                  if valid and solve_rotation is not body_rotation else measured)
         track_error = track_horizon_error_deg(measured) if measured is not None and self.mode == "track" else None
         result = {
             "mode": self.mode,
@@ -575,9 +589,9 @@ class HorizonStabilizer:
             "desired_earth_deg": earth_angles_deg(desired) if desired else None,
             "degraded": bool(reasons),
             "horizon_degraded": (not valid or (track_error is not None and track_error > 1e-6)
-                                 if self.mode == "track" else not valid or horizon_error_deg(desired, measured) > 1e-6),
+                                 if self.mode == "track" else not valid or horizon_error_deg(desired, solved) > 1e-6),
             "yaw_degraded": yaw_degraded,
-            "yaw_error_deg": _yaw_error_deg(desired, measured) if valid else None,
+            "yaw_error_deg": _yaw_error_deg(desired, solved) if valid else None,
             "rate_limited": rate_limited,
             "reasons": reasons,
             "time_s": now_s,

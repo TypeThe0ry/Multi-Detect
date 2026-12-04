@@ -1333,6 +1333,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="send C11 pose targets to the horizon-enabled PX4 image")
     parser.add_argument("--gimbal-host-pose-20ms", action="store_true",
                         help="SITL-only: host-mode setpoints execute every 20 ms on the gimbal20 PX4 image")
+    parser.add_argument("--gimbal-host-preview-s", type=float, default=0.0,
+                        help="host-mode feed-forward preview seconds for the C11 horizon solve (0 disables)")
     parser.add_argument("--gimbal-eval", action="store_true",
                         help="add a diagnostic target-tracking hover after the X1 MC return")
     parser.add_argument("--gimbal-eval-fw", action="store_true",
@@ -1429,7 +1431,8 @@ def main(argv: list[str] | None = None) -> int:
     if is_vtol:
         plan = replace(plan, gimbal_mode=args.gimbal_mode, track_targets=tuple(args.track_target),
                        gimbal_bridge_stabilize=args.gimbal_bridge_stabilize,
-                       gimbal_host_pose_20ms=args.gimbal_host_pose_20ms)
+                       gimbal_host_pose_20ms=args.gimbal_host_pose_20ms,
+                       gimbal_host_preview_s=args.gimbal_host_preview_s)
     fw_diagnostics = []
     if args.gimbal_eval:
         try:
@@ -1465,6 +1468,8 @@ def main(argv: list[str] | None = None) -> int:
                                                      "source": "bridge" if args.gimbal_bridge_stabilize else "host",
                                                      **({"host_pose_interval_ms": 20}
                                                         if args.gimbal_host_pose_20ms else {}),
+                                                     **({"host_preview_s": args.gimbal_host_preview_s}
+                                                        if args.gimbal_host_preview_s else {}),
                                                      "yaw_mode": args.gimbal_yaw_mode,
                                                      "track_targets": [asdict(point) for point in plan.track_targets],
                                                      "target_pitch_deg": mission["gimbal_pitch_deg"]}
