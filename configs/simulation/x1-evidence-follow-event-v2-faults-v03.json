@@ -1,0 +1,22 @@
+{
+  "schema": "x1.contingency.faults.v1",
+  "faults": [
+    {
+      "at_ms": 1000,
+      "duration_ms": 280000,
+      "type": "target_found",
+      "values": {
+        "track_ref": "track:1",
+        "class": "survey_marker",
+        "bearing_deg": -1.95688,
+        "elevation_deg": -29.785571,
+        "position_estimate": {
+          "lat_deg": 42.016098371,
+          "lon_deg": -93.7103380394,
+          "alt_amsl_m": 327,
+          "error_bound_m": 5
+        }
+      }
+    }
+  ]
+}

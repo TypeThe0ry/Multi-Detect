@@ -39,12 +39,15 @@ def test_refuses_unsealed_inputs_before_worker(inputs, monkeypatch, overrides, p
     assert not args.output.exists()
 
 
+@pytest.mark.parametrize("variant", [None, "08"])
 @pytest.mark.parametrize("drift", [None, "image", "scope", "asset"])
-def test_preflight_checks_staged_world_and_verified_site(inputs, monkeypatch, drift):
+def test_preflight_checks_staged_world_and_verified_site(inputs, monkeypatch, drift, variant):
     args, case, world = inputs
+    args.retask_variant = variant
     pins = preflight.suite.assumptions
+    variant_pins = pins.retask_event_pins(variant)
     site = SimpleNamespace(world_sha256=pins.WORLD_SHA)
-    bounds = {"scope_sha256": pins.RETASK_EVENT_MOTION_SHA256, "dem_sha256": pins.DEM_SHA,
+    bounds = {"scope_sha256": variant_pins.motion_sha256, "dem_sha256": pins.DEM_SHA,
               "base_mission_sha256": pins.RETASK_EVENT_BASE_SHA256}
     plan = {"prepared": {"collector": {"image": pins.IMAGE}}}
     if drift == "image":
@@ -55,6 +58,7 @@ def test_preflight_checks_staged_world_and_verified_site(inputs, monkeypatch, dr
 
     def worker(spec):
         assert spec["args"]["plan_only"] is True
+        assert spec["args"]["retask_variant"] == variant
         assert spec["args"]["checkpoint"] == str(args.checkpoint)
         staged = Path(preflight.os.environ["MULTIDETECT_RTF_WORLD_ROOT"]) / world.name
         assert staged.parent == args.output / "world"
@@ -73,9 +77,10 @@ def test_preflight_checks_staged_world_and_verified_site(inputs, monkeypatch, dr
             raise ValueError("deployed Iowa mesh changed")
         return bounds
 
-    def verify_template(path, *, mission_first_profile):
+    def verify_template(path, *, mission_first_profile, retask_variant):
         assert path.read_bytes() == b"generated template"
         assert mission_first_profile == pins.RETASK_EVENT_PROFILE_ID
+        assert retask_variant == variant
 
     monkeypatch.setattr(preflight.suite, "run_worker", worker)
     monkeypatch.setattr(preflight.suite, "read_json", lambda _: plan)
@@ -93,3 +98,7 @@ def test_preflight_checks_staged_world_and_verified_site(inputs, monkeypatch, dr
     assert report["status"] == "cpu_preflight_pass"
     assert report["runtime_evidence"] == "unobserved"
     assert report["expected_image_id"] == pins.IMAGE_ID
+    if variant is None:
+        assert "retask_variant" not in report
+    else:
+        assert report["retask_variant"] == variant and report["schedule_sha256"] == variant_pins.schedule_sha256

@@ -23,6 +23,9 @@ def preflight(args, case):
     profile = resolve_px4_profile()
     if profile != "pinned" or os.environ.get(PX4_AIRFRAME_SET_ENV, "").strip():
         raise ValueError("evidence-follow-event-v2 uses the pinned PX4 profile and airframe set")
+    assumptions = suite.assumptions
+    retask_variant = getattr(args, "retask_variant", None)
+    pins = assumptions.retask_event_pins(retask_variant)
 
     # Match the suite's world/model resolution without starting its Server or a collector.
     args.output.mkdir(parents=True, exist_ok=False)
@@ -45,17 +48,17 @@ def preflight(args, case):
     bounds_path = args.output / "iowa.site-bounds.json"
     x1_site_evidence.write_bounds(bounds_path, plan, demo.read_object(args.site_inventory))
     bounds = demo._verified_site_bounds(bounds_path, site)
-    assumptions = suite.assumptions
     if plan["prepared"]["collector"]["image"] != assumptions.IMAGE:
         raise ValueError("collector image differs from the retask pin")
     if (site.world_sha256, bounds["dem_sha256"], bounds["base_mission_sha256"], bounds["scope_sha256"]) != (
         assumptions.WORLD_SHA, assumptions.DEM_SHA, assumptions.RETASK_EVENT_BASE_SHA256,
-        assumptions.RETASK_EVENT_MOTION_SHA256,
+        pins.motion_sha256,
     ):
         raise ValueError("world, DEM, compiled mission or motion scope differs from the retask pin")
     template = args.output / "mission-first-bounds.json"
-    demo.verified_assumed_corridor(template, mission_first_profile=assumptions.RETASK_EVENT_PROFILE_ID)
-    return {
+    demo.verified_assumed_corridor(template, mission_first_profile=assumptions.RETASK_EVENT_PROFILE_ID,
+                                  retask_variant=retask_variant)
+    report = {
         "basis": "ASSUMED_SIM", "case": case.id, "status": "cpu_preflight_pass",
         "plan_result": str(plan_path), "site_bounds": str(bounds_path),
         "site_bounds_sha256": sha256(bounds_path.read_bytes()).hexdigest(),
@@ -65,6 +68,9 @@ def preflight(args, case):
         "expected_image": assumptions.IMAGE, "expected_image_id": assumptions.IMAGE_ID,
         "airframe_set": px4_airframe_set(profile), "runtime_evidence": "unobserved",
     }
+    if retask_variant is not None:
+        report.update(retask_variant=retask_variant, schedule_sha256=pins.schedule_sha256)
+    return report
 
 
 def main(argv=None):
