@@ -551,6 +551,24 @@ def forecast_retask(live, frame, request, reading, preview, *, task, route_slot,
         return None
 
 
+def candidate_vs_forecast(candidate, forecast):
+    """Each predicate of candidate_within_forecast by name (audit)."""
+    if candidate is None or forecast is None:
+        return {"candidate": candidate is not None, "forecast": forecast is not None}
+    return {
+        "ticket": candidate.key[:4] == forecast.key[:4],
+        "plan": candidate.plan_sha256 == forecast.plan_sha256,
+        "recipe": candidate.candidate_id == forecast.candidate_id,
+        "finding": same_finding(candidate.reading, forecast.reading, deferred=True),
+        "boundary": candidate.boundary == forecast.boundary,
+        "clear": candidate.path.j[-1] & CLEAR == CLEAR,
+        "wh": candidate.path.j[1] <= forecast.path.j[1],
+        "seconds": candidate.path.j[3] <= forecast.path.j[3],
+        "j": [candidate.path.j[1], candidate.path.j[3], candidate.path.j[-1]],
+        "forecast_j": [forecast.path.j[1], forecast.path.j[3], forecast.path.j[-1]],
+    }
+
+
 def candidate_within_forecast(candidate, forecast):
     """Boundary candidate vs forecast: same ticket, plan and finding; resources never above the forecast."""
     return (

@@ -727,6 +727,10 @@ class DecisionTick:
                     candidate = (visible_retask(current_frame, proof_request, finding)
                                  if visible_retask is not None and finding is not None else None)
                     if not candidate_within_forecast(candidate, scoped):
+                        from .x1_visible_retask import candidate_vs_forecast
+
+                        self._mark("deferred_candidate_refused", request_id=request["request_id"],
+                                   checks=candidate_vs_forecast(candidate, scoped))
                         raise X1PlanError(
                             "retask_candidate_stale", "boundary candidate is not within the deferred forecast")
                     scoped = self.pending_retask = candidate
