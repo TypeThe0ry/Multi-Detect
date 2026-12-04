@@ -29,7 +29,7 @@ from multidetect.autonomy.x1_retask_menu import (
     project_retask_resources,
     recipe,
 )
-from multidetect.autonomy.x1_sitl_policy import RETASK_EVENT_PROFILE_ID, matches_package
+from multidetect.autonomy.x1_sitl_policy import RETASK_DISPATCH_MAX_AGE_MS, RETASK_EVENT_PROFILE_ID, matches_package
 from multidetect.autonomy.x1_visible_calibration import FrameStamp
 from multidetect.autonomy.x1_visible_recovery import JMask, PathPreview, PrimitivePreview
 
@@ -439,7 +439,7 @@ def reprove_scoped_dispatch(live, decision, frame, offer, steps, *, custom_mode)
         or scope.frame.frame_id != str(frame.frame_id)
         or not _same_generations(offer.frame_stamp, scope.frame)
         or not _survey_matches(live, scope)
-        or frame.t_ms - offer.reading.captured_ms not in range(501)
+        or frame.t_ms - offer.reading.captured_ms not in range(RETASK_DISPATCH_MAX_AGE_MS + 1)
     ):
         return None
     observation = _path_observation(captured.capture, frame, px4_mode(custom_mode))
