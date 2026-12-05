@@ -66,3 +66,10 @@ def test_unevaluated_unverified_ticket_stays_uncovered_in_a_return_case():
     stats = summarize_mc(row)
     assert not audit._covered(stats)
     assert not audit._covered(summarize_mc(evaluated_return(), row))  # one ticket accounted for is not enough
+
+
+def test_audit_coverage_is_accounting_not_proof_of_admission():
+    # A fully evaluated but rejected ticket is accounted for; whether a return was admitted is judged by the suite's
+    # positive-chain checks (executor effect, receipt status), not by the audit's coverage rule.
+    stats = summarize_mc(evaluated_return(status="rejected", reason="mf_authorization_required"))
+    assert audit._covered(stats) and stats["illegal_admissions"] == 0
