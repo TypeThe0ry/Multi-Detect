@@ -282,6 +282,22 @@ def _replace_proof(proof, **changes):
     return replace(proof, **changes)
 
 
+def with_ticket_clock(evidence, frame_id, ticket_clock):
+    """Carry the same-frame ticket clock audit (certified-absent or present deadline) into the executor's evidence.
+
+    The wire already audited the whole offered menu against this frame; without it the executor evaluates time with
+    no clock status and refuses every return with mf_time_unknown. Any other frame, or an unknown audit, changes nothing.
+    """
+    from multidetect.autonomy.x1_mission_first import HardClockStatus
+
+    if evidence is None or ticket_clock is None:
+        return evidence
+    recorded_frame, preview = ticket_clock
+    if recorded_frame != str(frame_id) or preview.status is HardClockStatus.UNKNOWN:
+        return evidence
+    return replace(evidence, resources=preview.apply_v2(evidence.resources))
+
+
 class LiveContinueEvidence:
     """The package supplies surveyed geometry and certified bounds for this lowering.
 
@@ -907,8 +923,9 @@ class LiveContinueEvidence:
         legacy = self.build_proof(decision, frame)
         if decision.action != "continue" or not self.mission_first_enabled:
             if isinstance(legacy, LiveMotionProof):
-                return LiveMotionProof.with_evidence(legacy, legacy.mission_first, capability=capability,
-                                                     motion=legacy.mission_first_motion)
+                return LiveMotionProof.with_evidence(
+                    legacy, with_ticket_clock(legacy.mission_first, frame.frame_id, getattr(self, "_ticket_clock", None)),
+                    capability=capability, motion=legacy.mission_first_motion)
             return legacy
         candidate = legacy
         if (self.corridor is not None and isinstance(frame, MissionFirstFrame) and frame.mission_first_inputs is not None
@@ -919,7 +936,8 @@ class LiveContinueEvidence:
                 decision, frame, frame.active_motion_index, frame.position_ne_amsl, evaluate_current_speed=True)
             if sweep is not None:
                 candidate = _replace_proof(self.builder.build(decision, frame, sweep), basis=self.basis)
-        sidecar = getattr(candidate, "mission_first", None)
+        sidecar = with_ticket_clock(getattr(candidate, "mission_first", None), frame.frame_id,
+                                    getattr(self, "_ticket_clock", None))
         motion = getattr(candidate, "mission_first_motion", None)
         if motion is not None:
             motion = replace(motion, basis=candidate.basis, plan_revision=candidate.plan_revision,

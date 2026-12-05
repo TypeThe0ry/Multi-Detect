@@ -474,6 +474,7 @@ def ticket_preview(
         continuous=captured.clock_continuous,
         control_current=control,
     )
+    live._ticket_clock = (str(frame.frame_id), clock)  # the executor reuses this same-frame audit
     installed_sha = None
     path_gates = (
         (control, "control_gate_unverified"),
