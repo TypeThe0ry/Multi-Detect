@@ -53,7 +53,8 @@ from multidetect.autonomy.x1_visible_recovery import (
 from .streams import MavlinkReader
 from .x1_mc_propulsion import PROFILE_ID as PROPULSION_PROFILE_ID, propulsion_readback
 from .x1_sitl_electrical_counter import (
-    CounterBounds, ElectricalBatteryEvidence, ElectricalCounter, parse_esc_batch, parse_vehicle_status,
+    MAX_BURST_SAMPLES, CounterBounds, ElectricalBatteryEvidence, ElectricalCounter,
+    parse_esc_batch, parse_vehicle_status,
 )
 from .x1_mc_stress import sign_mc_stress
 from .x1_native_handoff import px4_mode
@@ -121,10 +122,9 @@ identity() {
     [ -n "$found" ] && printf '%s\n' "$found"
 }
 """
-# Electrical counter polling still needs a finite, fully guarded transaction.
 _TRUTH_EXEC = _PX4_PROCESS_IDENTITY + r"""
 before=$(identity) || { printf 'x1-truth: pid unavailable\n' >&2; exit 74; }
-"$@"
+X1_TRUTH_BOOT="$before" "$@"
 status=$?
 after=$(identity) || after=
 if [ "$before" != "$after" ]; then
@@ -172,6 +172,99 @@ _TRUTH_SAMPLE = re.compile(rb"X1-SAMPLE ([0-9]+:[0-9]+)\n")
 _TRUTH_DONE = re.compile(rb"X1-DONE ([0-9]+)\n")
 _TRUTH_BOOT = re.compile(rb"\nX1-PX4-BOOT ([0-9]+:[0-9]+)\n\Z")
 _TRUTH_BOOT_CHANGED = b"\nX1-PX4-BOOT-CHANGED\n"
+
+
+_ESC_VEHICLE = b"X1-VEHICLE-STATUS\n"
+_ESC_HEADER = re.compile(rb"TOPIC: esc_status instance 0 #[0-9]+\n")
+_ESC_CLEAR = b"\x1b[2J\x1b[H\n"
+_ESC_STREAM_EXEC = _PX4_PROCESS_IDENTITY + r"""
+listener=$1
+boot=$X1_TRUTH_BOOT
+check_boot() {
+    [ -n "$boot" ] && [ "$(identity)" = "$boot" ] && return
+    printf '\nX1-PX4-BOOT-CHANGED\n'
+    exit 75
+}
+anchor() {
+    check_boot
+    status=$(LC_ALL=C timeout 2 "$listener" vehicle_status -i 0 -n 1 </dev/null) || exit 74
+    check_boot
+    printf 'X1-VEHICLE-STATUS\n%s\n\nX1-PX4-BOOT %s\n' "$status" "$boot"
+}
+command -v stdbuf >/dev/null || exit 74
+dir=$(mktemp -d) || exit 74
+reader=
+watcher=
+cleanup() {
+    trap '' TERM PIPE
+    if [ -n "$watcher" ]; then
+        kill "$watcher" 2>/dev/null || :
+        wait "$watcher" 2>/dev/null || :
+    fi
+    if [ -n "$reader" ]; then
+        kill "$reader" 2>/dev/null || :
+        wait "$reader" 2>/dev/null || :
+    fi
+    rm -rf "$dir"
+}
+trap cleanup EXIT
+trap 'exit 74' TERM PIPE
+mkfifo "$dir/esc" || exit 74
+exec 3<&0
+# Docker stdin closes with the host reader. End only this exec and its child.
+( IFS= read -r ignored <&3; kill -TERM "$$" ) &
+watcher=$!
+anchor
+while ! printf '%s\n' "$status" | awk '$1 == "arming_state:" && $2 == 2 { armed=1 } END { exit !armed }'; do
+    sleep 0.1
+    anchor
+done
+LC_ALL=C stdbuf -oL "$listener" esc_status -i 0 -n 2147483647 </dev/null 3<&- >"$dir/esc" &
+reader=$!
+count=0
+while IFS= read -r line; do
+    case $line in
+        'TOPIC: esc_status instance 0 #'*)
+            # The next header closes the previous notification. The listener
+            # remains subscribed while we take the anchor for both windows.
+            if [ "$count" -eq 8 ]; then
+                anchor
+                count=0
+            fi
+            count=$((count + 1))
+            ;;
+    esac
+    printf '%s\n' "$line" || exit 74
+done <"$dir/esc"
+exit 74
+"""
+
+
+def _stream_lines(chunks):
+    pending = b""
+    for chunk in chunks:
+        *complete, pending = (pending + chunk).split(b"\n")
+        for line in complete:
+            if len(line) > _TRUTH_RECORD_BYTES:
+                raise ValueError("stream line too large")
+            yield line + b"\n"
+        if len(pending) > _TRUTH_RECORD_BYTES:
+            raise ValueError("stream line too large")
+    if pending:
+        raise ValueError("unterminated stream line")
+
+
+def _parse_stream_esc(data):
+    # parse_esc_batch consumes known topics and selected fields. Also reject
+    # unexpected headers/text here so they cannot silently drop a notification.
+    lines = []
+    for line in data.splitlines(keepends=True):
+        if line == _ESC_CLEAR or not line.strip():
+            continue
+        if not _ESC_HEADER.fullmatch(line) and (not lines or not line.startswith(b" ")):
+            raise ValueError("invalid ESC stream notification")
+        lines.append(line)
+    return parse_esc_batch(b"".join(lines).decode("utf-8"))
 
 
 def _truth_summary(data):
@@ -500,53 +593,68 @@ class SitlVisibleProvider:
             self.parameters = parameters
 
     def _poll_electrical(self, docker, container_id):
-        # Use the same immutable container ID and in-exec PX4 PID guard as truth.
-        # Keep a short, independent burst so ESC polling cannot delay control or
-        # the battery-voltage and reset readers.
-        burst = r'''''''''
-"$1" vehicle_status -i 0 -n 1 || exit
-printf '\nX1-ESC-BURST\n'
-"$1" esc_status -i 0 -n 40 || exit
-printf '\nX1-VEHICLE-AFTER\n'
-"$1" vehicle_status -i 0 -n 1
-'''''''''
-        argv = [docker, "exec", container_id, "/bin/sh", "-c", _TRUTH_EXEC, "x1-electrical", _PX4,
-                "/bin/sh", "-c", burst, "x1-esc-burst", _PX4 + "-listener"]
-        while not self.stop.is_set():
-            try:
-                result = subprocess.run(argv, capture_output=True, timeout=4, check=False)
-                end_us = time.monotonic_ns() // 1000
-                data = result.stdout
-                if data.endswith(_TRUTH_BOOT_CHANGED):
+        argv = [docker, "exec", "-i", container_id, "/bin/sh", "-c", _TRUTH_EXEC, "x1-electrical", _PX4,
+                "/bin/sh", "-c", _ESC_STREAM_EXEC, "x1-esc-stream", _PX4, _PX4 + "-listener"]
+        try:
+            with self._truth_stream(argv) as (_, lines):
+                try:
+                    self._run_electrical_stream(lines, container_id)
+                finally:
+                    # Drop cached evidence before waiting for child cleanup.
                     with self.lock:
                         self._electrical.invalidate()
-                    return
-                tag = _TRUTH_BOOT.search(data)
-                if result.returncode or tag is None:
-                    raise ValueError("missing guarded ESC burst")
-                before, remaining = data[:tag.start()].decode().split("\nX1-ESC-BURST\n")
-                esc, after = remaining.split("\nX1-VEHICLE-AFTER\n")
-                before, after = parse_vehicle_status(before), parse_vehicle_status(after)
-                if after[0] < before[0]:
+        except _READ_ERRORS:
+            # Includes failure to open the exec. Do not start a new billing
+            # epoch without observing pre-arm on this run.
+            with self.lock:
+                self._electrical.invalidate()
+
+    def _run_electrical_stream(self, lines, container_id):
+        boot = before = esc = None
+        raw = bytearray()
+        for line in lines:
+            if line == _TRUTH_BOOT_CHANGED.lstrip(b"\n"):
+                return
+            if line == _ESC_VEHICLE:
+                if esc is not None or (before is None and raw.strip()):
+                    raise ValueError("unexpected vehicle anchor")
+                esc = bytes(raw)
+                raw.clear()
+            elif tag := _TRUTH_BOOT.fullmatch(b"\n" + line):
+                if esc is None or (boot is not None and tag[1] != boot):
+                    raise ValueError("ESC boot changed or anchor missing")
+                boot = tag[1]
+                text = raw.decode("utf-8")
+                if len(re.findall(r"(?m)^TOPIC: vehicle_status instance 0 #[0-9]+$", text)) != 1:
+                    raise ValueError("missing instance-0 vehicle anchor")
+                after = parse_vehicle_status(text)
+                if before is not None and after[0] < before[0]:
                     raise ValueError("vehicle status clock moved backward")
                 samples = ()
-                if before[1:] == after[1:] and after[1] == 2:
+                same_armed_epoch = before is not None and before[1:] == after[1:] and after[1] == 2
+                if same_armed_epoch:
                     try:
-                        samples = parse_esc_batch(esc)
+                        samples = _parse_stream_esc(esc)
                     except ValueError:
-                        pass  # The next valid interval pays the full ceiling.
+                        pass
                     if samples and abs(after[0] - samples[-1].hrt_us) > MAX_AGE_US:
                         samples = ()
-                _log_esc_burst(end_us, before, after, samples)
+                end_us = time.monotonic_ns() // 1000
                 with self.lock:
-                    boot = f"{container_id}/{tag[1].decode('ascii')}"
-                    # Anchor disarm even if ESC is not published before arming.
-                    if before[1] != 2:
-                        self._electrical.update(boot, before, (), end_us)
-                    self._electrical.update(boot, after, samples, end_us)
-            except _READ_ERRORS:
-                pass  # The last successful reading still expires on both clocks.
-            self.stop.wait(0.04)
+                    if same_armed_epoch and not samples:
+                        self._electrical.mark_gap()
+                    self._electrical.update(f"{container_id}/{boot.decode('ascii')}", after, samples, end_us)
+                if before is not None:
+                    _log_esc_burst(end_us, before, after, samples)
+                before, esc = after, None
+                raw.clear()
+            elif line.startswith(b"X1-"):
+                raise ValueError("invalid ESC stream marker")
+            else:
+                raw.extend(line)
+                limit = _TRUTH_RECORD_BYTES if esc is not None else MAX_BURST_SAMPLES * _TRUTH_RECORD_BYTES
+                if len(raw) > limit:
+                    raise ValueError("ESC stream record too large")
 
     def electrical_evidence(self, row, visible_proof, *, diagnostics=None):
         """Return whether this frame requests reviewed counters and its evidence."""
@@ -699,8 +807,7 @@ printf '\nX1-VEHICLE-AFTER\n'
             with DefaultSelector() as selector:
                 selector.register(proc.stdout, EVENT_READ)
 
-                def lines():
-                    pending = b""
+                def chunks():
                     deadline = time.monotonic() + _TRUTH_IDLE_S
                     while not self.stop.is_set():
                         if not selector.select(0.1):
@@ -711,13 +818,13 @@ printf '\nX1-VEHICLE-AFTER\n'
                         if not chunk:
                             raise OSError(f"truth stream closed (exec status {proc.poll()})")
                         deadline = time.monotonic() + _TRUTH_IDLE_S
-                        *complete, pending = (pending + chunk).split(b"\n")
-                        if len(pending) > _TRUTH_RECORD_BYTES:
-                            raise ValueError("mc_truth_invalid_fields")
-                        for line in complete:
-                            if self.stop.is_set():
-                                return
-                            yield line + b"\n"
+                        yield chunk
+
+                def lines():
+                    for line in _stream_lines(chunks()):
+                        if self.stop.is_set():
+                            return
+                        yield line
 
                 try:
                     yield proc.stdin, lines()
