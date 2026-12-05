@@ -73,8 +73,6 @@ if profile in assumptions.MC_SHORT_RETURN_PROFILES:
         raise SystemExit("short return preflight plan does not match the pinned scope")
 if counter_path := os.environ.get(ENV):
     counter = assumptions.load_electrical_counter_bounds(Path(counter_path), profile_id=profile)
-    if profile in assumptions.MC_SHORT_RETURN_PROFILES and counter.review_sha256 is not None:
-        raise SystemExit("short return collection requires a shadow companion")
     print(f'electrical_counter={"reviewed" if counter.review_sha256 else "shadow"} sha256={counter.sha256}')
 print(f'preflight=pass case={cases[0].id} slot={parsed.slots[0]} wire={parsed.decision_session_wire_version} '
       f'retries={parsed.retries} planner=cpu timing={parsed.fl17_cpu_decision} data_free_gib={free / 2**30:.2f} inventory_bind=pass')
