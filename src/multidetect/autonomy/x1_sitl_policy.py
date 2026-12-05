@@ -41,6 +41,9 @@ MC_SHORT_RETURN_PROFILES = frozenset((MC_SHORT_RETURN_PROFILE, MC_SHORT_RETURN_E
 MC_RETURN_57_CASES = (MC_LONG_RETURN_CASE, MC_SHORT_RETURN_CASE, MC_SHORT_RETURN_EARLY_CASE,
                       MC_INSIDE_RETURN_CASE)
 MC_RETURN_57_PROFILES = MC_SHORT_RETURN_PROFILES | {MC_LONG_RETURN_PROFILE}
+# Land-now battery scope (fault floor 10%): the owned SITL scopes whose ESC discharge counters may be reviewed.
+MC_LOW_10_PROFILE = "x1-mission-first-mc-battery-low-10-v1"
+MC_COUNTER_PROFILES = MC_RETURN_57_PROFILES | {MC_LOW_10_PROFILE}
 MC_SHORT_RETURN_ALTITUDE_AGL_M = 70.0
 MC_SHORT_RETURN_TRANSIT_AMSL_M = 388.23
 # The historical case/profile identifiers remain stable across floor changes.

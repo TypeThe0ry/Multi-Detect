@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from multidetect.autonomy.x1_sitl_policy import (  # noqa: E402
     MC_BATTERY_CASE_PROFILES, MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID,
     MC_INSIDE_RETURN_CASE, MC_INSIDE_RETURN_PROFILE,
-    MC_LONG_RETURN_CASE, MC_LONG_RETURN_PROFILE, MC_RETURN_57_PROFILES,
+    MC_COUNTER_PROFILES, MC_LONG_RETURN_CASE, MC_LONG_RETURN_PROFILE, MC_RETURN_57_PROFILES,
     MC_SHORT_RETURN_CASE, MC_SHORT_RETURN_EARLY_CASE, MC_SHORT_RETURN_PROFILES,
     MC_SHORT_RETURN_TRANSIT_AMSL_M,
     MC_SHORT_RETURN_EARLY_PROFILE as MC_SHORT_RETURN_EARLY_PROFILE,
@@ -700,8 +700,8 @@ def generate_electrical_counter_bounds(*, mode, world, image, profile_path, prof
     """Generate a companion for review without changing the pinned MC template."""
     from multidetect.sim_teacher.x1_sitl_electrical_counter import manifest
 
-    if profile_id not in MC_RETURN_57_PROFILES:
-        raise ValueError("electrical counters require a pinned 57% return profile")
+    if profile_id not in MC_COUNTER_PROFILES:
+        raise ValueError("electrical counters require a pinned 57% return or low-10 land-now profile")
     # Reuse the usual exact world, image and airframe checks.
     generate_mission_first_mc_battery(mode=mode, world=world, image=image,
                                       profile_path=profile_path, profile_id=profile_id)
