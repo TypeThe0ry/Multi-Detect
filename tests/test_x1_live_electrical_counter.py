@@ -215,7 +215,7 @@ def test_no_root_proxy_current_is_capped_at_the_pack_discharge_limit():
     assert not light_no_root and light_current < cap
 
 
-@pytest.mark.parametrize("gap_us", [8_000, 20_000])
+@pytest.mark.parametrize("gap_us", [30_000, 60_000])
 def test_isolated_short_gaps_cost_less_than_the_full_ceiling(gap_us, monkeypatch):
     # 120 ms of 4 ms steps lets any lag headroom decay before each isolated gap.
     def run(window):
@@ -243,11 +243,11 @@ def test_isolated_short_gaps_cost_less_than_the_full_ceiling(gap_us, monkeypatch
 def test_consecutive_short_gaps_compound_toward_the_ceiling():
     model = counter.ElectricalCounter()
     model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
-    samples = tuple(sample(20_000 + k * 8_000, 500) for k in range(300))
+    samples = tuple(sample(20_000 + k * 30_000, 500) for k in range(300))
     model.update("p/1:2", (400_000, 2, 20_000), samples, 1_100_000)
     reading = model.reading(samples[-1].hrt_us, 1_100_000)
     ceiling, _, _ = counter._load((1100,) * 4)
-    span = 299 * 8_000
+    span = 299 * 30_000
     # No information about the unseen commands in a train of gaps: the bound approaches the ceiling, never above it.
     assert ceil(ceiling * span * 0.9 / 100_000_000) <= reading.used_hj_upper <= ceil(ceiling * span / 100_000_000)
 
@@ -291,7 +291,7 @@ def test_four_ms_step_after_a_drop_bills_the_start_of_interval_real_speed():
     assert spun.used_hj_upper > idle.used_hj_upper
 
 
-@pytest.mark.parametrize("dt_us", [3_000, 3_999, 4_001, 4_100, 5_000])
+@pytest.mark.parametrize("dt_us", [3_000, 3_999, 4_001, 4_100, 5_000, 8_000, 12_000, 16_000, 20_000])
 def test_jittered_normal_steps_do_not_saturate_to_the_ceiling(dt_us):
     def run(dt):
         model = counter.ElectricalCounter()
@@ -317,4 +317,4 @@ def test_interval_histogram_is_kept_for_the_review_record():
     reading = model.reading(300_000, 1_100_000)
     assert reading.dt_hist == (0, 2, 1, 1, 1)  # 4.0 ms, 4.1 ms | 7.9 ms | 44 ms | 220 ms
     assert counter.manifest(template_sha256="a" * 64, scope_sha256="b" * 64, schedule_sha256="c" * 64,
-                            image_id="x")["model"]["step_tolerance_us"] == 1_000
+                            image_id="x")["model"]["step_max_us"] == 20_000

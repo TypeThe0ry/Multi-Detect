@@ -21,8 +21,10 @@ SCHEMA = "x1.sitl-electrical-counter.v1"
 REVIEW_SCHEMA = "x1.sitl-electrical-counter-review.v1"
 ENV = "FL17_ELECTRICAL_BOUNDS"
 STEP_US = 4000
-# Measured ESC publication intervals jitter around the nominal 4 ms; a normal step is |dt - 4000| <= tolerance.
-STEP_TOLERANCE_US = 1000
+# Measured esc_status publication in the X1 SITL image (12-05 flight, 5856 samples): 12 ms 71%, 16 ms 11%, 8 ms 9%; the
+# poll-to-poll gaps are ~210 ms. A normal step is 0 < dt <= STEP_MAX_US (ASSUMED_SIM: no command spike inside it).
+STEP_MAX_US = 20_000
+CADENCE_EVIDENCE_SHA256 = "571d3aa324e6c4a82f2e6cf4dc781361015ed8c96fece1cf029e72500ca482b2"  # raw ESC bursts the 20 ms assumption was measured on
 DT_BUCKET_EDGES_US = (3_000, 5_000, 10_000, 100_000)
 MAX_AGE_US = 500_000
 MAX_SPEED = 1100
@@ -35,6 +37,7 @@ RESISTANCE_OHM = 0.06
 MOTOR_TAU_UP_US = 12_500
 MOTOR_TAU_DOWN_US = 25_000
 GAP_LAG_MAX_US = 100_000
+MAX_BURST_SAMPLES = 48
 # REPORT-motor-assumed.md: same demand point as the 699.6 W FW P95.
 PACK = PackParams(empty_cell_v=3.6, full_cell_v=4.05)
 DEMAND = MotorElectricalParams(kv_rpm_per_v=880, rm_ohm=.15, i0_a=1, esc_eff=.9,
@@ -54,7 +57,9 @@ def manifest(*, template_sha256, scope_sha256, schedule_sha256, image_id, profil
             "pack_voltage_v": [MIN_V, MAX_V], "motor_constant": GAZEBO_MOTOR_CONSTANT,
             "moment_constant_m": GAZEBO_MOMENT_CONSTANT, "auxiliary_upper_w": AUX_W,
             "command_upper_rad_s": MAX_SPEED, "esc_functions": [101, 102, 103, 104],
-            "step_us": STEP_US, "step_tolerance_us": STEP_TOLERANCE_US, "dt_bucket_edges_us": list(DT_BUCKET_EDGES_US),
+            "step_us": STEP_US, "step_max_us": STEP_MAX_US,
+            "cadence_evidence": {"file": "docs/evidence/x1-esc-raw-20261205T173913.jsonl", "sha256": CADENCE_EVIDENCE_SHA256,
+                                 "samples": 5856, "max_adjacent_speed_change_rad_s": 11}, "dt_bucket_edges_us": list(DT_BUCKET_EDGES_US),
             "max_age_us": MAX_AGE_US,
             "gap_policy": "decay_tracked_real_speed_plus_first_order_up_lag_then_full_command_ceiling",
             "gap_lag_tau_up_us": MOTOR_TAU_UP_US, "gap_lag_tau_down_us": MOTOR_TAU_DOWN_US,
@@ -110,7 +115,7 @@ _ESC_REPORT = re.compile(r"(?m)^  esc\[([0-9]+)\] \(esc_report\):$")
 
 def parse_esc_batch(text: str) -> tuple[EscSample, ...]:
     rows = _ESC_TOPIC.split(text)[1:]
-    if not rows or len(rows) > 12:
+    if not rows or len(rows) > MAX_BURST_SAMPLES:
         raise ValueError("missing instance-0 ESC samples")
     samples = []
     for row in rows:
@@ -260,7 +265,7 @@ class ElectricalCounter:
                 decayed = tuple(max(a, min(ceil(b * keep) + 1, MAX_SPEED))
                                 for a, b in zip(speed_upper, previous[3], strict=True))
             real_upper = decayed
-            if previous is not None and abs(dt_us - STEP_US) <= STEP_TOLERANCE_US:
+            if previous is not None and 0 < dt_us <= STEP_MAX_US:
                 # The real speed runs from its start-of-interval bound down to the decayed one: bill the higher.
                 power, current = (max(a, b, c, d) for a, b, c, d in zip(
                     previous[1][:2], demand[:2], _load(decayed)[:2], _load(previous[3])[:2], strict=True))

@@ -32,7 +32,13 @@
       104
     ],
     "step_us": 4000,
-    "step_tolerance_us": 1000,
+    "step_max_us": 20000,
+    "cadence_evidence": {
+      "file": "docs/evidence/x1-esc-raw-20261205T173913.jsonl",
+      "sha256": "571d3aa324e6c4a82f2e6cf4dc781361015ed8c96fece1cf029e72500ca482b2",
+      "samples": 5856,
+      "max_adjacent_speed_change_rad_s": 11
+    },
     "dt_bucket_edges_us": [
       3000,
       5000,
