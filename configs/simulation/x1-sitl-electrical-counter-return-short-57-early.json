@@ -32,7 +32,7 @@
       104
     ],
     "step_us": 4000,
-    "step_tolerance_us": 1000,
+    "step_max_us": 20000,
     "dt_bucket_edges_us": [
       3000,
       5000,
