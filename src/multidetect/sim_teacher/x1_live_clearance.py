@@ -1234,6 +1234,10 @@ class LiveContinueEvidence:
         index, start = frame.active_motion_index, frame.position_ne_amsl
         if (self.basis != "ASSUMED_SIM" or frame.retask_boundary is not True or frame.revision != 1
                 or not self._entered(("retask", index), start) or self.stage_retask is None):
+            self._last_sweep_none = {
+                "basis": self.basis, "boundary": frame.retask_boundary, "revision": frame.revision,
+                "entered": self._entered(("retask", index), start) if self.basis == "ASSUMED_SIM" else None,
+                "stage": self.stage_retask is not None, "index": index, "start": start}
             return None
         profile = self.builder.profile
         if self.corridor is not None:
@@ -1243,6 +1247,8 @@ class LiveContinueEvidence:
                     or X1AirbornePlanAdapter.check_airborne_plan(
                         decision.plan, frame, package=self.builder.package) is not None
                     or (frame.vtol_state == "fw" and not self._airspeed_ok(frame, *bound.airspeed))):
+                self._last_sweep_none = {"corridor_bound": bound is not None, "vtol_state": frame.vtol_state,
+                                         "index": index, "legs": n}
                 return None
         else:
             if X1AirbornePlanAdapter.check_airborne_plan(decision.plan, frame) is not None:

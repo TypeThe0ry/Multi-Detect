@@ -1702,3 +1702,13 @@ def _check_short_executor(scene, frame, req, preview, tmp_path, monkeypatch):
         native_wh=motion.required_energy_wh, native_s=motion.required_time_s,
         native_terrain_m=motion.terrain_margin_m, native_obstacles_m=motion.obstacle_margin_m,
     ), sort_keys=True))
+
+
+@pytest.mark.parametrize('profile, mc_battery, expected', [
+    ('x1-mission-first-evidence-follow-event-v2', False, True),
+    ('x1-mission-first-mc-battery-v1', True, True),
+    ('x1-mission-first-corridor-v1', False, False),
+])
+def test_frame_clock_follows_global_fix_only_in_scoped_profiles(profile, mc_battery, expected):
+    from multidetect.sim_teacher.x1_visible_provider import advances_frame_to_global
+    assert advances_frame_to_global(profile, mc_battery) is expected
