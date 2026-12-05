@@ -189,7 +189,8 @@ def _covered(stats):
     if stats.get('verified_retasks', 0) > 0:
         return True
     if 'verified_abstentions' in stats:
-        return stats['tickets'] > 0 and stats['verified_abstentions'] == stats['tickets']
+        # Every ticket is either a verified abstention or fully evaluated against the policy audit (an admitted return).
+        return stats['tickets'] > 0 and stats['verified_abstentions'] + stats['evaluated'] == stats['tickets']
     return stats['evaluated'] > 0
 
 
