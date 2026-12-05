@@ -204,3 +204,43 @@ def test_guarded_poll_uses_one_container_and_refuses_process_restart(monkeypatch
     SitlVisibleProvider._poll_electrical(provider, "docker", "owned-container")
     assert seen[0] is None and seen[1].samples == 1
     assert model.reading(24_000, 101) is None
+
+
+def test_no_root_proxy_current_is_capped_at_the_pack_discharge_limit():
+    cap = counter.DEMAND.pack_max_discharge_c * counter.PACK.total_capacity_ah
+    power, current, no_root = counter._load((1100,) * 4)
+    assert no_root and current == cap == 132.0
+    # A demand with a physical bus-current solution keeps its solved current (the cap only touches the proxy).
+    light_power, light_current, light_no_root = counter._load((300,) * 4)
+    assert not light_no_root and light_current < cap
+
+
+@pytest.mark.parametrize("gap_us", [8_000, 20_000, 100_000])
+def test_short_gaps_are_billed_by_adjacent_samples_plus_the_motor_lag(gap_us):
+    count = 300
+    model = counter.ElectricalCounter()
+    model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
+    samples = tuple(sample(20_000 + k * gap_us, 500) for k in range(count))
+    model.update("p/1:2", (400_000, 2, 20_000), samples, 1_100_000)
+    end = samples[-1].hrt_us
+    reading = model.reading(end, 1_100_000)
+    ceiling, ceiling_current, _ = counter._load((1100,) * 4)
+    adjacent, adjacent_current, _ = counter._load((501,) * 4)
+    span = (count - 1) * gap_us
+    assert reading.samples == count and reading.uncovered_us == 0
+    low = ceil(adjacent * span / 100_000_000)
+    high = ceil(ceiling * span / 100_000_000)
+    assert low <= reading.used_hj_upper <= high
+    assert reading.used_mah_upper <= ceil(ceiling_current * span / 3_600_000)
+    if gap_us < 100_000:
+        assert reading.used_hj_upper < high  # shorter gaps are no longer billed at the full ceiling
+
+
+def test_gaps_beyond_the_lag_window_keep_the_full_ceiling():
+    model = counter.ElectricalCounter()
+    model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
+    model.update("p/1:2", (400_000, 2, 20_000), (sample(20_000, 500), sample(130_000, 500)), 1_100_000)
+    reading = model.reading(130_000, 1_100_000)
+    ceiling, _, _ = counter._load((1100,) * 4)
+    assert reading.uncovered_us == 110_000
+    assert reading.used_hj_upper == ceil(ceiling * 110_000 / 100_000_000)

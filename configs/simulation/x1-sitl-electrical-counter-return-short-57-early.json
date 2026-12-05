@@ -33,8 +33,10 @@
     ],
     "step_us": 4000,
     "max_age_us": 500000,
-    "gap_policy": "full_command_ceiling",
-    "no_root_policy": "half_minimum_ocv_stress_proxy",
+    "gap_policy": "adjacent_max_plus_first_order_lag_upper_then_full_command_ceiling",
+    "gap_lag_tau_up_us": 12500,
+    "gap_lag_max_us": 100000,
+    "no_root_policy": "half_minimum_ocv_stress_proxy_capped_at_pack_max_discharge_c",
     "soc_policy": "verified_same_generation_simulator_fault_floor"
   }
 }
