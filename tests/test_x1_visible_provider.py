@@ -1308,6 +1308,85 @@ def test_guarded_listener_exec_verifies_px4_process(fake_px4):
     assert boot_change.returncode == 75 and boot_change.stdout.endswith(adapter._TRUTH_BOOT_CHANGED)
 
 
+def test_electrical_exec_keeps_one_listener_and_fences_boot(fake_px4, tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from hashlib import sha256
+    from threading import Event, Lock
+    from time import sleep
+
+    from multidetect.sim_teacher.x1_sitl_electrical_counter import ElectricalCounter
+    from test_x1_live_electrical_counter import listener_line
+
+    px4, process, boot = fake_px4
+    status_calls = tmp_path / "status-calls"
+    listener_pid = tmp_path / "listener-pid"
+    proceed = tmp_path / "proceed"
+    payload = tmp_path / "esc"
+    payload.write_text("".join(listener_line(20_000 + i * 12_000) for i in range(9)))
+    listener = px4.with_name("px4-listener")
+    listener.write_text(f'''#!/bin/sh
+case "$*" in
+    "vehicle_status -i 0 -n 1")
+        state=2
+        arm=20000
+        if [ ! -e "{status_calls}" ]; then state=1; arm=0; fi
+        printf '1\n' >> "{status_calls}"
+        printf 'TOPIC: vehicle_status instance 0 #1\n    timestamp: 116000\n    arming_state: %s\n    armed_time: %s\n' "$state" "$arm"
+        ;;
+    "esc_status -i 0 -n 2147483647")
+        [ ! -e "{listener_pid}" ] || exit 73
+        printf '%s\n' "$$" > "{listener_pid}"
+        cat "{payload}"
+        while [ ! -e "{proceed}" ]; do sleep .01; done
+        cat "{payload}"
+        while :; do sleep .01; done
+        ;;
+    *) exit 73 ;;
+esac
+''')
+    listener.chmod(0o700)
+    docker = tmp_path / "fake-docker"
+    docker.write_text('#!/bin/sh\n[ "$1:$2:$3" = exec:-i:owned ] || exit 73\nshift 3\nexec "$@"\n')
+    docker.chmod(0o700)
+    monkeypatch.setattr(adapter, "_PX4", str(px4))
+    provider = SimpleNamespace(stop=Event(), lock=Lock(), _electrical=ElectricalCounter())
+    provider._run_electrical_stream = adapter.SitlVisibleProvider._run_electrical_stream.__get__(provider)
+    observed = []
+
+    @contextmanager
+    def stream(argv):
+        def check(lines):
+            for line in lines:
+                if line == adapter._TRUTH_BOOT_CHANGED.lstrip(b"\n"):
+                    observed.append(line)
+                yield line
+                if adapter._TRUTH_BOOT.fullmatch(b"\n" + line):
+                    reading = provider._electrical.reading(104_000, adapter.time.monotonic_ns() // 1000)
+                    if reading is not None:
+                        observed.append(reading)
+                        process.terminate()
+                        process.wait(timeout=2)
+                        proceed.touch()
+
+        with adapter.SitlVisibleProvider._truth_stream(provider, argv) as (control, lines):
+            yield control, check(lines)
+
+    provider._truth_stream = stream
+    adapter.SitlVisibleProvider._poll_electrical(provider, str(docker), "owned")
+    reading, marker = observed
+    assert reading.samples == 8 and reading.uncovered_us == 0
+    assert reading.process_boot_sha256 == sha256(f"owned/{boot}".encode()).hexdigest()
+    assert marker == adapter._TRUTH_BOOT_CHANGED.lstrip(b"\n")
+    assert status_calls.read_text().splitlines() == ["1"] * 3
+    assert provider._electrical.reading(104_000, adapter.time.monotonic_ns() // 1000) is None
+    child = Path("/proc") / listener_pid.read_text().strip()
+    for _ in range(50):
+        if not child.exists():
+            break
+        sleep(0.01)
+    assert not child.exists()
+
+
 def test_stream_guard_releases_first_record_and_fences_boot(fake_px4, tmp_path):
     from threading import Event
 

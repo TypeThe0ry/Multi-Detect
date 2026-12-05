@@ -206,6 +206,7 @@ class ElectricalCounter:
         self._ceiling = _load((MAX_SPEED,) * 4)
         self._boot = self._arm = self._last = None
         self._prearm = False
+        self._gap = False
         self._invalid = False
         self._integral = [0., 0.]
         self._missing_us = 0
@@ -218,6 +219,11 @@ class ElectricalCounter:
 
     def invalidate(self):
         self._invalid = True
+
+    def mark_gap(self):
+        """Withhold readings and charge the next distinct interval at the full ceiling."""
+        self._history.clear()
+        self._gap = True
 
     def update(self, boot, status, samples, host_us):
         if self._invalid:
@@ -265,11 +271,11 @@ class ElectricalCounter:
                 decayed = tuple(max(a, min(ceil(b * keep) + 1, MAX_SPEED))
                                 for a, b in zip(speed_upper, previous[3], strict=True))
             real_upper = decayed
-            if previous is not None and 0 < dt_us <= STEP_MAX_US:
+            if not self._gap and previous is not None and 0 < dt_us <= STEP_MAX_US:
                 # The real speed runs from its start-of-interval bound down to the decayed one: bill the higher.
                 power, current = (max(a, b, c, d) for a, b, c, d in zip(
                     previous[1][:2], demand[:2], _load(decayed)[:2], _load(previous[3])[:2], strict=True))
-            elif previous is not None and 0 < dt_us <= GAP_LAG_MAX_US:
+            elif not self._gap and previous is not None and 0 < dt_us <= GAP_LAG_MAX_US:
                 # The real speed at the previous sample may still be above its command (decay from earlier,
                 # higher commands), and an unseen command inside the gap can only raise it through the up-lag.
                 start = tuple(max(a, b, c) for a, b, c in zip(previous[3], previous[2], speed_upper, strict=True))
@@ -283,6 +289,7 @@ class ElectricalCounter:
                 power, current, _ = self._ceiling
                 self._missing_us += dt_us
                 real_upper = (MAX_SPEED,) * 4
+            self._gap = False
             if previous is not None:
                 self._dt_hist[sum(dt_us >= edge for edge in DT_BUCKET_EDGES_US)] += 1
             self._integral[0] = nextafter(self._integral[0] + power * dt_us, inf)

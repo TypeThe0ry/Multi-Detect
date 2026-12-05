@@ -1,14 +1,16 @@
 """CPU coverage for the scoped X1 ESC discharge bounds and executor input."""
 import json
+from contextlib import contextmanager
 from dataclasses import replace
 from math import ceil
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from types import SimpleNamespace
 
 import pytest
 
 from multidetect.sim_teacher import x1_sitl_electrical_counter as counter
+from multidetect.sim_teacher import x1_visible_provider as adapter
 from multidetect.sim_teacher.x1_live_clearance import LiveContinueEvidence
 from multidetect.sim_teacher.x1_visible_provider import SitlVisibleProvider
 from scripts import generate_x1_assumed_sim_bounds as assumptions
@@ -170,40 +172,112 @@ def test_provider_requires_matching_fault_generation_and_voltage_proof(tmp_path)
     assert fn(provider, row, proof) == (True, None)
 
 
-def test_guarded_poll_uses_one_container_and_refuses_process_restart(monkeypatch):
-    from multidetect.sim_teacher import x1_visible_provider as adapter
+def vehicle_notification(hrt, state, arm, boot="1:3"):
+    return (adapter._ESC_VEHICLE
+            + f"TOPIC: vehicle_status instance 0 #1\n vehicle_status\n"
+              f"    timestamp: {hrt}\n    arming_state: {state}\n    armed_time: {arm}\n"
+              f"\nX1-PX4-BOOT {boot}\n".encode())
 
-    def status(hrt, state, arm):
-        return f"    timestamp: {hrt}\n    arming_state: {state}\n    armed_time: {arm}\n"
 
-    def burst(before, esc, after, pid):
-        return (before + "\nX1-ESC-BURST\n" + esc + "\nX1-VEHICLE-AFTER\n"
-                + after + f"\nX1-PX4-BOOT {pid}\n").encode()
+def fake_electrical_provider(chunks):
+    opened = []
 
-    prearm = status(12_000, 1, 0)
-    airborne = status(24_000, 2, 16_000)
-    out = iter((burst(prearm, "never published", prearm, "1:3"),
-                burst(airborne, listener_line(), airborne, "1:3"),
-                b"\nX1-PX4-BOOT-CHANGED\n"))
-    model = counter.ElectricalCounter()
-    seen = []
+    @contextmanager
+    def stream(argv):
+        opened.append(argv)
+        yield None, adapter._stream_lines(chunks)
 
-    def run(argv, **kwargs):
-        assert argv[:3] == ["docker", "exec", "owned-container"]
-        assert kwargs["timeout"] == 4
-        stdout = next(out)
-        return SimpleNamespace(stdout=stdout, returncode=75 if b"CHANGED" in stdout else 0)
+    provider = SimpleNamespace(lock=Lock(), stop=Event(), _electrical=counter.ElectricalCounter(),
+                               _truth_stream=stream)
+    provider._run_electrical_stream = SitlVisibleProvider._run_electrical_stream.__get__(provider)
+    return provider, opened
 
-    def wait(_):
-        seen.append(model.reading(24_000, 101))
 
-    provider = SimpleNamespace(lock=Lock(), stop=SimpleNamespace(is_set=lambda: False, wait=wait),
-                               _electrical=model)
-    monkeypatch.setattr(adapter.subprocess, "run", run)
+@pytest.mark.parametrize("chunk_size", [1, 7, 8192])
+@pytest.mark.parametrize("ending", ["boot", "mismatched_boot", "eof", "read_error", "arm_change", "disarm"])
+def test_guarded_stream_fails_closed(monkeypatch, chunk_size, ending):
+    pre = vehicle_notification(12_000, 1, 0) + vehicle_notification(18_000, 2, 16_000)
+    live = listener_line(20_000).encode() + vehicle_notification(24_000, 2, 16_000)
+
+    def chunks():
+        for data in (pre, live):
+            for i in range(0, len(data), chunk_size):
+                yield data[i:i + chunk_size]
+        assert model.reading(24_000, 101).samples == 1
+        if ending == "boot":
+            yield adapter._TRUTH_BOOT_CHANGED
+        elif ending == "mismatched_boot":
+            yield vehicle_notification(26_000, 2, 16_000, "5:6")
+        elif ending == "arm_change":
+            yield vehicle_notification(30_000, 2, 28_000)
+        elif ending == "disarm":
+            yield vehicle_notification(26_000, 1, 0)
+        elif ending == "read_error":
+            raise OSError("fake pipe died mid-run")
+
+    provider, opened = fake_electrical_provider(chunks())
+    model = provider._electrical
     monkeypatch.setattr(adapter.time, "monotonic_ns", lambda: 100_000)
     SitlVisibleProvider._poll_electrical(provider, "docker", "owned-container")
-    assert seen[0] is None and seen[1].samples == 1
+    assert len(opened) == 1 and opened[0][:4] == ["docker", "exec", "-i", "owned-container"]
+    assert adapter._TRUTH_EXEC in opened[0] and adapter._ESC_STREAM_EXEC in opened[0]
     assert model.reading(24_000, 101) is None
+
+
+def test_stream_keeps_short_steps_and_logs_each_batch(tmp_path, monkeypatch):
+    path = tmp_path / "esc.jsonl"
+    monkeypatch.setenv("X1_ESC_RAW_LOG", str(path))
+    monkeypatch.setattr(adapter.time, "monotonic_ns", lambda: 100_000)
+    before = vehicle_notification(12_000, 1, 0) + vehicle_notification(20_000, 2, 20_000)
+    timestamps = [20_000 + i * 12_000 for i in range(40)]
+
+    def chunks():
+        yield before
+        for i in range(0, len(timestamps), 8):
+            batch = timestamps[i:i + 8]
+            yield "".join(map(listener_line, batch)).encode() + vehicle_notification(batch[-1], 2, 20_000)
+        reading = model.reading(timestamps[-1], 101)
+        assert reading.samples == len(timestamps)
+        assert sum(reading.dt_hist) == len(timestamps) - 1
+        assert reading.uncovered_us == 0  # includes batch joins
+        assert model.reading(timestamps[-1] + counter.MAX_AGE_US + 1, 101) is None
+        assert model.reading(timestamps[-1], 100 + counter.MAX_AGE_US + 1) is None
+
+    provider, _ = fake_electrical_provider(chunks())
+    model = provider._electrical
+    SitlVisibleProvider._poll_electrical(provider, "docker", "owned-container")
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(rows) == 6
+    assert rows[1] == {"end_us": 100, "vehicle_before": [20_000, 2, 20_000],
+                       "vehicle_after": [timestamps[7], 2, 20_000],
+                       "samples": [[hrt, [630, 631, 632, 633]] for hrt in timestamps[:8]]}
+    assert [hrt for row in rows for hrt, _ in row["samples"]] == timestamps
+
+
+@pytest.mark.parametrize("bad_batch", ["malformed", "stale"])
+def test_stream_gap_withholds_history_and_charges_full_ceiling(monkeypatch, bad_batch):
+    monkeypatch.setattr(adapter.time, "monotonic_ns", lambda: 100_000)
+    status_us = 25_000 if bad_batch == "malformed" else 550_000
+    bad = (listener_line(24_000).replace("esc_rpm: 633", "esc_rpm: broken") if bad_batch == "malformed"
+           else listener_line(24_000))
+    recovered = 28_000 if bad_batch == "malformed" else 56_000
+
+    def chunks():
+        yield vehicle_notification(12_000, 1, 0) + vehicle_notification(18_000, 2, 16_000)
+        yield listener_line(20_000).encode() + vehicle_notification(20_000, 2, 16_000)
+        assert model.reading(20_000, 101) is not None
+        yield bad.encode() + vehicle_notification(status_us, 2, 16_000)
+        # Even the earlier sample's HRT and host clocks would both pass here.
+        assert model.reading(20_000, 101) is None
+        yield listener_line(recovered).encode() + vehicle_notification(max(status_us, recovered), 2, 16_000)
+        reading = model.reading(recovered, 101)
+        assert reading.samples == 2 and reading.uncovered_us == recovered - 16_000
+        ceiling_w = counter._load((1100,) * 4)[0]
+        assert reading.used_hj_upper == ceil(ceiling_w * (recovered - 16_000) / 100_000_000)
+
+    provider, _ = fake_electrical_provider(chunks())
+    model = provider._electrical
+    SitlVisibleProvider._poll_electrical(provider, "docker", "owned-container")
 
 
 def test_no_root_proxy_current_is_capped_at_the_pack_discharge_limit():
