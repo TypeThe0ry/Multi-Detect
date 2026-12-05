@@ -268,6 +268,11 @@ def _time_us(row, name, scale=1):
     return value * scale if type(value) is int and 0 < value * scale < 2**32 * 1000 else None
 
 
+def advances_frame_to_global(profile_id, mc_battery):
+    """Scopes whose evidence frame may take the (one PX4 tick) newer global fix as its clock."""
+    return bool(mc_battery) or profile_id == RETASK_EVENT_PROFILE_ID
+
+
 class SitlVisibleProvider:
     """One instance and one monotonic battery producer per owned collection run."""
 
@@ -904,7 +909,7 @@ printf '\nX1-VEHICLE-AFTER\n'
             frame_hrt = boot_ms * 1000
             # The FW retask scope has the same interleaving: a global fix one PX4 tick newer than the local
             # sample made every retask ticket fail with global_outside_frame_age under host load.
-            if (self.mc_battery or self.cap.profile_id == RETASK_EVENT_PROFILE_ID) and point is not None:
+            if advances_frame_to_global(self.cap.profile_id, self.mc_battery) and point is not None:
                 global_row, _ = _mav(state, "GLOBAL_POSITION_INT", self.peer, now_ns)
                 global_hrt = _time_us(global_row, "time_boot_ms", 1000)
                 if global_hrt is not None and 0 < global_hrt - frame_hrt <= MAX_AGE_US:
