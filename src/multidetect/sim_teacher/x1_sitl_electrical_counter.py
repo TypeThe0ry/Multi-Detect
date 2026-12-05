@@ -254,8 +254,9 @@ class ElectricalCounter:
                                 for a, b in zip(speed_upper, previous[3], strict=True))
             real_upper = decayed
             if previous is not None and dt_us == STEP_US:
-                power, current = (max(a, b, c) for a, b, c in zip(
-                    previous[1][:2], demand[:2], _load(decayed)[:2], strict=True))
+                # The real speed runs from its start-of-interval bound down to the decayed one: bill the higher.
+                power, current = (max(a, b, c, d) for a, b, c, d in zip(
+                    previous[1][:2], demand[:2], _load(decayed)[:2], _load(previous[3])[:2], strict=True))
             elif previous is not None and 0 < dt_us <= GAP_LAG_MAX_US:
                 # The real speed at the previous sample may still be above its command (decay from earlier,
                 # higher commands), and an unseen command inside the gap can only raise it through the up-lag.

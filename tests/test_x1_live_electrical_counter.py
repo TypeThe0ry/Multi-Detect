@@ -275,3 +275,17 @@ def test_gap_after_a_command_drop_starts_from_the_decaying_real_speed():
     spun, idle = drop_then_gap(1000), drop_then_gap(0)
     # The motors are still spinning down when the gap starts, so the same zero commands cost more.
     assert spun.used_hj_upper > idle.used_hj_upper and spun.used_mah_upper >= idle.used_mah_upper
+
+
+def test_four_ms_step_after_a_drop_bills_the_start_of_interval_real_speed():
+    def run(high):
+        model = counter.ElectricalCounter()
+        model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
+        samples = [sample(20_000 + 4_000 * k, high) for k in range(1, 40)]
+        t = samples[-1].hrt_us
+        samples += [sample(t + 4_000 * k, 0) for k in range(1, 400)]  # commanded idle, motors spinning down
+        model.update("p/1:2", (4_000_000, 2, 20_000), tuple(samples), 1_100_000)
+        return model.reading(samples[-1].hrt_us, 1_100_000)
+
+    spun, idle = run(1100), run(0)
+    assert spun.used_hj_upper > idle.used_hj_upper
