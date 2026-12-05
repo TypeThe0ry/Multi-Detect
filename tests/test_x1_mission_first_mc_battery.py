@@ -425,7 +425,8 @@ def test_early_return_files_and_cross_scope_pins():
     assert generated['px4_native_parameters'] == old['px4_native_parameters']
     path = demo.ROOT / 'configs/simulation/x1-sitl-electrical-counter-return-short-57-early.json'
     assert path.read_bytes() == manifest_bytes(A.generate_electrical_counter_bounds(**opts, profile_id=early))
-    assert A.load_electrical_counter_bounds(path, profile_id=early).review_sha256 is None
+    # Independently approved by the compute line (ASSUMED_SIM, SITL-only); the record is bound to the manifest digest.
+    assert A.load_electrical_counter_bounds(path, profile_id=early).review_sha256 is not None
     with pytest.raises(ValueError, match='manifest'):
         A.load_electrical_counter_bounds(path, profile_id=original)
     old_path = demo.ROOT / 'configs/simulation/x1-sitl-electrical-counter-return-short-57.json'
