@@ -1141,6 +1141,7 @@ class CollectorScenario:
                             self.record({"message_type": "scenario_visible_pr2d_none", "basis": "ASSUMED_SIM",
                                          "request_id": request.get("request_id"),
                                          "frame_id": str(getattr(admitted, "frame_id", None)),
+                                         "preview_none_line": getattr(self.motion_evidence, "_last_preview_none_line", None),
                                          "reasons": retask_none_reasons(
                                              motion, admitted, request, reading, task=scoped_retask,
                                              route_slot=self.retask, executor_supported=writer == self.retask.replace_remaining,

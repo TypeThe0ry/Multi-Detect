@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import asdict, dataclass, replace
 from math import ceil, dist, isfinite
 
@@ -275,6 +276,11 @@ def retask_none_reasons(live, frame, request, reading, *, task, route_slot, exec
     return [label for label, check in checks if safe(check)]
 
 
+def _preview_none(live):
+    live._last_preview_none_line = sys._getframe(1).f_lineno
+    return None
+
+
 def preview_retask(
     live,
     frame,
@@ -316,10 +322,10 @@ def preview_retask(
         or frame.retask_gimbal_ready is not True
         or "retask" not in request["actions"]
     ):
-        return None
+        return _preview_none(live)
     try:
         if not _same_ticket_finding(live, frame, request, reading):
-            return None
+            return _preview_none(live)
         paths = ticket_preview(
             live,
             frame,
@@ -331,7 +337,7 @@ def preview_retask(
             plan_digest=plan_digest,
         )
         if paths is None or paths.installed_suffix_sha256 is None:
-            return None
+            return _preview_none(live)
         captured = frame.mission_first_inputs.visible_proof
         stamp = captured.capture.scope.frame
         constants = captured.constants
@@ -341,7 +347,7 @@ def preview_retask(
             or observation[3] > constants.max_ground_speed_mps
             or observation[0].native_home_ne_amsl != live.pad.point
         ):
-            return None
+            return _preview_none(live)
         key = _key(request)
         if offered is not None and (
             offered.key != key
@@ -350,7 +356,7 @@ def preview_retask(
             or offered.previous_suffix_sha256 != paths.installed_suffix_sha256
             or not _same_generations(offered.frame_stamp, stamp)
         ):
-            return None
+            return _preview_none(live)
         candidate_id = SURVEY_RECIPE_ID if cap.profile_id == RETASK_EVENT_PROFILE_ID else RECIPE_ID
         public_plan = recipe(candidate_id)
         plan = validate_mission_plan(public_plan, capabilities=frozenset(package.document["capabilities"]))
@@ -374,7 +380,7 @@ def preview_retask(
             or constants.land_now_max_s is None
             or constants.max_ground_speed_mps > live.retask_bounds["max_ground_speed_mps"]
         ):
-            return None
+            return _preview_none(live)
         limits = retask_limits(live, constants)
         compiled = live.retask_sweep(
             d,
@@ -383,7 +389,7 @@ def preview_retask(
             installed_steps=offered.steps if offered is not None else None,
         )
         if compiled is None:
-            return None
+            return _preview_none(live)
         sweep, anchors, steps, _ = compiled
         primitive = PrimitivePreview(
             "AirborneRouteSlot.replace_remaining CAS",
@@ -407,7 +413,7 @@ def preview_retask(
             retask_anchors=anchors,
         )
         if path is None or path.j[-1] & CLEAR != CLEAR:
-            return None
+            return _preview_none(live)
         sweep = replace(sweep, legs=path.legs)
         proof = live.builder.build(d, use_frame, sweep, retask_anchors=anchors)
         # A collision-free sweep is not sufficient if legacy AGL/transition or
@@ -419,7 +425,7 @@ def preview_retask(
             or proof.min_transition_agl_m < live.builder.profile.transition.minimum_height_m
             or proof.landing_site_clear is not True
         ):
-            return None
+            return _preview_none(live)
         return RetaskPreview(
             key,
             stamp,
@@ -440,7 +446,7 @@ def preview_retask(
             candidate_id,
         )
     except (TypeError, ValueError, OSError, RuntimeError):
-        return None
+        return _preview_none(live)
 
 
 def retask_limits(live, constants):
@@ -515,7 +521,7 @@ def forecast_retask(live, frame, request, reading, preview, *, task, route_slot,
         or "retask" not in request["actions"]
         or reading.first_seen_ms is None
     ):
-        return None
+        return _preview_none(live)
     try:
         constants = captured.constants
         if (
@@ -524,7 +530,7 @@ def forecast_retask(live, frame, request, reading, preview, *, task, route_slot,
             or constants.land_now_max_s is None
             or constants.max_ground_speed_mps > live.retask_bounds["max_ground_speed_mps"]
         ):
-            return None
+            return _preview_none(live)
         limits = retask_limits(live, constants)
         candidate_id = SURVEY_RECIPE_ID if cap.profile_id == RETASK_EVENT_PROFILE_ID else RECIPE_ID
         public_plan = recipe(candidate_id)
@@ -548,7 +554,7 @@ def forecast_retask(live, frame, request, reading, preview, *, task, route_slot,
             constants.battery_capacity_wh, captured.battery_proof.b, preview.clock.h, candidate_id,
         )
     except (TypeError, ValueError, OSError, RuntimeError, KeyError):
-        return None
+        return _preview_none(live)
 
 
 def candidate_vs_forecast(candidate, forecast):
@@ -586,7 +592,7 @@ def candidate_within_forecast(candidate, forecast):
 
 def _reprove_none(live, reason):
     live._last_reprove_reason = reason
-    return None
+    return _preview_none(live)
 
 
 def reprove_scoped_dispatch(live, decision, frame, offer, steps, *, custom_mode):
@@ -605,19 +611,21 @@ def reprove_scoped_dispatch(live, decision, frame, offer, steps, *, custom_mode)
     ):
         return _reprove_none(live, "scope_or_frame_or_generation_or_survey_or_age")
     observation = _path_observation(captured.capture, frame, px4_mode(custom_mode))
+    if observation is None:
+        return _reprove_none(live, "path_observation_none")
+    if captured.constants.distance_error_m is None or captured.constants.max_ground_speed_mps is None:
+        return _reprove_none(live, "package_constants_missing")
     if (
-        observation is None
-        or captured.constants.distance_error_m is None
-        or captured.constants.max_ground_speed_mps is None
-        or (
-            live._corridor_wind is not None
-            and 0 <= live._corridor_wind.age_ms(frame.t_ms) <= 1500
-            and dist(live._corridor_wind.ned_mps[:2], (0, 0)) > scope.wind_upper_mps
-        )
-        or observation[3] > captured.constants.max_ground_speed_mps
-        or observation[0].native_home_ne_amsl != offer.terminal_home_ne_amsl
+        live._corridor_wind is not None
+        and 0 <= live._corridor_wind.age_ms(frame.t_ms) <= 1500
+        and dist(live._corridor_wind.ned_mps[:2], (0, 0)) > scope.wind_upper_mps
     ):
-        return _reprove_none(live, "path_observation_or_speed_or_wind_or_home")
+        return _reprove_none(live, "wind_above_scope")
+    if observation[3] > captured.constants.max_ground_speed_mps:
+        return _reprove_none(
+            live, f"ground_speed_above_scope:{observation[3]:.2f}>{captured.constants.max_ground_speed_mps:.2f}")
+    if observation[0].native_home_ne_amsl != offer.terminal_home_ne_amsl:
+        return _reprove_none(live, "native_home_differs_from_offer")
     compiled = live.retask_sweep(decision, frame, installed_steps=steps, limits=dict(offer.limits))
     if compiled is None:
         return _reprove_none(live, "retask_sweep_none")
