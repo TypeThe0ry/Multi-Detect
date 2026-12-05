@@ -24,6 +24,7 @@ STEP_US = 4000
 # Measured esc_status publication in the X1 SITL image (12-05 flight, 5856 samples): 12 ms 71%, 16 ms 11%, 8 ms 9%; the
 # poll-to-poll gaps are ~210 ms. A normal step is 0 < dt <= STEP_MAX_US (ASSUMED_SIM: no command spike inside it).
 STEP_MAX_US = 20_000
+CADENCE_EVIDENCE_SHA256 = "571d3aa324e6c4a82f2e6cf4dc781361015ed8c96fece1cf029e72500ca482b2"  # raw ESC bursts the 20 ms assumption was measured on
 DT_BUCKET_EDGES_US = (3_000, 5_000, 10_000, 100_000)
 MAX_AGE_US = 500_000
 MAX_SPEED = 1100
@@ -56,7 +57,9 @@ def manifest(*, template_sha256, scope_sha256, schedule_sha256, image_id, profil
             "pack_voltage_v": [MIN_V, MAX_V], "motor_constant": GAZEBO_MOTOR_CONSTANT,
             "moment_constant_m": GAZEBO_MOMENT_CONSTANT, "auxiliary_upper_w": AUX_W,
             "command_upper_rad_s": MAX_SPEED, "esc_functions": [101, 102, 103, 104],
-            "step_us": STEP_US, "step_max_us": STEP_MAX_US, "dt_bucket_edges_us": list(DT_BUCKET_EDGES_US),
+            "step_us": STEP_US, "step_max_us": STEP_MAX_US,
+            "cadence_evidence": {"file": "docs/evidence/x1-esc-raw-20261205T173913.jsonl", "sha256": CADENCE_EVIDENCE_SHA256,
+                                 "samples": 5856, "max_adjacent_speed_change_rad_s": 11}, "dt_bucket_edges_us": list(DT_BUCKET_EDGES_US),
             "max_age_us": MAX_AGE_US,
             "gap_policy": "decay_tracked_real_speed_plus_first_order_up_lag_then_full_command_ceiling",
             "gap_lag_tau_up_us": MOTOR_TAU_UP_US, "gap_lag_tau_down_us": MOTOR_TAU_DOWN_US,
