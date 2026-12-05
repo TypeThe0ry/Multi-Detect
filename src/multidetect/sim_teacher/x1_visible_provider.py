@@ -799,6 +799,19 @@ class SitlVisibleProvider:
             # Trace failures cannot change samples, gates or flight execution.
             self._truth_trace_error = self._exception_details(exc)
 
+    def _record_truth_sample(self, row, received):
+        if self._truth_record is None:
+            return
+        try:
+            self._truth_record({"message_type": "scenario_visible_truth_sample", "basis": "ASSUMED_SIM",
+                                "hrt_us": row["timestamp"], "received_us": received,
+                                **{key: row[key] for key in (
+                                    "x", "y", "z", "vx", "vy", "vz", "ref_alt", "ref_lat", "ref_lon",
+                                    "xy_reset_counter", "z_reset_counter", "vxy_reset_counter", "vz_reset_counter",
+                                )}})
+        except Exception as exc:
+            self._truth_trace_error = self._exception_details(exc)
+
     def _poll_truth(self, docker, container_id):
         self._truth_started_us = time.monotonic_ns() // 1000
         self._trace_truth("started")
@@ -810,7 +823,13 @@ class SitlVisibleProvider:
                               else "mc_truth_listener_unavailable")
         finally:
             self._truth_exited_us = time.monotonic_ns() // 1000
-            self._trace_truth("exited", gap=self._truth_gap)
+            # The live reader uses this cache sentinel even when the ring is full.
+            # At requested shutdown, report it as an exit gap only if still short.
+            with self.lock:
+                gap = self._truth_gap
+                if self.stop.is_set() and gap == "mc_truth_insufficient_samples" and len(self._truth_samples) >= 3:
+                    gap = None
+            self._trace_truth("exited", gap=gap)
 
     @contextmanager
     def _truth_stream(self, argv):
@@ -905,12 +924,15 @@ class SitlVisibleProvider:
                             if last_hrt is not None and any(a < b for a, b in zip(hrt, last_hrt, strict=True)):
                                 self._clear_truth("mc_truth_hrt_not_increasing")
                                 return
+                            new_publication = last_hrt is None or hrt[0] != last_hrt[0]
                             duplicate = hrt == last_hrt
                             last_hrt = hrt
                             if not duplicate:
                                 measurement = self._cache_truth(params, reading, received)
                                 if measurement is not None:
                                     measurements.append(measurement)
+                            if self._truth_diagnostics and new_publication:
+                                self._record_truth_sample(reading.row, received)
                     raw.clear()
                 elif done := _TRUTH_DONE.fullmatch(line):
                     if begin is None:

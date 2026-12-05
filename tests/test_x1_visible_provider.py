@@ -830,7 +830,7 @@ def test_truth_worker_fences_battery_change_and_boot(scene, monkeypatch):
     provider._poll_truth("fake-docker", "fake-container")
     assert control.getvalue() == b"X1-LISTEN\n" * 2
     assert provider._truth_samples == () and provider._truth_gap == "mc_truth_boot_changed"
-    start, first, second, end = records
+    start, first, second, end = [row for row in records if row["message_type"] == "scenario_visible_truth_poll"]
     assert start["event"] == "started" and end["event"] == "exited"
     assert first["gap"] == "mc_truth_scope_mismatch" and first["cache_count"] == 0
     assert second["cache_count"] == 2 and second["elapsed_us"] == 40_000

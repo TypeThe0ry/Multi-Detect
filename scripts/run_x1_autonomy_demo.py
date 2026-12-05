@@ -1350,15 +1350,25 @@ def finish_flight(episode, steps, record):
 
 def _native_outcome(mavlink, markers, positions, superseded, record):
     """Summarize a native takeover. None when the route was never superseded."""
-    if not any(row.get("message_type") == "collector_route_superseded" for row in mavlink):
+    supersessions = [row for row in mavlink if row.get("message_type") == "collector_route_superseded"]
+    if not supersessions:
         return None
     handoffs = [row for row in mavlink if row.get("message_type") == "scenario_native_handoff"]
     last = handoffs[-1] if handoffs else {}
     landing = next((row for row in reversed(markers) if row["message_type"] == "collector_landing_complete"), {})
     pad_radius = None
-    package_path = record.get("contingency_scenario", {}).get("live_evidence", {}).get("package_path")
+    scenario = record.get("contingency_scenario", {})
+    mc_battery = scenario.get("mission_first_profile") in MC_BATTERY_FAULT_PCT
+    evidence = scenario.get("live_evidence", {})
+    package_path = evidence.get("package_path")
+    package = {}
     if package_path:
-        pad = read_object(Path(package_path)).get("x1_live_evidence", {}).get("landing_pad") or {}
+        try:
+            package = read_object(Path(package_path))
+        except (OSError, ValueError):
+            if not mc_battery:
+                raise
+        pad = package.get("x1_live_evidence", {}).get("landing_pad") or {}
         pad_radius = pad.get("radius_m")
     offset = math.dist(positions[0][:2], positions[-1][:2]) if positions else None
     result = {"action": last.get("action"), "status": last.get("status"), "reason": last.get("reason"),
@@ -1368,13 +1378,67 @@ def _native_outcome(mavlink, markers, positions, superseded, record):
             "return_home": (last.get("action") == "return" and offset is not None
                             and type(pad_radius) in (int, float) and offset <= pad_radius),
             "superseded_steps": [step.primitive for step in superseded], "handoffs": handoffs}
-    if record.get("contingency_scenario", {}).get("mission_first_profile") in MC_BATTERY_FAULT_PCT:
-        # Touchdown state and a mode readback are not a position survey. In
-        # particular a displacement from the first NED sample has no certified
-        # tie to this pad. Leave this field unknown until a bounded contact
-        # sample in the pinned datum is available.
-        result.update(home_contact=None, inside_home_pad=None, return_home=False)
+    if mc_battery:
+        from scripts.x1_touchdown_certification import certify_touchdown
+
+        center, home_amsl = _mc_touchdown_datum(package, evidence)
+        exited_gaps = [row["gap"] for row in mavlink if row.get("message_type") == "scenario_visible_truth_poll"
+                       and row.get("event") == "exited" and row.get("gap")]
+        poller_gap = ("mc_truth_insufficient_samples" if "mc_truth_insufficient_samples" in exited_gaps
+                      else next(iter(exited_gaps), None))
+        superseded_ns = supersessions[-1].get("receive_monotonic_ns")
+        # Without the route boundary, an initial stationary pad sample could
+        # be mistaken for contact after the native action.
+        if not (type(superseded_ns) is int and superseded_ns > 0):
+            poller_gap = poller_gap or "clock_not_shared"
+        certification = certify_touchdown(
+            (row for row in mavlink if row.get("message_type") == "scenario_visible_truth_sample"),
+            (row for row in mavlink if row.get("message_type") == "EXTENDED_SYS_STATE"),
+            pad_radius_m=pad_radius, home_amsl_m=home_amsl, pad_center_ne=center,
+            poller_gap=poller_gap,
+            not_before_received_us=superseded_ns // 1000 if type(superseded_ns) is int else None,
+            raw_logs=_touchdown_raw_logs(),
+        )
+        state = certification["state"]
+        result.update(touchdown_certification=certification, home_contact=certification["touchdown_sample"],
+                      inside_home_pad={"certified": True, "failed": False, "unknown": None}[state],
+                      return_home=(state == "certified" and result["action"] == "return"
+                                   and result["confirmed"] and result["landed_by_native"]))
     return result
+
+
+def _mc_touchdown_datum(package, evidence):
+    """Recover the same pinned home audited before launch, in spawn-relative NED."""
+    try:
+        data = Path(evidence["assumed_bounds_path"]).read_bytes()
+        if hashlib.sha256(data).hexdigest() != evidence["assumed_bounds_sha256"]:
+            return None, None
+        bounds = strict_json_loads(data, name="MC touchdown bounds")
+        north, east, amsl = bounds["mc_battery"]["home_ne_amsl_m"]
+        if package["x1_live_evidence"]["landing_pad"]["radius_m"] != bounds["landing_pad"]["value"]["radius_m"]:
+            return None, None
+        # Current MC profiles pin the home center to the SDF spawn/DEM origin.
+        if package["home"] == [north, east] == [0.0, 0.0]:
+            return (0.0, 0.0), amsl
+    except (KeyError, OSError, TypeError, ValueError):
+        pass
+    return None, None
+
+
+def _touchdown_raw_logs():
+    """Record optional diagnostic provenance without using it to select contact."""
+    logs = {}
+    for kind, var in (("truth", "X1_TRUTH_RAW_LOG"), ("esc", "X1_ESC_RAW_LOG")):
+        path = os.environ.get(var)
+        sha256 = None
+        if path:
+            try:
+                with Path(path).open("rb") as file:
+                    sha256 = hashlib.file_digest(file, "sha256").hexdigest()
+            except OSError:
+                pass
+        logs[kind] = {"path": path, "sha256": sha256}
+    return logs
 
 
 def run(args, *, post, launch=fly):
