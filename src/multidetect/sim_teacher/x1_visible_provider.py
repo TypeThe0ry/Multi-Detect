@@ -381,6 +381,19 @@ def _log_esc_burst(end_us, before, after, samples):
         pass
 
 
+def _log_truth_row(received_us, number, row):
+    """Diagnostic only (X1_TRUTH_RAW_LOG=<path>): keep every parsed PX4 simulator ground-truth sample."""
+    path = os.environ.get("X1_TRUTH_RAW_LOG")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"received_us": received_us, "notification": number, "row": row},
+                                    default=str, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
 class SitlVisibleProvider:
     """One instance and one monotonic battery producer per owned collection run."""
 
@@ -887,6 +900,7 @@ class SitlVisibleProvider:
                             reason = str(exc)
                             self._clear_truth(reason if reason == "mc_truth_stale" else "mc_truth_invalid_fields")
                         else:
+                            _log_truth_row(received, number, reading.row)
                             hrt = reading.row["timestamp"], reading.row["timestamp_sample"]
                             if last_hrt is not None and any(a < b for a, b in zip(hrt, last_hrt, strict=True)):
                                 self._clear_truth("mc_truth_hrt_not_increasing")

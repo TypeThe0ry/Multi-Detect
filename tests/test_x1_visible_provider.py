@@ -1791,3 +1791,18 @@ def _check_short_executor(scene, frame, req, preview, tmp_path, monkeypatch):
 def test_frame_clock_follows_global_fix_only_in_scoped_profiles(profile, mc_battery, expected):
     from multidetect.sim_teacher.x1_visible_provider import advances_frame_to_global
     assert advances_frame_to_global(profile, mc_battery) is expected
+
+
+def test_truth_raw_log_is_optional_and_keeps_the_parsed_row(tmp_path, monkeypatch):
+    import json as _json
+    from multidetect.sim_teacher import x1_visible_provider as provider
+    path = tmp_path / "truth.jsonl"
+    provider._log_truth_row(5, 1, {"timestamp": 9})  # unset: nothing is written
+    monkeypatch.setenv("X1_TRUTH_RAW_LOG", str(path))
+    provider._log_truth_row(5, 1, {"timestamp": 9, "x": 1.5})
+    provider._log_truth_row(6, 2, {"timestamp": 10, "x": 1.6})
+    rows = [_json.loads(line) for line in path.read_text().splitlines()]
+    assert rows == [{"notification": 1, "received_us": 5, "row": {"timestamp": 9, "x": 1.5}},
+                    {"notification": 2, "received_us": 6, "row": {"timestamp": 10, "x": 1.6}}]
+    monkeypatch.setenv("X1_TRUTH_RAW_LOG", str(tmp_path / "missing" / "t.jsonl"))
+    provider._log_truth_row(7, 3, {})  # unwritable path never raises
