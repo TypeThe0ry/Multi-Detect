@@ -22,7 +22,7 @@ from threading import Event, Lock, Thread
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
 from multidetect.autonomy.x1_sitl_policy import (
-    MC_BATTERY_FAULT_PCT, MC_RETURN_57_PROFILES, RETASK_EVENT_PROFILE_ID, RETASK_STILL_AIR_WIND_ESTIMATE_MPS, is_issued,
+    MC_BATTERY_FAULT_PCT, MC_COUNTER_PROFILES, MC_RETURN_57_PROFILES, RETASK_EVENT_PROFILE_ID, RETASK_STILL_AIR_WIND_ESTIMATE_MPS, is_issued,
 )
 from multidetect.autonomy.x1_visible_calibration import (
     BASIS,
@@ -283,12 +283,12 @@ class SitlVisibleProvider:
             raise ValueError("visible provider requires issued SITL mission-first policy")
         if electrical_bounds is not None and (
             type(electrical_bounds) is not CounterBounds
-            or capability.profile_id not in MC_RETURN_57_PROFILES
+            or capability.profile_id not in MC_COUNTER_PROFILES
             or (electrical_bounds.template_sha256, electrical_bounds.scope_sha256, electrical_bounds.image_id)
             != (capability.template_sha256, capability.scope_sha256, capability.image_id)
             or sha256(template_bytes).hexdigest() != capability.template_sha256
         ):
-            raise ValueError("electrical counters require the issued 57% return scope")
+            raise ValueError("electrical counters require an issued 57% return or low-10 land-now scope")
         self.electrical_bounds = electrical_bounds
         self._electrical = ElectricalCounter() if electrical_bounds is not None else None
         self._electrical_thread = self._electrical_record = None

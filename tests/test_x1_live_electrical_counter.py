@@ -289,3 +289,19 @@ def test_four_ms_step_after_a_drop_bills_the_start_of_interval_real_speed():
 
     spun, idle = run(1100), run(0)
     assert spun.used_hj_upper > idle.used_hj_upper
+
+
+def test_low_10_land_now_scope_has_a_pinned_unreviewed_counter_manifest():
+    from multidetect.autonomy.x1_sitl_policy import MC_COUNTER_PROFILES, MC_LOW_10_PROFILE, MC_RETURN_57_PROFILES
+    assert MC_COUNTER_PROFILES == MC_RETURN_57_PROFILES | {MC_LOW_10_PROFILE}
+    path = Path("configs/simulation/x1-sitl-electrical-counter-low-10.json")
+    bounds = assumptions.load_electrical_counter_bounds(path, profile_id=MC_LOW_10_PROFILE)
+    scope = assumptions.MC_BATTERY_SCOPES[MC_LOW_10_PROFILE]
+    assert (bounds.template_sha256, bounds.scope_sha256) == (scope.template_sha256, scope.motion_sha256)
+    assert bounds.review_sha256 is None  # diagnostic only until an independent review record exists
+    other = next(key for key in assumptions.MC_BATTERY_SCOPES
+                 if key not in MC_COUNTER_PROFILES)
+    with pytest.raises(ValueError, match="electrical counters require"):
+        assumptions.generate_electrical_counter_bounds(
+            mode="sim", world=assumptions.WORLD, image=assumptions.IMAGE,
+            profile_path=Path("configs/airframes/delta_tailsitter_gimbal.json"), profile_id=other)
