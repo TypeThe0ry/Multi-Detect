@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import subprocess
 import time
@@ -522,6 +523,7 @@ printf '\nX1-VEHICLE-AFTER\n'
                         pass  # The next valid interval pays the full ceiling.
                     if samples and abs(after[0] - samples[-1].hrt_us) > MAX_AGE_US:
                         samples = ()
+                self._log_esc_burst(end_us, before, after, samples)
                 with self.lock:
                     boot = f"{container_id}/{tag[1].decode('ascii')}"
                     # Anchor disarm even if ESC is not published before arming.
@@ -531,6 +533,20 @@ printf '\nX1-VEHICLE-AFTER\n'
             except _READ_ERRORS:
                 pass  # The last successful reading still expires on both clocks.
             self.stop.wait(0.04)
+
+    @staticmethod
+    def _log_esc_burst(end_us, before, after, samples):
+        """Diagnostic only (X1_ESC_RAW_LOG=<path>): keep the raw ESC bursts for the counter review record."""
+        path = os.environ.get("X1_ESC_RAW_LOG")
+        if not path:
+            return
+        row = {"end_us": end_us, "vehicle_before": before, "vehicle_after": after,
+               "samples": [[sample.hrt_us, list(sample.speed_rad_s)] for sample in samples]}
+        try:
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row) + "\n")
+        except OSError:
+            pass
 
     def electrical_evidence(self, row, visible_proof, *, diagnostics=None):
         """Return whether this frame requests reviewed counters and its evidence."""
