@@ -283,7 +283,7 @@ def _replace_proof(proof, **changes):
     return replace(proof, **changes)
 
 
-def with_ticket_clock(evidence, frame, ticket_clock, decision):
+def with_ticket_clock(evidence, frame, ticket_clock, decision, live_capability=None):
     """Give the executor's evidence the clock audit of the decision frame for the audited ticket menu.
 
     The wire certifies the clock for the ticket frame and menu; the executor re-proves the decision on a fresh frame
@@ -296,12 +296,18 @@ def with_ticket_clock(evidence, frame, ticket_clock, decision):
 
     if evidence is None or ticket_clock is None or decision is None:
         return evidence
-    request_id, menu = ticket_clock
+    request_id, menu, ticket_control = ticket_clock
     resources = evidence.resources
     inputs = getattr(frame, "mission_first_inputs", None)
     visible = getattr(inputs, "visible_proof", None)
-    if (request_id != decision.request_id or visible is None
+    if (request_id != decision.request_id or visible is None or ticket_control is not True
             or resources.hard_clock is not None or resources.hard_clock_status is not None):
+        return evidence
+    # Same scope and decision frame as the wire's same_frame control gate; route owner, mode and lifecycle were part of
+    # the ticket's control result, the rest (armed, failsafe, position, native hold/owner) is enforced by the executor.
+    scope = visible.capture.scope
+    if (scope.capability is not live_capability or not scope.verified()
+            or scope.frame.frame_id != str(frame.frame_id)):
         return evidence
     key = decision.action
     if key == "loiter":
@@ -941,7 +947,8 @@ class LiveContinueEvidence:
         if decision.action != "continue" or not self.mission_first_enabled:
             if isinstance(legacy, LiveMotionProof):
                 return LiveMotionProof.with_evidence(
-                    legacy, with_ticket_clock(legacy.mission_first, frame, getattr(self, "_ticket_clock", None), decision),
+                    legacy, with_ticket_clock(legacy.mission_first, frame, getattr(self, "_ticket_clock", None), decision,
+                                      self._visible_capability),
                     capability=capability, motion=legacy.mission_first_motion)
             return legacy
         candidate = legacy
@@ -954,7 +961,7 @@ class LiveContinueEvidence:
             if sweep is not None:
                 candidate = _replace_proof(self.builder.build(decision, frame, sweep), basis=self.basis)
         sidecar = with_ticket_clock(getattr(candidate, "mission_first", None), frame,
-                                    getattr(self, "_ticket_clock", None), decision)
+                                    getattr(self, "_ticket_clock", None), decision, self._visible_capability)
         motion = getattr(candidate, "mission_first_motion", None)
         if motion is not None:
             motion = replace(motion, basis=candidate.basis, plan_revision=candidate.plan_revision,

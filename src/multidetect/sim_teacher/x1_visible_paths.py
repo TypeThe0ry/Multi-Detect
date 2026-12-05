@@ -474,7 +474,7 @@ def ticket_preview(
         continuous=captured.clock_continuous,
         control_current=control,
     )
-    live._ticket_clock = (request["request_id"], menu)  # the executor audits its decision frame against this menu
+    live._ticket_clock = (request["request_id"], menu, control)  # executor: audit the decision frame against this menu
     installed_sha = None
     path_gates = (
         (control, "control_gate_unverified"),
