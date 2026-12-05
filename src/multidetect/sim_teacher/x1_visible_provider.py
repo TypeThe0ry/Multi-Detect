@@ -902,7 +902,9 @@ printf '\nX1-VEHICLE-AFTER\n'
             # LOCAL_POSITION_NED by one PX4 tick. Include that source in the MC
             # evidence frame only. Keep the watchdog on the collector clock.
             frame_hrt = boot_ms * 1000
-            if self.mc_battery and point is not None:
+            # The FW retask scope has the same interleaving: a global fix one PX4 tick newer than the local
+            # sample made every retask ticket fail with global_outside_frame_age under host load.
+            if (self.mc_battery or self.cap.profile_id == RETASK_EVENT_PROFILE_ID) and point is not None:
                 global_row, _ = _mav(state, "GLOBAL_POSITION_INT", self.peer, now_ns)
                 global_hrt = _time_us(global_row, "time_boot_ms", 1000)
                 if global_hrt is not None and 0 < global_hrt - frame_hrt <= MAX_AGE_US:
