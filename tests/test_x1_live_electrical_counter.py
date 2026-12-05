@@ -289,3 +289,32 @@ def test_four_ms_step_after_a_drop_bills_the_start_of_interval_real_speed():
 
     spun, idle = run(1100), run(0)
     assert spun.used_hj_upper > idle.used_hj_upper
+
+
+@pytest.mark.parametrize("dt_us", [3_000, 3_999, 4_001, 4_100, 5_000])
+def test_jittered_normal_steps_do_not_saturate_to_the_ceiling(dt_us):
+    def run(dt):
+        model = counter.ElectricalCounter()
+        model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
+        samples = tuple(sample(20_000 + dt * k, 640) for k in range(1, 10_000))
+        model.update("p/1:2", (400_000_000, 2, 20_000), samples, 1_100_000)
+        return model.reading(samples[-1].hrt_us, 1_100_000)
+
+    nominal, jittered = run(4_000), run(dt_us)
+    assert jittered.uncovered_us == dt_us  # only the arm-to-first-sample interval is unobserved
+    # Same hover demand over (nearly) the same span: within a few percent, nowhere near the full ceiling.
+    span_ratio = (jittered.source_us - 20_000) / (nominal.source_us - 20_000)
+    assert jittered.used_hj_upper <= nominal.used_hj_upper * span_ratio * 1.05 + 2
+    ceiling, _, _ = counter._load((1100,) * 4)
+    assert jittered.used_hj_upper < 0.7 * ceiling * (jittered.source_us - 20_000) / 100_000_000
+
+
+def test_interval_histogram_is_kept_for_the_review_record():
+    model = counter.ElectricalCounter()
+    model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
+    times = [20_000, 24_000, 28_100, 36_000, 80_000, 300_000]
+    model.update("p/1:2", (400_000, 2, 20_000), tuple(sample(t, 600) for t in times), 1_100_000)
+    reading = model.reading(300_000, 1_100_000)
+    assert reading.dt_hist == (0, 2, 1, 1, 1)  # 4.0 ms, 4.1 ms | 7.9 ms | 44 ms | 220 ms
+    assert counter.manifest(template_sha256="a" * 64, scope_sha256="b" * 64, schedule_sha256="c" * 64,
+                            image_id="x")["model"]["step_tolerance_us"] == 1_000

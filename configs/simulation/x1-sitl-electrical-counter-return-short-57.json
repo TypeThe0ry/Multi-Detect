@@ -32,6 +32,13 @@
       104
     ],
     "step_us": 4000,
+    "step_tolerance_us": 1000,
+    "dt_bucket_edges_us": [
+      3000,
+      5000,
+      10000,
+      100000
+    ],
     "max_age_us": 500000,
     "gap_policy": "decay_tracked_real_speed_plus_first_order_up_lag_then_full_command_ceiling",
     "gap_lag_tau_up_us": 12500,

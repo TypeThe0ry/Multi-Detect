@@ -21,6 +21,9 @@ SCHEMA = "x1.sitl-electrical-counter.v1"
 REVIEW_SCHEMA = "x1.sitl-electrical-counter-review.v1"
 ENV = "FL17_ELECTRICAL_BOUNDS"
 STEP_US = 4000
+# Measured ESC publication intervals jitter around the nominal 4 ms; a normal step is |dt - 4000| <= tolerance.
+STEP_TOLERANCE_US = 1000
+DT_BUCKET_EDGES_US = (3_000, 5_000, 10_000, 100_000)
 MAX_AGE_US = 500_000
 MAX_SPEED = 1100
 AUX_W = 100
@@ -51,7 +54,8 @@ def manifest(*, template_sha256, scope_sha256, schedule_sha256, image_id, profil
             "pack_voltage_v": [MIN_V, MAX_V], "motor_constant": GAZEBO_MOTOR_CONSTANT,
             "moment_constant_m": GAZEBO_MOMENT_CONSTANT, "auxiliary_upper_w": AUX_W,
             "command_upper_rad_s": MAX_SPEED, "esc_functions": [101, 102, 103, 104],
-            "step_us": STEP_US, "max_age_us": MAX_AGE_US,
+            "step_us": STEP_US, "step_tolerance_us": STEP_TOLERANCE_US, "dt_bucket_edges_us": list(DT_BUCKET_EDGES_US),
+            "max_age_us": MAX_AGE_US,
             "gap_policy": "decay_tracked_real_speed_plus_first_order_up_lag_then_full_command_ceiling",
             "gap_lag_tau_up_us": MOTOR_TAU_UP_US, "gap_lag_tau_down_us": MOTOR_TAU_DOWN_US,
             "gap_lag_max_us": GAP_LAG_MAX_US,
@@ -155,6 +159,8 @@ class CounterReading:
     samples: int
     sample_sha256: str
     process_boot_sha256: str
+    # Adjacent-sample interval histogram (buckets: <3 ms, 3-5, 5-10, 10-100, >=100 ms), for the review record.
+    dt_hist: tuple[int, ...] = ()
 
     @property
     def used_wh_upper(self):
@@ -198,6 +204,7 @@ class ElectricalCounter:
         self._invalid = False
         self._integral = [0., 0.]
         self._missing_us = 0
+        self._dt_hist = [0] * (len(DT_BUCKET_EDGES_US) + 1)
         self._no_root = 0
         self._samples = 0
         self._high = [0, 0]
@@ -253,7 +260,7 @@ class ElectricalCounter:
                 decayed = tuple(max(a, min(ceil(b * keep) + 1, MAX_SPEED))
                                 for a, b in zip(speed_upper, previous[3], strict=True))
             real_upper = decayed
-            if previous is not None and dt_us == STEP_US:
+            if previous is not None and abs(dt_us - STEP_US) <= STEP_TOLERANCE_US:
                 # The real speed runs from its start-of-interval bound down to the decayed one: bill the higher.
                 power, current = (max(a, b, c, d) for a, b, c, d in zip(
                     previous[1][:2], demand[:2], _load(decayed)[:2], _load(previous[3])[:2], strict=True))
@@ -271,6 +278,8 @@ class ElectricalCounter:
                 power, current, _ = self._ceiling
                 self._missing_us += dt_us
                 real_upper = (MAX_SPEED,) * 4
+            if previous is not None:
+                self._dt_hist[sum(dt_us >= edge for edge in DT_BUCKET_EDGES_US)] += 1
             self._integral[0] = nextafter(self._integral[0] + power * dt_us, inf)
             self._integral[1] = nextafter(self._integral[1] + current * dt_us, inf)
             self._trace.update(f"{sample.hrt_us}:{sample.speed_rad_s}\n".encode())
@@ -278,7 +287,7 @@ class ElectricalCounter:
             self._samples += 1
             self._last = sample, demand, speed_upper, real_upper
             self._history.append((sample.hrt_us, host_us, tuple(self._integral), self._missing_us,
-                                  self._no_root, self._samples, self._trace.hexdigest()))
+                                  self._no_root, self._samples, self._trace.hexdigest(), tuple(self._dt_hist)))
 
     def reading(self, frame_us, host_us):
         if self._invalid or self._last is None:
@@ -286,7 +295,7 @@ class ElectricalCounter:
         entry = next((x for x in reversed(self._history) if x[0] <= frame_us and x[1] <= host_us), None)
         if entry is None:
             return None
-        hrt, received_us, integral, missing_us, no_root, samples, trace = entry
+        hrt, received_us, integral, missing_us, no_root, samples, trace, dt_hist = entry
         dt = frame_us - hrt
         if dt > MAX_AGE_US or host_us - received_us > MAX_AGE_US:
             return None
@@ -295,4 +304,4 @@ class ElectricalCounter:
             candidate = ceil(nextafter((integral[i] + self._ceiling[i] * dt) / divisor, inf))
             self._high[i] = max(self._high[i], candidate)
         return CounterReading(hrt, received_us, self._arm, *self._high, missing_us + dt,
-                              no_root, samples, trace, sha256(self._boot.encode()).hexdigest())
+                              no_root, samples, trace, sha256(self._boot.encode()).hexdigest(), dt_hist)
