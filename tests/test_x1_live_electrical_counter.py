@@ -204,3 +204,88 @@ def test_guarded_poll_uses_one_container_and_refuses_process_restart(monkeypatch
     SitlVisibleProvider._poll_electrical(provider, "docker", "owned-container")
     assert seen[0] is None and seen[1].samples == 1
     assert model.reading(24_000, 101) is None
+
+
+def test_no_root_proxy_current_is_capped_at_the_pack_discharge_limit():
+    cap = counter.DEMAND.pack_max_discharge_c * counter.PACK.total_capacity_ah
+    power, current, no_root = counter._load((1100,) * 4)
+    assert no_root and current == cap == 132.0
+    # A demand with a physical bus-current solution keeps its solved current (the cap only touches the proxy).
+    light_power, light_current, light_no_root = counter._load((300,) * 4)
+    assert not light_no_root and light_current < cap
+
+
+@pytest.mark.parametrize("gap_us", [8_000, 20_000])
+def test_isolated_short_gaps_cost_less_than_the_full_ceiling(gap_us, monkeypatch):
+    # 120 ms of 4 ms steps lets any lag headroom decay before each isolated gap.
+    def run(window):
+        monkeypatch.setattr(counter, "GAP_LAG_MAX_US", window)
+        model = counter.ElectricalCounter()
+        model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
+        samples, t = [sample(20_000, 500)], 20_000
+        for _ in range(200):
+            for _ in range(30):
+                t += 4_000
+                samples.append(sample(t, 500))
+            t += gap_us
+            samples.append(sample(t, 500))
+        model.update("p/1:2", (4_000_000, 2, 20_000), tuple(samples), 1_100_000)
+        return model.reading(t, 1_100_000)
+
+    lagged, ceiling_gaps = run(100_000), run(0)  # window 0 = every gap at the full ceiling (previous policy)
+    assert lagged.uncovered_us == ceiling_gaps.uncovered_us == 200 * gap_us
+    assert lagged.used_hj_upper < ceiling_gaps.used_hj_upper
+    assert lagged.used_mah_upper < ceiling_gaps.used_mah_upper
+    base_power = counter._load((501,) * 4)[0]
+    assert lagged.used_hj_upper >= ceil(base_power * (30 * 4_000 + gap_us) * 200 / 100_000_000)
+
+
+def test_consecutive_short_gaps_compound_toward_the_ceiling():
+    model = counter.ElectricalCounter()
+    model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
+    samples = tuple(sample(20_000 + k * 8_000, 500) for k in range(300))
+    model.update("p/1:2", (400_000, 2, 20_000), samples, 1_100_000)
+    reading = model.reading(samples[-1].hrt_us, 1_100_000)
+    ceiling, _, _ = counter._load((1100,) * 4)
+    span = 299 * 8_000
+    # No information about the unseen commands in a train of gaps: the bound approaches the ceiling, never above it.
+    assert ceil(ceiling * span * 0.9 / 100_000_000) <= reading.used_hj_upper <= ceil(ceiling * span / 100_000_000)
+
+
+def test_gaps_beyond_the_lag_window_keep_the_full_ceiling():
+    model = counter.ElectricalCounter()
+    model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
+    model.update("p/1:2", (400_000, 2, 20_000), (sample(20_000, 500), sample(130_000, 500)), 1_100_000)
+    reading = model.reading(130_000, 1_100_000)
+    ceiling, _, _ = counter._load((1100,) * 4)
+    assert reading.uncovered_us == 110_000
+    assert reading.used_hj_upper == ceil(ceiling * 110_000 / 100_000_000)
+
+
+def test_gap_after_a_command_drop_starts_from_the_decaying_real_speed():
+    def drop_then_gap(high):
+        model = counter.ElectricalCounter()
+        model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
+        first = [sample(20_000 + 4_000 * k, high) for k in range(1, 30)]
+        t = first[-1].hrt_us
+        samples = (*first, sample(t + 4_000, 0), sample(t + 12_000, 0))  # drop to 0, then an 8 ms gap
+        model.update("p/1:2", (400_000, 2, 20_000), samples, 1_100_000)
+        return model.reading(samples[-1].hrt_us, 1_100_000)
+
+    spun, idle = drop_then_gap(1000), drop_then_gap(0)
+    # The motors are still spinning down when the gap starts, so the same zero commands cost more.
+    assert spun.used_hj_upper > idle.used_hj_upper and spun.used_mah_upper >= idle.used_mah_upper
+
+
+def test_four_ms_step_after_a_drop_bills_the_start_of_interval_real_speed():
+    def run(high):
+        model = counter.ElectricalCounter()
+        model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
+        samples = [sample(20_000 + 4_000 * k, high) for k in range(1, 40)]
+        t = samples[-1].hrt_us
+        samples += [sample(t + 4_000 * k, 0) for k in range(1, 400)]  # commanded idle, motors spinning down
+        model.update("p/1:2", (4_000_000, 2, 20_000), tuple(samples), 1_100_000)
+        return model.reading(samples[-1].hrt_us, 1_100_000)
+
+    spun, idle = run(1100), run(0)
+    assert spun.used_hj_upper > idle.used_hj_upper

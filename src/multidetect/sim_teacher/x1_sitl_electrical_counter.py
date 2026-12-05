@@ -6,7 +6,7 @@ import re
 from collections import deque
 from dataclasses import dataclass
 from hashlib import sha256
-from math import ceil, inf, nextafter, sqrt
+from math import ceil, exp, inf, nextafter, sqrt
 from pathlib import Path
 
 from multidetect.autonomy.serialization import strict_json_loads
@@ -26,6 +26,12 @@ MAX_SPEED = 1100
 AUX_W = 100
 MIN_V, MAX_V = 14.4, 16.2
 RESISTANCE_OHM = 0.06
+# Gazebo multicopter motor model, first-order response. After a command drop the real speed decays no faster than
+# tau_down, so a per-motor real-speed upper bound is tracked across samples. A command spike inside a sampling gap can
+# raise the real speed by at most the up-lag response toward the command ceiling; longer gaps keep the full ceiling.
+MOTOR_TAU_UP_US = 12_500
+MOTOR_TAU_DOWN_US = 25_000
+GAP_LAG_MAX_US = 100_000
 # REPORT-motor-assumed.md: same demand point as the 699.6 W FW P95.
 PACK = PackParams(empty_cell_v=3.6, full_cell_v=4.05)
 DEMAND = MotorElectricalParams(kv_rpm_per_v=880, rm_ohm=.15, i0_a=1, esc_eff=.9,
@@ -46,7 +52,10 @@ def manifest(*, template_sha256, scope_sha256, schedule_sha256, image_id, profil
             "moment_constant_m": GAZEBO_MOMENT_CONSTANT, "auxiliary_upper_w": AUX_W,
             "command_upper_rad_s": MAX_SPEED, "esc_functions": [101, 102, 103, 104],
             "step_us": STEP_US, "max_age_us": MAX_AGE_US,
-            "gap_policy": "full_command_ceiling", "no_root_policy": "half_minimum_ocv_stress_proxy",
+            "gap_policy": "decay_tracked_real_speed_plus_first_order_up_lag_then_full_command_ceiling",
+            "gap_lag_tau_up_us": MOTOR_TAU_UP_US, "gap_lag_tau_down_us": MOTOR_TAU_DOWN_US,
+            "gap_lag_max_us": GAP_LAG_MAX_US,
+            "no_root_policy": "half_minimum_ocv_stress_proxy_capped_at_pack_max_discharge_c",
             "soc_policy": "verified_same_generation_simulator_fault_floor",
         },
     }
@@ -171,7 +180,12 @@ def _load(speed):
     volts = (MIN_V + sqrt(root)) / 2 if root >= 0 else MIN_V / 2
     fault_floor_v = MIN_V + .57 * (MAX_V - MIN_V)
     no_root_at_floor = fault_floor_v**2 < 4 * RESISTANCE_OHM * power
-    return power, power / volts, no_root_at_floor
+    current = power / volts
+    if root < 0:
+        # No physical bus-current solution: the stress proxy is an upper bound on charge, never above what the
+        # pack can deliver (pack_max_discharge_c times its capacity).
+        current = min(current, DEMAND.pack_max_discharge_c * PACK.total_capacity_ah)
+    return power, current, no_root_at_floor
 
 
 class ElectricalCounter:
@@ -231,17 +245,38 @@ class ElectricalCounter:
             speed_upper = tuple(min(x + 1, MAX_SPEED) for x in sample.speed_rad_s)
             demand = _load(speed_upper)
             dt_us = sample.hrt_us - (previous[0].hrt_us if previous else arm_us)
+            # Per-motor upper bound on the REAL speed: the command, or the previous real bound decayed by tau_down.
+            if previous is None or dt_us <= 0:
+                decayed = speed_upper
+            else:
+                keep = exp(-dt_us / MOTOR_TAU_DOWN_US)
+                decayed = tuple(max(a, min(ceil(b * keep) + 1, MAX_SPEED))
+                                for a, b in zip(speed_upper, previous[3], strict=True))
+            real_upper = decayed
             if previous is not None and dt_us == STEP_US:
-                power, current = (max(a, b) for a, b in zip(previous[1][:2], demand[:2], strict=True))
+                # The real speed runs from its start-of-interval bound down to the decayed one: bill the higher.
+                power, current = (max(a, b, c, d) for a, b, c, d in zip(
+                    previous[1][:2], demand[:2], _load(decayed)[:2], _load(previous[3])[:2], strict=True))
+            elif previous is not None and 0 < dt_us <= GAP_LAG_MAX_US:
+                # The real speed at the previous sample may still be above its command (decay from earlier,
+                # higher commands), and an unseen command inside the gap can only raise it through the up-lag.
+                start = tuple(max(a, b, c) for a, b, c in zip(previous[3], previous[2], speed_upper, strict=True))
+                rise = 1.0 - exp(-dt_us / MOTOR_TAU_UP_US)
+                lagged = tuple(min(ceil(b + (MAX_SPEED - b) * rise) + 1, MAX_SPEED) for b in start)
+                gap = _load(lagged)
+                power, current = (max(a, b, c) for a, b, c in zip(previous[1][:2], demand[:2], gap[:2], strict=True))
+                self._missing_us += dt_us
+                real_upper = tuple(max(a, b) for a, b in zip(decayed, lagged, strict=True))
             else:
                 power, current, _ = self._ceiling
                 self._missing_us += dt_us
+                real_upper = (MAX_SPEED,) * 4
             self._integral[0] = nextafter(self._integral[0] + power * dt_us, inf)
             self._integral[1] = nextafter(self._integral[1] + current * dt_us, inf)
             self._trace.update(f"{sample.hrt_us}:{sample.speed_rad_s}\n".encode())
             self._no_root += demand[2]
             self._samples += 1
-            self._last = sample, demand
+            self._last = sample, demand, speed_upper, real_upper
             self._history.append((sample.hrt_us, host_us, tuple(self._integral), self._missing_us,
                                   self._no_root, self._samples, self._trace.hexdigest()))
 
