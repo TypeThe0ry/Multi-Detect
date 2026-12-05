@@ -779,8 +779,12 @@ def test_battery_variant_explicit_v2_worker(case_id, tmp_path, monkeypatch):
         suite.parse_args(['--case', case_id])
     args, (case,) = suite.parse_args(['--list-cases', '--wire-v2', '--case', case_id])
     assert case.opt_in
-    expected = 'return' if case_id.endswith(('return-40', 'return-40-near')) else 'hold'
-    assert case.expected == (expected,)
+    expected = {
+        'mc-battery-drop-return-40': 'return',
+        'mc-battery-drop-return-40-near': 'return',
+        'mc-battery-drop-low-20': 'land-now',
+    }.get(case_id, 'hold')
+    assert case.expected == (expected,) and case.return_home == (expected != 'land-now')
     monkeypatch.setattr(suite, 'local_json', lambda *_, **__: {'choices': [{'message': {'content': '{}'}}]})
     calls = []
     monkeypatch.setattr(demo, 'main', lambda argv, **_: calls.append(argv) or 0)
@@ -797,6 +801,15 @@ def test_battery_variant_explicit_v2_worker(case_id, tmp_path, monkeypatch):
     assert Path(options(demo.ASSUMED_SIM_FLAG)).read_bytes() == (suite.ROOT / scope.template).read_bytes()
     assert options('--mission-package') == str(suite.ROOT / scope.package)
     assert options('--contingency-scenario') == scope.schedule
+
+
+def test_list_cases_includes_low_twenty_and_refusal_control(capsys):
+    assert suite.main(['--list-cases']) == 0
+    rows = {row['id']: row for row in json.loads(capsys.readouterr().out)}
+    for pct, expected in [(10, 'hold'), (20, 'land-now')]:
+        row = rows[f'mc-battery-drop-low-{pct}']
+        assert row['expected'] == [expected]
+        assert row['assumed'] and row['opt_in'] and row['fault'] == 'battery_drop'
 
 
 @pytest.mark.parametrize('leak', ['none', 'native_send', 'wrong_receipt', 'missing_parity'])

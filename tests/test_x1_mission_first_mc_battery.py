@@ -308,6 +308,14 @@ def test_variant_template_byte_pin_and_scope_isolation(profile, tmp_path):
                                               profile_path=demo.PROFILE, profile_id=profile)
     data = (json.dumps(raw, ensure_ascii=False, indent=2) + '\n').encode()
     assert path.read_bytes() == data and sha256(data).hexdigest() == scope.template_sha256
+    assert sha256((demo.ROOT / scope.package).read_bytes()).hexdigest() == scope.package_sha256
+    schedule = demo.ROOT / scope.schedule
+    assert sha256(schedule.read_bytes()).hexdigest() == scope.schedule_sha256
+    fault, = demo.load_schedule(schedule, ['battery_drop'])
+    assert fault.values['pct'] == A.MC_BATTERY_FAULT_PCT[profile]
+    assert (fault.at_ms, fault.end_ms) == (scope.at_ms, scope.at_ms + scope.duration_ms)
+    assert A.MC_BATTERY_CASE_PROFILES[scope.case_id] == profile
+    assert raw['scope']['base_mission_sha256'] == scope.base_sha256
     assert raw['scope']['scenarios'] == {scope.case_id: scope.motion_sha256}
     assert raw['mc_battery']['seed'] == 91000
     assert raw['scope']['image_id'] == A.IMAGE_ID
@@ -332,6 +340,20 @@ def test_variant_template_byte_pin_and_scope_isolation(profile, tmp_path):
         changed.write_bytes(content)
         with pytest.raises(ValueError):
             demo.verified_assumed_mc_battery(changed, mission_first_profile=profile)
+
+
+def test_low_twenty_follows_low_ten_and_keeps_control_pins():
+    low10, low20 = (A.MC_BATTERY_SCOPES[f'x1-mission-first-mc-battery-low-{pct}-v1'] for pct in (10, 20))
+    assert low10.template_sha256 == 'a7521073fe5bbd908b95821088bb97cebadacc483c438192fdcd07a4f12bbde8'
+    assert low10.schedule_sha256 == '829b8db7f3539c913e4870ecbba33c53548108700937a0602bb09e24f527f069'
+    assert low10.motion_sha256 == '9563027c1bd788fbb0df3bc7f7d5465723297c9ad9ad26b55d00dd6e6a7f10dc'
+    assert low10.base_sha256 == low20.base_sha256 == '38e318b30c7ccba4219d2bba0a58b2ba52136b819e2c72149f55f1e03e01c0ac'
+    assert low10.package_sha256 == low20.package_sha256 == '3bc1010c0700c5febf1af98febafac0c069e8a00fb000b52ad775970965b4756'
+    schedule10, schedule20 = ((demo.ROOT / scope.schedule).read_bytes() for scope in (low10, low20))
+    assert schedule20 == schedule10.replace(b'"pct": 10', b'"pct": 20')
+    assert low20.motion_sha256 != low10.motion_sha256
+    case10, case20 = suite.select_cases([low10.case_id, low20.case_id])
+    assert case10.expected == ('hold',) and case20.expected == ('land-now',)
 
 
 @pytest.mark.parametrize('inputs', NEW_PROFILES, indirect=True)
