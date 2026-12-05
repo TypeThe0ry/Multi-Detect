@@ -215,25 +215,41 @@ def test_no_root_proxy_current_is_capped_at_the_pack_discharge_limit():
     assert not light_no_root and light_current < cap
 
 
-@pytest.mark.parametrize("gap_us", [8_000, 20_000, 100_000])
-def test_short_gaps_are_billed_by_adjacent_samples_plus_the_motor_lag(gap_us):
-    count = 300
+@pytest.mark.parametrize("gap_us", [8_000, 20_000])
+def test_isolated_short_gaps_cost_less_than_the_full_ceiling(gap_us, monkeypatch):
+    # 120 ms of 4 ms steps lets any lag headroom decay before each isolated gap.
+    def run(window):
+        monkeypatch.setattr(counter, "GAP_LAG_MAX_US", window)
+        model = counter.ElectricalCounter()
+        model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
+        samples, t = [sample(20_000, 500)], 20_000
+        for _ in range(200):
+            for _ in range(30):
+                t += 4_000
+                samples.append(sample(t, 500))
+            t += gap_us
+            samples.append(sample(t, 500))
+        model.update("p/1:2", (4_000_000, 2, 20_000), tuple(samples), 1_100_000)
+        return model.reading(t, 1_100_000)
+
+    lagged, ceiling_gaps = run(100_000), run(0)  # window 0 = every gap at the full ceiling (previous policy)
+    assert lagged.uncovered_us == ceiling_gaps.uncovered_us == 200 * gap_us
+    assert lagged.used_hj_upper < ceiling_gaps.used_hj_upper
+    assert lagged.used_mah_upper < ceiling_gaps.used_mah_upper
+    base_power = counter._load((501,) * 4)[0]
+    assert lagged.used_hj_upper >= ceil(base_power * (30 * 4_000 + gap_us) * 200 / 100_000_000)
+
+
+def test_consecutive_short_gaps_compound_toward_the_ceiling():
     model = counter.ElectricalCounter()
     model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
-    samples = tuple(sample(20_000 + k * gap_us, 500) for k in range(count))
+    samples = tuple(sample(20_000 + k * 8_000, 500) for k in range(300))
     model.update("p/1:2", (400_000, 2, 20_000), samples, 1_100_000)
-    end = samples[-1].hrt_us
-    reading = model.reading(end, 1_100_000)
-    ceiling, ceiling_current, _ = counter._load((1100,) * 4)
-    adjacent, adjacent_current, _ = counter._load((501,) * 4)
-    span = (count - 1) * gap_us
-    assert reading.samples == count and reading.uncovered_us == 0
-    low = ceil(adjacent * span / 100_000_000)
-    high = ceil(ceiling * span / 100_000_000)
-    assert low <= reading.used_hj_upper <= high
-    assert reading.used_mah_upper <= ceil(ceiling_current * span / 3_600_000)
-    if gap_us < 100_000:
-        assert reading.used_hj_upper < high  # shorter gaps are no longer billed at the full ceiling
+    reading = model.reading(samples[-1].hrt_us, 1_100_000)
+    ceiling, _, _ = counter._load((1100,) * 4)
+    span = 299 * 8_000
+    # No information about the unseen commands in a train of gaps: the bound approaches the ceiling, never above it.
+    assert ceil(ceiling * span * 0.9 / 100_000_000) <= reading.used_hj_upper <= ceil(ceiling * span / 100_000_000)
 
 
 def test_gaps_beyond_the_lag_window_keep_the_full_ceiling():
@@ -244,3 +260,18 @@ def test_gaps_beyond_the_lag_window_keep_the_full_ceiling():
     ceiling, _, _ = counter._load((1100,) * 4)
     assert reading.uncovered_us == 110_000
     assert reading.used_hj_upper == ceil(ceiling * 110_000 / 100_000_000)
+
+
+def test_gap_after_a_command_drop_starts_from_the_decaying_real_speed():
+    def drop_then_gap(high):
+        model = counter.ElectricalCounter()
+        model.update("p/1:2", (8_000, 1, 0), (), 1_000_000)
+        first = [sample(20_000 + 4_000 * k, high) for k in range(1, 30)]
+        t = first[-1].hrt_us
+        samples = (*first, sample(t + 4_000, 0), sample(t + 12_000, 0))  # drop to 0, then an 8 ms gap
+        model.update("p/1:2", (400_000, 2, 20_000), samples, 1_100_000)
+        return model.reading(samples[-1].hrt_us, 1_100_000)
+
+    spun, idle = drop_then_gap(1000), drop_then_gap(0)
+    # The motors are still spinning down when the gap starts, so the same zero commands cost more.
+    assert spun.used_hj_upper > idle.used_hj_upper and spun.used_mah_upper >= idle.used_mah_upper
