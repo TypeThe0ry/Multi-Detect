@@ -106,8 +106,14 @@ def test_full_pack_sufficiency_screen_and_runtime_voltage_ceiling(inputs, monkey
         plan, details = plans.make_plan(scope, cell, *derivation, 72.624, 44.66)
         old, _ = plans.make_plan(legacy, cell, *derivation, 72.624, 44.66)
         assert plan['target'] == old['target']
-        assert {k: v for k, v in plan['staging'].items() if not k.startswith('native_')} == {
-            k: v for k, v in old['staging'].items() if not k.startswith('native_')}
+        if plan['staging']['command_speed_mps'] == 0:
+            assert {k: v for k, v in plan['staging'].items() if not k.startswith('native_')} == {
+                k: v for k, v in old['staging'].items() if not k.startswith('native_')}
+        else:
+            # Moving full-pack cells widen radius_tolerance_m (and derived start/limit/deadline) while keeping other staging fields identical.
+            unchanged = ('height_tolerance_m', 'speed_tolerance_mps', 'cross_track_m',
+                         'loiter_along_m', 'command_speed_mps')
+            assert {k: plan['staging'][k] for k in unchanged} == {k: old['staging'][k] for k in unchanged}
         details['counter_estimate_readings'] = dict(arm_plus_13_3s='reference', stage_ready='ready', deadline='deadline')
         readings = dict(reference=dict(allowance_wh=3.139, boot_frame_us=26616000),
                         ready=dict(allowance_wh=26.223, boot_frame_us=112624000),
@@ -186,6 +192,82 @@ def test_full_pack_staging_timing_propagates_to_plans_and_time_gate(inputs):
         old_plan, old_details = plans.make_plan(legacy, cell, *derivation, 72.624, 44.66)
         assert details['fault_earliest_boot_s'] == 20.0
         assert old_details['fault_earliest_boot_s'] == 40.0
-        assert plan['staging']['stage_deadline_s'] == old_plan['staging']['stage_deadline_s']
+        if plan['staging']['command_speed_mps'] == 0:
+            assert plan['staging']['stage_deadline_s'] == old_plan['staging']['stage_deadline_s']
+        else:
+            assert plan['staging']['stage_deadline_s'] <= old_plan['staging']['stage_deadline_s']
         assert plan['staging']['stage_deadline_s'] > details['fault_earliest_boot_s']
         assert details['stage_deadline_boot_quote_s'] + plan['staging']['native_time_upper_s'] + 120 <= 1000
+
+
+def test_full_pack_moving_radius_tolerance_formula_and_hover_byte_identical(inputs, monkeypatch):
+    legacy, tracking, rows, phase = inputs
+    # Use the archived tracking residual that produces the exact 0.82 m fixed base tolerance.
+    archived_tracking = {**tracking, 'radial_tracking_m': 0.5360077918752317}
+    full = pins.checked_scope(scenario_id=pins.FULL_SCENARIO)
+    expected_by_speed = {0: 0.82, 1: 1.2, 2: 2.4, 3.5: 4.2, 5.05: 6.06}
+    hover_cells = []
+    windows_by_radius = {}
+    for cell in full['cells'] + full['land_controls']:
+        plan, details = plans.make_plan(full, cell, archived_tracking, rows, phase, 72.624, 44.66)
+        old_plan, old_details = plans.make_plan(legacy, cell, archived_tracking, rows, phase, 72.624, 44.66)
+        entry_speed = plan['target']['entry_speed_mps']
+        expected_tol = expected_by_speed[entry_speed]
+        assert plan['staging']['radius_tolerance_m'] == expected_tol
+        assert old_plan['staging']['radius_tolerance_m'] == 0.82
+        assert details['native_quote']['inputs']['radius_tolerance_m'] == expected_tol
+        assert details['native_quote']['inputs']['worst_case_radius_m'] == pytest.approx(
+            plan['target']['radius_m'] + 20.5 + 1 + expected_tol
+        )
+        if plan['staging']['command_speed_mps'] == 0:
+            hover_cells.append(cell['cell_id'])
+            # Compare against a forced-0.82 full-pack derivation: hover plans and derivations must be byte-identical.
+            monkeypatch.setattr(plans, 'MOVING_RADIUS_TOLERANCE_LATENCY_S', Fraction(0))
+            fixed_plan, fixed_details = plans.make_plan(full, cell, archived_tracking, rows, phase, 72.624, 44.66)
+            monkeypatch.undo()
+            assert pins.manifest_bytes(plan) == pins.manifest_bytes(fixed_plan)
+            assert pins.manifest_bytes(details) == pins.manifest_bytes(fixed_details)
+            assert {k: v for k, v in plan['staging'].items() if not k.startswith('native_')} == {
+                k: v for k, v in old_plan['staging'].items() if not k.startswith('native_')}
+        else:
+            # Moving LAND keeps the beyond route-fence box strictly inside the same-datum pad sweep room.
+            if cell['action'] == 'land-now':
+                lo = min(plan['staging']['start_along_m'], plan['staging']['limit_along_m'], 0)
+                beyond_lo = lo - plan['staging']['radius_tolerance_m']
+                pad_room = full['pad']['radius_m'] - 1 - phase['pad_padding_m']
+                assert (beyond_lo**2 + plan['staging']['cross_track_m']**2) ** 0.5 <= pad_room
+                assert abs(0 - plan['staging']['start_along_m']) > plan['staging']['radius_tolerance_m']
+        r = plan['target']['radius_m']
+        lo_win, hi_win = max(0.0, r - expected_tol), r + expected_tol
+        if len(cell['radius_m']) > 1:
+            assert cell['radius_m'][0] <= lo_win <= hi_win <= cell['radius_m'][-1]
+        prev = windows_by_radius.get(r)
+        windows_by_radius[r] = (min(lo_win, prev[0]), max(hi_win, prev[1])) if prev else (lo_win, hi_win)
+    assert hover_cells == ['land-h83-hover', 'land-h85-hover', 'land-h86-hover']
+    # Verify zero overlap across radial bins (0, 65, 150, 225 m).
+    ordered = sorted(windows_by_radius.items())
+    for (_, (_, hi_a)), (_, (lo_b, _)) in zip(ordered, ordered[1:]):
+        assert hi_a < lo_b
+    # Verify max(base, |entry_speed| * 1.2) clamps at base when |entry_speed| * 1.2 < base.
+    slow_cell = dict(full['cells'][0], entry_speed_mps=[0, 0.5, 1])
+    slow_plan, _ = plans.make_plan(full, slow_cell, archived_tracking, rows, phase, 72.624, 44.66)
+    assert slow_plan['staging']['radius_tolerance_m'] == 0.82
+
+
+def test_full_pack_recomputed_static_safety_accepts_all_moving_tolerances(inputs, monkeypatch):
+    _, tracking, rows, phase = inputs
+    archived_tracking = {**tracking, 'radial_tracking_m': 0.5360077918752317}
+    scope = pins.checked_scope(scenario_id=pins.FULL_SCENARIO)
+    home_height = scope['inherited_physical_inputs']['home_ne_amsl_m'][2]
+    site = SimpleNamespace(terrain=SimpleNamespace(sample_local=lambda *_: SimpleNamespace(elevation_m=home_height)))
+    monkeypatch.setattr(plans.demo, 'verify_retask_home_survey', lambda *_: (1, 2, 3))
+    monkeypatch.setattr(plans, 'check_static_geometry', lambda *_, **__: None)
+    package = SimpleNamespace(document=dict(budget=dict(energy_wh=97.68, reserve_energy_wh=19.536,
+                                                        time_s=1000, reserve_time_s=120)))
+    template = plans.document(pins.ROOT / pins.LEGACY.template)
+    for cell in scope['cells'] + scope['land_controls']:
+        plan, details = plans.make_plan(scope, cell, archived_tracking, rows, phase, 72.624, 44.66)
+        result = plans.static_checks(scope, cell, plan, details, site, {}, package, None, template)
+        assert result['status'] == 'no_static_veto'
+        assert result['checks']['nominal_stage_full_pack']['status'] == 'passed'
+        assert result['checks']['reserve_at_wire_ceiling_zero_counter_earliest_boot']['status'] == 'passed'

@@ -1856,6 +1856,49 @@ def test_full_pack_staging_not_before_ms_enforced_by_scenario_and_audit(tmp_path
     assert result_early['reason'] == 'archive_verification_failed:phase_cell_nominal_full_pack_unproven'
 
 
+def test_collector_stage_check_uses_plan_specific_radius_tolerance():
+    scope = scope_api.checked_scope(scenario_id=scope_api.FULL_SCENARIO)
+    pad_radius = scope['pad']['radius_m']
+    hover_cell = next(c for c in scope['land_controls'] if c['cell_id'] == 'land-h85-hover')
+    moving_land = next(c for c in scope['land_controls'] if c['cell_id'] == 'land-h85-moving')
+    rtl_v3 = next(c for c in scope['cells'] if c['cell_id'] == 'rtl-r1-h1-v3')
+
+    # Hover cell stays on fixed 0.82 m tolerance: 0.82 passes, 0.83 misses.
+    hover_stage = dict(radius_tolerance_m=0.82, height_tolerance_m=0.16, speed_tolerance_mps=1.11,
+                       cross_track_m=0.48, start_along_m=0, loiter_along_m=0, limit_along_m=0,
+                       command_speed_mps=0, stage_deadline_s=72, native_time_upper_s=105,
+                       native_energy_upper_wh=36.43)
+    hover_target = dict(radius_m=0, height_m=85, entry_speed_mps=0)
+    hover_frame = StageFrame(0.82, 85.0, -0.82, 0.0, 0.0, 0.05, (4, 3), True, True, True, 95)
+    assert stage_rejection(hover_frame, hover_stage, hover_cell, hover_target,
+                           floor=None, pad_radius=pad_radius) is None
+    assert stage_rejection(replace(hover_frame, radius_m=0.83), hover_stage, hover_cell, hover_target,
+                           floor=None, pad_radius=pad_radius) == 'radius_m_miss'
+
+    # Moving LAND cell (2 m/s) uses plan radius_tolerance_m = 2.4 m: archived 0.92 m and 2.40 m pass, 2.41 m misses.
+    land_stage = dict(hover_stage, radius_tolerance_m=2.4, start_along_m=3.06, limit_along_m=-7.58,
+                      command_speed_mps=-2, stage_deadline_s=76)
+    land_target = dict(radius_m=0, height_m=85, entry_speed_mps=2)
+    land_frame = StageFrame(0.92, 84.99, -0.92, 0.08, -1.56, 1.59, (4, 3), True, True, True, 95)
+    assert stage_rejection(land_frame, land_stage, moving_land, land_target,
+                           floor=None, pad_radius=pad_radius) is None
+    assert stage_rejection(replace(land_frame, radius_m=2.40), land_stage, moving_land, land_target,
+                           floor=None, pad_radius=pad_radius) is None
+    assert stage_rejection(replace(land_frame, radius_m=2.41), land_stage, moving_land, land_target,
+                           floor=None, pad_radius=pad_radius) == 'radius_m_miss'
+
+    # Moving RTL v3 cell (5.05 m/s) uses plan radius_tolerance_m = 6.06 m: 65 + 6.05 passes, 65 + 6.07 misses.
+    rtl_stage = dict(hover_stage, radius_tolerance_m=6.06, start_along_m=0, loiter_along_m=65,
+                     limit_along_m=136.78, command_speed_mps=5.0, stage_deadline_s=91,
+                     native_time_upper_s=186, native_energy_upper_wh=64.836)
+    rtl_target = dict(radius_m=65, height_m=84, entry_speed_mps=5.05)
+    rtl_frame = StageFrame(71.05, 84.0, 71.05, 0.0, 5.0, 5.05, (4, 3), True, True, True, 95)
+    assert stage_rejection(rtl_frame, rtl_stage, rtl_v3, rtl_target,
+                           floor=None, pad_radius=pad_radius) is None
+    assert stage_rejection(replace(rtl_frame, radius_m=71.07), rtl_stage, rtl_v3, rtl_target,
+                           floor=None, pad_radius=pad_radius) == 'radius_m_miss'
+
+
 @pytest.mark.parametrize(('case', 'expected_clause'), [
     ('allowed', 'allowed'),
     ('reason', 'reason'),
