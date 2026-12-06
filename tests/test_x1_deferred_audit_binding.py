@@ -12,6 +12,8 @@ from test_x1_visible_calibration import c1  # noqa: F401
 from test_x1_visible_recovery import ACTIONS, clock
 
 from multidetect.autonomy import x1_sitl_policy as policy
+from multidetect.autonomy.x1_contingency_executor import X1Envelope, decode_decision
+from multidetect.autonomy.x1_mission import X1PlanError
 from multidetect.autonomy.x1_mission_first import Bounds
 from multidetect.autonomy.x1_perception_tools import PerceptionSources, ToolRunner
 from multidetect.autonomy.x1_request_wire import VisibleTicketFacts, render_x1_request
@@ -516,3 +518,74 @@ def test_deferred_gpu_opens_only_on_final_fw_leg_while_cpu_deferred_unchanged():
     # Step 3 (230 m <= 460 m, start of final FW leg): both modes open.
     assert len(_run_scenario_detection_probe(retask_deferred_gpu=True, step_index=3)) == 1
     assert len(_run_scenario_detection_probe(retask_deferred_gpu=False, step_index=3)) == 1
+
+
+@pytest.mark.parametrize(("north_offset", "available_s", "sample_age_ms", "reason"), [
+    (25.0, 394.0, 1500, None),
+    (25.0, 393.999, 1200, "time_or_reserve_limit"),
+    (32.0, 399.0, 1200, "missing_or_unbound_motion_proof"),
+    (25.0, 399.0, 1501, "missing_or_unbound_motion_proof"),
+])
+def test_deferred_gpu_checks_current_dispatch_conditions_before_staging(
+    event_boundary, monkeypatch, north_offset, available_s, sample_age_ms, reason
+):
+    """The admitted frame itself still passes both gates in all four cases."""
+    live, admitted, request, finding, context = event_boundary
+    admitted = replace(admitted, event_id=1)
+    scenario = CollectorScenario((), clearance=None, motion_evidence=live)
+    index = admitted.active_motion_index
+    scenario.retask.enter_tick(index)
+    offer = preview_retask(live, admitted, request, finding, **context)
+    assert offer is not None
+    package = live.builder.package
+    decision = decode_decision(json.dumps(dict(
+        schema="x1.contingency.decision.v1", request_id=request["request_id"], event_id=1,
+        mission_id=admitted.mission_id, revision=1, action="retask",
+        params={"plan": recipe(SURVEY_RECIPE_ID)},
+    )), capabilities=frozenset(package.document["capabilities"]))
+    assert offer.build_motion_proof(live, decision, admitted).required_time_s == 304.0
+    mode = 128, context["custom_mode"], 2
+    executor = SimpleNamespace(
+        envelope=X1Envelope(live.builder.profile), package=package,
+        mission=SimpleNamespace(check_airborne_plan=lambda *_: None),
+    )
+    scenario.decision = SimpleNamespace(executor=executor, retask_deferred_gpu=True,
+                                        pending_deferred=True, deferred_boundary=index)
+    trace = []
+    scenario.record = trace.append
+    north, east, z = admitted.position_ne_amsl
+    point = live.check_entry(index, (north + north_offset, east, z),
+                             dict(x=north + north_offset, y=east, z=z, vx=14, vy=0, vz=0))
+    inputs = admitted.mission_first_inputs
+    captured = inputs.visible_proof
+    cap = captured.capture
+    assert point is not None
+    cap = replace(cap, scope=replace(cap.scope, position=replace(cap.scope.position, fix_ne_m=point[:2])),
+                  path=replace(cap.path, point_ne_amsl=point))
+    fresh = replace(admitted, position_ne_amsl=point, remaining_time_s=available_s,
+                    t_ms=finding.captured_ms + sample_age_ms,
+                    mission_first_inputs=replace(inputs, visible_proof=replace(captured, capture=cap)))
+    monkeypatch.setattr(scenario, "_fresh_retask_dispatch_frame", lambda *_, **__: (fresh, mode[1]))
+
+    if reason is None:
+        scenario._deferred_gpu_commit_check(index, decision, admitted, offer, expected_mode=mode)
+        assert not trace
+    else:
+        with pytest.raises(X1PlanError) as caught:
+            scenario._deferred_gpu_commit_check(index, decision, admitted, offer, expected_mode=mode)
+        assert caught.value.code == reason
+        assert trace[-1]["reason"] == reason
+        if north_offset > 28:
+            assert trace[-1]["sweep_none"]["entered"] is False
+    assert scenario.retask.prepared is None and scenario.retask.end is None
+
+
+@pytest.mark.parametrize(("gpu", "deferred", "index", "expected"), [
+    (True, True, 4, True), (True, True, 3, False),
+    (False, True, 4, False), (True, False, 4, False),
+])
+def test_only_pending_gpu_boundary_reuses_observation_and_checks_commit(gpu, deferred, index, expected):
+    scenario = SimpleNamespace(decision=SimpleNamespace(
+        retask_deferred_gpu=gpu, pending_deferred=deferred, deferred_boundary=4,
+    ))
+    assert CollectorScenario.deferred_gpu_boundary(scenario, index) is expected
