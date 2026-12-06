@@ -71,3 +71,15 @@ def test_invalid_params_return_home():
     assert s.step(GoalObservation(plan_finished=True)).move is GoalMove.RETURN
     s = GoalSession(lambda o, s: GoalDecision(GoalMove.DEGRADE, "t", {"scope": "x"}))
     assert s.step(GoalObservation(plan_finished=True)).move is GoalMove.RETURN
+
+
+def test_running_plan_ticks_do_not_spend_decision_budget():
+    from multidetect.autonomy.goal_session import (
+        GoalConfig, GoalDecision, GoalMove, GoalObservation, GoalSession,
+    )
+
+    s = GoalSession(lambda o, x: GoalDecision(GoalMove.WAIT, "w", {"wait_s": 1}), GoalConfig(max_decisions=3))
+    for _ in range(1000):
+        assert s.step(GoalObservation()).move is GoalMove.CONTINUE
+    assert s.decisions == 0 and len(s.log) == 1
+    assert s.step(GoalObservation(plan_finished=True)).move is GoalMove.WAIT

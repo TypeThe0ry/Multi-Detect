@@ -97,21 +97,25 @@ class GoalSession:
                 self.phase = GoalPhase.COMPLETE
             reason = "landed" if obs.landed_home else "returning"
             return self._note(GoalMove.RETURN, reason, False)
-        self.decisions += 1
         low = obs.energy_margin_wh is not None and obs.energy_margin_wh <= 0
         late = obs.time_margin_s is not None and obs.time_margin_s <= 0
         if obs.blocker is Blocker.LOW_ENERGY or low or late:
             self.phase = GoalPhase.RETURNING
             return self._note(GoalMove.RETURN, "energy/time margin exhausted", True)
-        if self.decisions > self.config.max_decisions:
-            self.phase = GoalPhase.RETURNING
-            return self._note(GoalMove.RETURN, "decision budget exhausted", True)
         if obs.goal_satisfied:
             self.phase = GoalPhase.RETURNING
             return self._note(GoalMove.RETURN, "goal satisfied", True)
         if not obs.plan_finished and obs.blocker is Blocker.NONE:
+            # Observing a running plan is not a decision; it must not spend the budget.
             self.phase = GoalPhase.ACTIVE
+            last = self.log[-1] if self.log else None
+            if last and last["move"] == "continue" and last["reason"] == "plan running":
+                return GoalDecision(GoalMove.CONTINUE, "plan running")
             return self._note(GoalMove.CONTINUE, "plan running", True)
+        self.decisions += 1
+        if self.decisions > self.config.max_decisions:
+            self.phase = GoalPhase.RETURNING
+            return self._note(GoalMove.RETURN, "decision budget exhausted", True)
         try:
             choice = self.decider(obs, self)
         except Exception as exc:  # decider failure must never strand the vehicle
