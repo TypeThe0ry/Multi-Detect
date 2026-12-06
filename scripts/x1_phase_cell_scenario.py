@@ -509,7 +509,10 @@ class PhaseCellScenario(CollectorScenario):
             return None
         self._staging_stale_since = None
         self._last_stale_info = None
-        if not self.provider._home(home, global_row):
+        # After touchdown PX4 re-sets HOME from the landing position (observed: lat/alt jump 66.8 s after the command in
+        # land-h83-moving); the post-contact settle reads (allow_ground, landed) must not abort on that.
+        on_ground = allow_ground and ext.get('landed_state') == 1
+        if not on_ground and not self.provider._home(home, global_row):
             self.abort('same_home_datum_unverified', stream_ages_ms=stream_ages)
         if wire.get('id') != 0 or wire.get('fault_bitmask') != 0:
             self.abort('battery_veto', stream_ages_ms=stream_ages)
