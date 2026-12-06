@@ -20,11 +20,17 @@ Emit one JSON object, without Markdown fences or trailing text. Compact v1 is id
 
 | Goal action `a` | Compact field | `GoalAction.params` | Compact assistant target |
 | --- | --- | --- | --- |
+| `continue` | None | `{}` | `{"a":"continue"}` |
+| `return` | None | `{}` | `{"a":"return"}` |
 | `wait` | `w`, integer seconds | `{"wait_s":N}` | `{"a":"wait","w":30}` |
 | `degrade` | `s`, exact scope string | `{"scope":S}` | `{"a":"degrade","s":"shrink_radius"}` |
 
-Goal mode requires a caller opt-in. A plain X1 turn rejects `wait` and `degrade`
-with `compact_unknown_action`. `wait.w` ranges from `1` through `120` inclusive
+Goal mode requires a caller opt-in and accepts only the four actions in the goal
+table. `continue` and `return` require exactly the `a` key and hand off empty
+parameters to the goal layer. The same objects in plain X1 expand into legacy
+executor decisions. Plain X1 rejects `wait` and `degrade` with
+`compact_unknown_action`. Retask goes through the X1 executor round.
+`wait.w` ranges from `1` through `120` inclusive
 under the default `GoalConfig`. The compact upper bound is the integer floor of
 the active `GoalConfig.max_wait_s`. Forms such as `1.0`, `1e0`, `true`, and `"1"`
 are rejected. The default exact `degrade.s` values are `shrink_radius`,
@@ -56,7 +62,7 @@ Each tool must occur in the current `request.perception.tools`. `detect` is offe
 
 ## Expansion and rejection
 
-1. Parse the JSON with the current strict loader and raw size limit of 6,144 UTF-8 bytes. Duplicate keys, malformed JSON and non-finite JSON values fail closed. A parsed object containing neither `a` nor `t` follows the existing full-format path with its original wire bytes and validation.
+1. Parse the JSON with the current strict loader and raw size limit of 6,144 UTF-8 bytes. Duplicate keys, malformed JSON and non-finite JSON values fail closed. On an X1 turn, a parsed object containing neither `a` nor `t` follows the existing full-format path with its original wire bytes and validation. The goal callback requires compact goal JSON.
 2. For compact replies, require the exact key set, types, enumerants and current action, hold or tool offers above. `request_id`, `event_id`, `mission_id`, `revision` and `call_index` supplied in a compact reply are rejected even when their values match. Full replies keep the existing echoed identity and mismatch checks.
 3. An opted-in goal reply produces a `GoalAction` with `kind` and `params` and ends decoding at that hand-off. It has no full wire object, schema, or X1 identity fields.
 4. For an X1 action or tool, build the corresponding full object from the current host-owned request. The decision event is `request.event_id`, including a cadence ticket's synthetic event ID. For retask, use the complete `request.retask_menu.plan` JSON value with every nested value and array in its original order. Canonical serialization normalizes key order and whitespace. No other plan source or cached ticket enters expansion.
@@ -65,9 +71,10 @@ Each tool must occur in the current `request.perception.tools`. `detect` is offe
 | Explicit compact rejection | Condition |
 | --- | --- |
 | `compact_identity_not_allowed` | Any envelope identity field in a compact reply |
-| `compact_invalid_keys` | Missing required or extra key for the recognized shape, including mixed `a` and `t` or `fmt` |
+| `compact_invalid_keys` | Missing required or extra key for the recognized shape, including mixed `a` and `t` or `fmt` on X1 turns |
 | `compact_invalid_type` | Non-string action, tool name or retask reference |
 | `compact_unknown_action` | Action outside the current action enum, including `wait` and `degrade` in plain X1 |
+| `compact_goal_action_not_allowed` | Goal callback sees any `t` key or an action outside `continue`, `return`, `wait` and `degrade` |
 | `compact_goal_invalid_keys` | Missing or extra key for a goal action |
 | `compact_goal_invalid_wait_type` | `w` is not an integer JSON token |
 | `compact_goal_wait_out_of_range` | `w` is below 1 or greater than the configured cap |
@@ -144,16 +151,17 @@ Keep the existing user message (`{"task":...,"request":...}` as rendered by the 
 
 ## FL19 compact goal profile
 
-Use the `compact_goal_prompt(limits)` system text for the callback's `wait` and
-`degrade` targets. With the default goal limits the exact text is one line.
+Use the `compact_goal_prompt(limits)` system text for all four callback targets. With the default goal limits the exact text is one line.
 
 ```text
-You are the Altair goal planner. Return exactly one compact JSON object. Goal actions: {"a":"wait","w":N} with integer seconds 1 through 120 or {"a":"degrade","s":S} with S one of "shrink_radius", "shorter_dwell", "skip_leg". Omit all other keys.
+You are the Altair goal planner. Return exactly one compact JSON object. Goal actions: {"a":"continue"} or {"a":"return"} or {"a":"wait","w":N} with integer seconds 1 through 120 or {"a":"degrade","s":S} with S one of "shrink_radius", "shorter_dwell", "skip_leg". Omit all other keys. Retask belongs to the X1 executor round.
 ```
 
 Examples at the default limits:
 
 ```jsonl
+{"a":"continue"}
+{"a":"return"}
 {"a":"wait","w":1}
 {"a":"wait","w":120}
 {"a":"degrade","s":"shrink_radius"}
@@ -182,9 +190,10 @@ The hook derives the profile limits from `session.config`, calls
 `multidetect.autonomy.x1_compact_turn`, and converts its typed result from
 `multidetect.autonomy.x1_goal_action` to
 `GoalDecision(GoalMove(action.kind), "compact goal reply", dict(action.params))`.
-The callback returns this decision to `GoalSession.step`. The session retains
-responsibility for time/energy margins, wait/degrade counts, and its existing
-fallback. The X1 backend continues to use its existing executor turns.
+The callback returns this decision to `GoalSession.step`, which applies its
+existing time/energy margins, decision and wait/degrade budgets, and fallback.
+A rejected reply is audited before the hook's existing fallback to a goal-layer
+return. X1 executor turns have their own decoder profile.
 
 The `goal_compact_turn` audit row contains `output_format: "compact"`, the raw
 `model_output` (including whitespace) and `goal_action: {"kind": ..., "params": ...}`.
@@ -195,16 +204,18 @@ The existing goal-step rows report the decision after session checks.
 ### Constrained goal generation
 
 Use `compact_json_schema({}, goal_mode=True, goal_limits=limits)` for the goal-only
-callback. In the schema, `w` has type `integer` and the configured inclusive
-bounds, and `s` is an enum of the configured scopes. The default goal GBNF,
-using the canonical assistant key order, is shown below. When adding goal
-branches to a mixed host schema with `goal_mode=True`, add `goal-wait` and
-`goal-degrade` to the turn alternatives. Plain X1 schemas omit both branches.
-The strict decoder remains authoritative, including for reordered keys and JSON
-integer token spelling.
+callback. The schema offers only goal actions regardless of X1 request offers.
+Each bare action requires exactly `a`. The `w` field has type `integer` and the
+configured inclusive bounds, and `s` is an enum of the configured scopes. With
+no available wait seconds or scopes, the corresponding branch is omitted.
+`continue` and `return` remain available even when both branches are omitted.
+The default goal GBNF uses canonical assistant key order. The strict decoder
+remains authoritative, including for reordered keys and JSON integer token
+spelling.
 
 ```gbnf
-root         ::= ws (goal-wait | goal-degrade) ws
+root         ::= ws (goal-bare | goal-wait | goal-degrade) ws
+goal-bare    ::= "{" ws "\"a\"" ws ":" ws ("\"continue\"" | "\"return\"") ws "}"
 goal-wait    ::= "{" ws "\"a\"" ws ":" ws "\"wait\"" ws "," ws "\"w\"" ws ":" ws wait-seconds ws "}"
 goal-degrade ::= "{" ws "\"a\"" ws ":" ws "\"degrade\"" ws "," ws "\"s\"" ws ":" ws scope ws "}"
 wait-seconds ::= [1-9] | [1-9] [0-9] | "1" [01] [0-9] | "120"
