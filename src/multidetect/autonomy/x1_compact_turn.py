@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from .serialization import canonical_json, strict_json_loads
 from .x1_contingency_executor import DECISION_SCHEMA, MAX_DECISION_BYTES
 from .x1_contingency_state import require_token
-from .x1_goal_action import DEFAULT_GOAL_LIMITS, GoalAction, GoalActionLimits
+from .x1_goal_action import BARE_GOAL_ACTIONS, DEFAULT_GOAL_LIMITS, GoalAction, GoalActionLimits
 
 TOOL_SCHEMA = "x1.contingency.tool.v1"
 _PARAM_KEYS = {
@@ -56,6 +56,14 @@ def _menu_plan(request):
 
 
 def _goal_action(action, obj, limits):
+    if not isinstance(action, str):
+        raise CompactTurnError("compact_invalid_type")
+    if action == "continue" or action == "return":
+        if set(obj) != {"a"}:
+            raise CompactTurnError("compact_goal_invalid_keys")
+        return GoalAction(action, {})
+    if action not in {"wait", "degrade"}:
+        raise CompactTurnError("compact_goal_action_not_allowed")
     key = "w" if action == "wait" else "s"
     if set(obj) != {"a", key}:
         raise CompactTurnError("compact_goal_invalid_keys")
@@ -80,6 +88,10 @@ def expand_compact_turn(obj, request, *, goal_mode: bool = False,
         return None
     if _ID_KEYS & obj.keys():
         raise CompactTurnError("compact_identity_not_allowed")
+    if goal_mode is True:
+        if "t" in obj:
+            raise CompactTurnError("compact_goal_action_not_allowed")
+        return _goal_action(obj["a"], obj, goal_limits)
     if "t" in obj:
         if set(obj) != {"t"}:
             raise CompactTurnError("compact_invalid_keys")
@@ -95,8 +107,6 @@ def expand_compact_turn(obj, request, *, goal_mode: bool = False,
     action = obj["a"]
     if not isinstance(action, str):
         raise CompactTurnError("compact_invalid_type")
-    if goal_mode is True and action in {"wait", "degrade"}:
-        return _goal_action(action, obj, goal_limits)
     if action not in _PARAM_KEYS:
         raise CompactTurnError("compact_unknown_action")
     keys = _PARAM_KEYS[action]
@@ -182,6 +192,15 @@ def compact_json_schema(request, *, goal_mode: bool = False,
                         goal_limits: GoalActionLimits = DEFAULT_GOAL_LIMITS):
     """Build the compact-only constrained JSON alternative for this turn."""
     branches = []
+    if goal_mode is True:
+        branches.append(_schema_object({"a": {"enum": list(BARE_GOAL_ACTIONS)}}))
+        if goal_limits.max_wait_s >= 1:
+            branches.append(_schema_object({"a": {"const": "wait"}, "w": {
+                "type": "integer", "minimum": 1, "maximum": goal_limits.max_wait_s}}))
+        if goal_limits.degrade_scopes:
+            branches.append(_schema_object({"a": {"const": "degrade"}, "s": {
+                "enum": list(goal_limits.degrade_scopes)}}))
+        return {"anyOf": branches}
     perception = request.get("perception")
     tools = _offered(perception, "tools") if isinstance(perception, Mapping) else ()
     if tools:
@@ -200,13 +219,6 @@ def compact_json_schema(request, *, goal_mode: bool = False,
         branches.append(_schema_object({"a": {"const": "gimbal-retarget"}, "p": angle, "y": angle}))
     if "retask" in actions and _menu_plan(request) is not None:
         branches.append(_schema_object({"a": {"const": "retask"}, "p": {"const": "menu"}}))
-    if goal_mode is True:
-        if goal_limits.max_wait_s >= 1:
-            branches.append(_schema_object({"a": {"const": "wait"}, "w": {
-                "type": "integer", "minimum": 1, "maximum": goal_limits.max_wait_s}}))
-        if goal_limits.degrade_scopes:
-            branches.append(_schema_object({"a": {"const": "degrade"}, "s": {
-                "enum": list(goal_limits.degrade_scopes)}}))
     if not branches:
         raise CompactTurnError("compact_no_offered_turn")
     return {"anyOf": branches}

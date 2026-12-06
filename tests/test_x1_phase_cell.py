@@ -685,7 +685,7 @@ def test_exact_full_pack_scope_counter_and_legacy_bytes():
     counter = scope_api.check_counter(scope_api.FULL_COUNTER_PATH, scope)
     assert counter.scope_sha256 == scope['scope_sha256']
     assert counter.template_sha256 == scope_api.digest(scope_api.FULL_SCOPE_PATH.read_bytes())
-    assert counter.review_sha256 is None  # New scope and manifest require a new compute-line review.
+    assert counter.review_sha256 is not None  # compute line approval record for the exact manifest bytes (4fc2a28f...)
     with pytest.raises(ValueError, match='differ from the generated'):
         scope_api.check_counter(scope_api.COUNTER_PATH, scope)
     with pytest.raises(ValueError, match='explicit_scenario_opt_in'):
