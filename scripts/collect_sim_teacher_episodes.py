@@ -10239,6 +10239,8 @@ def run_episode(
                 # make a fixed wall-clock wait expire before PX4 reaches the ground.
                 mav_reader.raise_if_failed()
                 _progress("land")
+                if x1_scenario is not None and hasattr(x1_scenario, "goal_before_landing"):
+                    x1_scenario.goal_before_landing()
                 if _x1_native_active():
                     # Only PX4 writes now. Read back the admitted native action until it lands;
                     # an unconfirmed takeover or expired hold fails closed (PX4 failsafe floor).

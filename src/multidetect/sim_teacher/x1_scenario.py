@@ -1513,6 +1513,23 @@ class CollectorScenario:
         return {"status": getattr(admission, "status", None), "action": getattr(admission, "action", None),
                 "reason": getattr(admission, "reason", None)}
 
+    def goal_before_landing(self):
+        """Route ended while the goal is returning: no executor remains to act, so send the native return now.
+
+        Without this the collector would land in place from wherever the route stopped and the goal layer
+        would stop ticking (no landing confirmation, no goal_summary).  Same claim + RTL path and the same
+        once-only guard as the grace-period backstop; a no-op unless --goal-mode is returning.
+        """
+        goal = getattr(self, "goal", None)
+        if goal is None or goal["summary_written"] or goal["session"].phase.value != "returning":
+            return False
+        if self.native_active:
+            return False
+        goal.setdefault("return_t", time.monotonic())
+        goal["route_ended"] = True
+        self._goal_native_return(goal, float("inf"))
+        return self.native_active
+
     def _goal_native_return(self, goal, now):
         """Backstop: GoalSession chose RETURN but the X1 executor dispatched no return.
 
@@ -1537,6 +1554,7 @@ class CollectorScenario:
         goal["preempted_pending"] = bool(future is not None and not future.done())
         goal["fallback"] = "unavailable" if native is None else "sent"
         row = {"message_type": "goal_fallback_return", "grace_s": GOAL_RETURN_GRACE_S,
+               "route_ended": bool(goal.get("route_ended")),
                "executor_verdict": verdict, "native_available": native is not None,
                "decision_pending_at_fallback": goal["preempted_pending"],
                "receive_monotonic_ns": time.monotonic_ns()}

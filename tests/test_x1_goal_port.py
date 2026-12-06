@@ -251,3 +251,25 @@ def test_goal_summary_reports_decision_latency_and_preemption(monkeypatch):
     assert d["fallback_grace_s"] == 8.0
     fb = [r for r in rows if r["message_type"] == "goal_fallback_return"][0]
     assert fb["decision_pending_at_fallback"] is True
+
+
+def test_goal_before_landing_sends_the_native_return_once_when_the_route_ended(monkeypatch):
+    sc, rows, t, frame = _goal_scenario(monkeypatch)  # battery_drop observed: the session is RETURNING after one step
+    sc._goal_step(frame)
+    assert sc.goal["session"].phase.value == "returning" and sc.native.rtls == 0  # still inside the grace period
+    sc.goal_before_landing()
+    assert sc.native.rtls == 1 and sc.native.claims == 1
+    sc.goal_before_landing()  # idempotent: the first call put a return in the native history
+    assert sc.native.rtls == 1 and sc.native.claims == 1
+    fb = [r for r in rows if r["message_type"] == "goal_fallback_return"]
+    assert len(fb) == 1 and fb[0]["route_ended"] is True
+
+
+def test_goal_before_landing_is_a_noop_without_goal_mode_or_while_active(monkeypatch):
+    from multidetect.sim_teacher.x1_scenario import CollectorScenario
+
+    assert CollectorScenario((), clearance=None).goal_before_landing() is False
+    sc, rows, t, frame = _goal_scenario(monkeypatch, battery_event=False)
+    sc._goal_step(frame)
+    assert sc.goal["session"].phase.value == "active" and sc.goal_before_landing() is False
+    assert sc.native.rtls == 0
