@@ -212,7 +212,8 @@ def verify_attempt(attempt):
     package = _load(root / 'inputs/package.json')
     budget = package['budget']
     if reserve_rejection(elapsed_s=decision['elapsed_s'], battery_lower_wh=decision['battery_lower_wh'],
-                         counter_used_wh=decision['counter_used_wh'], stage=plan['staging'], budget=budget):
+                         counter_used_wh=decision['counter_used_wh'], stage=plan['staging'], budget=budget,
+                         scope=scope):
         raise ValueError('phase_cell_reserve_contract_unproven')
     raw = result['raw_logs']
     for kind in ('esc', 'truth'):
@@ -245,7 +246,7 @@ def verify_attempt(attempt):
         stamp = FrameStamp(identity, last['frame_id'], last['frame_hrt_us'], last_ns // 1000,
                            0, parameter_sha, 0)
         battery = SitlBatteryProducer(identity, identity.boot + '/episode-arm').produce(stamp, parameters, sample)
-        reading = last['counter']
+        reading = last.get('counter')
         # NativeHandoffPort timestamps immediately before entering send_native.
         if (last['allowed'] is not True or last['reason'] is not None or last['generation'] != 0
                 or last['parameter_sha256'] != parameter_sha
@@ -254,6 +255,7 @@ def verify_attempt(attempt):
                 or (identity.image_id, identity.px4_revision, identity.world_sha256, identity.sysid, identity.compid)
                     != (scope['image_id'], scope['px4_commit'], scope['world_sha256'], 1, 1)
                 or scope_api.digest(identity.boot.encode()) != prearm['boot_sha256']
+                or not isinstance(reading, dict)
                 or reading['process_boot_sha256'] != prearm['boot_sha256']
                 or reading['arm_us'] != bound['counter']['arm_us']
                 or not 0 <= last['frame_hrt_us'] - reading['source_us'] <= MAX_AGE_US
@@ -266,7 +268,7 @@ def verify_attempt(attempt):
                                    floor=None, pad_radius=scope['pad']['radius_m'])
                 or reserve_rejection(elapsed_s=last['elapsed_s'], battery_lower_wh=battery.b[0],
                                      counter_used_wh=reading['used_hj_upper'] / 36.0,
-                                     stage=plan['staging'], budget=budget)):
+                                     stage=plan['staging'], budget=budget, scope=scope)):
             raise ValueError('phase_cell_precommand_reserve_unproven')
         bound = {**bound, 'frame_id': last['frame_id'], 'frame_hrt_us': last['frame_hrt_us'],
                  'frame_received_us': last_ns // 1000, 'counter': reading,

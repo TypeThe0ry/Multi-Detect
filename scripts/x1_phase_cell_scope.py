@@ -28,6 +28,12 @@ COUNTER_PATHS = {SCENARIO: COUNTER_PATH, FULL_SCENARIO: FULL_COUNTER_PATH}
 PROFILES = {SCENARIO: PROFILE, FULL_SCENARIO: FULL_PROFILE}
 AIRFRAME_PATH = ROOT / 'configs/airframes/delta_tailsitter_gimbal.json'
 REPORT_SHA = '717faee97ef9e6cb338171db97e40eb3c960288dfad3d43106542026c31e78d2'
+FULL_GATE_RATIONALE = (
+    'These isolated SITL flights measure phase power and time without risking real hardware. '
+    'The conservative model prices about 1,295 m of path for an 87 m radius cell and gives no braking credit. '
+    'With the staged approach debit it screened out all 18 return cells before measurement. '
+    'Native energy is informational and needs_measurement_followup. The quoted native time still gates dispatch.'
+)
 SOURCE_FILES = (
     'scripts/x1_phase_cell_collect.py', 'scripts/x1_phase_cell_scenario.py',
     'scripts/x1_phase_cell_scope.py', 'scripts/generate_x1_assumed_sim_bounds.py',
@@ -81,6 +87,11 @@ def generate(*, mode, world, image, profile_path, scenario_id=SCENARIO):
                                      staging_not_before_ms=battery['at_ms'],
                                      nominal_drain_s=legacy['battery']['value']['nominal_drain_s'],
                                      nominal_floor_pct=legacy['battery']['value']['nominal_floor_pct'])
+        doc['measurement_energy_gate'] = dict(
+            rule='battery_sufficiency', pack_wh=95.04, reserve_energy_wh=19.536,
+            predicate='fresh battery.b[0] - process-bound ESC counter used_wh_upper > '
+                      'initial_battery.nominal_floor_pct / 100 * pack_wh + reserve_energy_wh',
+            rationale=FULL_GATE_RATIONALE)
     return {**doc, 'scope_sha256': canonical_sha256(doc)}
 
 
@@ -112,6 +123,16 @@ def checked_scope(path=None, *, scenario_id=SCENARIO):
 
 def finite(value):
     return type(value) in (int, float) and isfinite(value)
+
+
+def battery_sufficiency_required_wh(scope, budget):
+    if scope.get('scenario_id') != FULL_SCENARIO:
+        return None
+    gate = scope.get('measurement_energy_gate')
+    if not gate or budget.get('reserve_energy_wh') != gate['reserve_energy_wh']:
+        return None
+    return (Fraction(scope['initial_battery']['nominal_floor_pct'], 100) * Fraction(str(gate['pack_wh']))
+            + Fraction(str(gate['reserve_energy_wh'])))
 
 
 def plan_cell(plan, scope):

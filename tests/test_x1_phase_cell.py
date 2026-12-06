@@ -1,9 +1,10 @@
 """Offline contracts for the isolated phase-cell collector and exact archive replay."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 import fcntl
 import json
+from math import ceil
 import os
 from pathlib import Path
 import sys
@@ -18,6 +19,7 @@ from multidetect.autonomy.x1_visible_calibration import (
 )
 from scripts import x1_longphase_audit, x1_phase_cell_audit as audit, x1_phase_cell_collect as collect
 from scripts import x1_phase_cell_scope as scope_api
+from scripts import x1_phase_cell_scenario as scenario_api
 from scripts.x1_phase_cell_scenario import PhaseAbort, PhaseCellScenario, StageFrame, reserve_rejection, stage_rejection
 
 
@@ -30,13 +32,14 @@ def write_rows(path, rows):
     path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
 
 
-def put_plan(inputs, scope, *, code='rtl-r1-h1-v1'):
+def put_plan(inputs, scope, *, code='rtl-r1-h1-v1', native_energy_wh=30):
     evidence = inputs / 'plan-evidence'
     evidence.write_text('synthetic unit-test evidence\n')
     target = dict(radius_m=65, height_m=84, entry_speed_mps=1)
     stage = dict(radius_tolerance_m=2, height_tolerance_m=1, speed_tolerance_mps=0.25,
                  cross_track_m=5, start_along_m=60, loiter_along_m=64, limit_along_m=70,
-                 command_speed_mps=1, stage_deadline_s=90, native_time_upper_s=100, native_energy_upper_wh=30)
+                 command_speed_mps=1, stage_deadline_s=90, native_time_upper_s=100,
+                 native_energy_upper_wh=native_energy_wh)
     plan = dict(schema='x1.phase-cell-plan.v1', scenario_id=scope['scenario_id'], scope_sha256=scope['scope_sha256'],
                 cell_id=code, target=target, staging=stage, evidence_sha256=scope_api.digest(evidence.read_bytes()))
     path = write_json(inputs / 'plan.json', plan)
@@ -121,6 +124,22 @@ def test_reserves_are_independent_and_shadow_only_debits(tmp_path):
     assert reserve_rejection(**{**kwargs, 'counter_used_wh': -5}) == 'reserve_inputs_unverified'
 
 
+def test_battery_sufficiency_is_exclusive_to_full_pack_and_keeps_quoted_time():
+    scope = scope_api.checked_scope(scenario_id=scope_api.FULL_SCENARIO)
+    legacy = scope_api.checked_scope()
+    kwargs = dict(stage=dict(native_energy_upper_wh=78.269, native_time_upper_s=225),
+                  budget=dict(energy_wh=97.68, reserve_energy_wh=19.536, time_s=1000, reserve_time_s=120),
+                  elapsed_s=655, counter_used_wh=20, battery_lower_wh=87.057)
+    assert reserve_rejection(**kwargs, scope=scope) is None
+    for lower in (87.056, 87.055):
+        assert reserve_rejection(**{**kwargs, 'battery_lower_wh': lower}, scope=scope) == 'energy_reserve'
+    assert reserve_rejection(**{**kwargs, 'elapsed_s': 655.001}, scope=scope) == 'time_reserve'
+    assert reserve_rejection(**{**kwargs, 'counter_used_wh': None}, scope=scope) == 'reserve_inputs_unverified'
+    assert 'measurement_energy_gate' not in legacy
+    for other in (legacy, {**scope, 'scenario_id': scope_api.SCENARIO}, {**scope, 'scenario_id': 'other'}):
+        assert reserve_rejection(**kwargs, scope=other) == 'energy_reserve'
+
+
 @pytest.mark.parametrize(('mode', 'age_ns', 'expected'), [
     ((4, 3), 1, None), ((6, 0), 1, 'entry_mode_or_fault_generation_changed'),
     ((4, 3), 501_000_000, 'entry_proof_stale_at_dispatch'),
@@ -158,7 +177,7 @@ def synthetic_attempt(root, *, full=False):
     inputs.mkdir()
     episode = root / 'flight/episodes/episode-0000-cpu'
     episode.mkdir(parents=True)
-    plan, cell = put_plan(inputs, scope)
+    plan, cell = put_plan(inputs, scope, native_energy_wh=78.269 if full else 30)
     (inputs / 'scope.json').write_bytes(scope_api.SCOPE_PATHS[scenario_id].read_bytes())
     (inputs / 'counter.json').write_bytes(scope_api.COUNTER_PATHS[scenario_id].read_bytes())
     # Use the real pinned bytes for inputs, never have the verifier skip a pin.
@@ -291,6 +310,25 @@ def test_synthetic_collection_round_trips_to_cli(tmp_path, capsys, full):
         stream.write('{}\n')
     with pytest.raises(ValueError, match='artifact_binding_mismatch:truth.jsonl'):
         audit.audit_attempt(tmp_path)
+
+
+@pytest.mark.parametrize('tamper', ['below_floor', 'stale_voltage', 'missing_counter'])
+def test_offline_rederives_battery_sufficiency_at_command_write(tmp_path, tamper):
+    scope, cell, landing = synthetic_attempt(tmp_path, full=True)
+    mavlink, = tmp_path.glob('flight/episodes/*/mavlink.jsonl')
+    rows = [json.loads(line) for line in mavlink.read_text().splitlines()]
+    last, = (row for row in rows if row['message_type'] == 'phase_cell_precommand_reserve')
+    if tamper == 'below_floor':
+        last['counter']['used_hj_upper'] = ceil((last['battery_wh'][0] - 67.056) * 36)
+    elif tamper == 'stale_voltage':
+        last['battery']['source_us'] -= 501_000
+    else:
+        del last['counter']
+    assert last['allowed'] is True
+    write_rows(mavlink, rows)
+    _, result = collect.finalize(tmp_path, scope, cell, landing, None)
+    assert result['status'] == 'aborted'
+    assert result['reason'] == 'archive_verification_failed:phase_cell_precommand_reserve_unproven'
 
 
 def test_reviewed_hrt_brackets_require_real_archived_ulog_endpoints(tmp_path, capsys):
@@ -505,8 +543,7 @@ def test_exact_full_pack_scope_counter_and_legacy_bytes():
     counter = scope_api.check_counter(scope_api.FULL_COUNTER_PATH, scope)
     assert counter.scope_sha256 == scope['scope_sha256']
     assert counter.template_sha256 == scope_api.digest(scope_api.FULL_SCOPE_PATH.read_bytes())
-    # The compute line's approval record for the exact manifest bytes is present.
-    assert counter.review_sha256 is not None
+    assert counter.review_sha256 is not None  # compute line approval record for the exact manifest bytes (4fc2a28f...)
     with pytest.raises(ValueError, match='differ from the generated'):
         scope_api.check_counter(scope_api.COUNTER_PATH, scope)
     with pytest.raises(ValueError, match='explicit_scenario_opt_in'):
@@ -517,29 +554,43 @@ def test_exact_full_pack_scope_counter_and_legacy_bytes():
                           plan=None, cell=None, provider=None, site=None, package=None, faults=(object(),))
 
 
-def test_full_pack_send_requires_real_negative_headroom_veto(tmp_path):
+@pytest.mark.parametrize(('counter_wh', 'voltage_age_us', 'reason'), [
+    (27.943, 0, None), (27.944, 0, 'energy_reserve'), (27.945, 0, 'energy_reserve'),
+    (0, 501_000, 'sample_not_fresh'), (None, 0, 'same_frame_counter_unbound'),
+])
+def test_full_pack_send_battery_sufficiency_fails_closed(tmp_path, monkeypatch, counter_wh, voltage_age_us, reason):
     from time import monotonic_ns
 
     scope = scope_api.checked_scope(scenario_id=scope_api.FULL_SCENARIO)
-    plan, cell = put_plan(tmp_path, scope)
-    plan['staging'].update(native_energy_upper_wh=77.482, native_time_upper_s=215)
+    plan, cell = put_plan(tmp_path, scope, native_energy_wh=78.269)
     sent, rows = [], []
 
     @dataclass
-    class SyntheticRaw:
-        voltage_v: float = 16.2
-
-    @dataclass
     class SyntheticCounter:
-        used_wh_upper: float = 0
+        used_wh_upper: float
 
-    reading = SyntheticCounter()
-    def evidence(_state, now, _point):
-        return (SimpleNamespace(frame_id=str(now), hrt_us=123, parameter_sha256='a' * 64, fault_generation=0),
-                SimpleNamespace(ground_speed_upper_mps=1, verified_native_actions={'return'}),
-                None, SyntheticRaw(), SimpleNamespace(b=(95.0, 95.1)), reading), None
+    provider = object.__new__(scenario_api.MeasurementReadbacks)
+    provider.fault_pct, provider.peer, provider.reset_state = None, (1, 1), None
+    provider.lock = nullcontext()
+    provider.parameters = BatteryReadback(0, 'a' * 64, 1800, 50, 6600, 4, 3.6, 4.05, True, True, True)
+    provider.identity = SitlIdentity(scope['image_id'], scope['px4_commit'], scope['world_sha256'], 'a' * 64,
+                                    'b' * 64, 'isolated-sitl', 'synthetic', 'cpu-fixture', 1, 1)
+    epoch = provider.identity.boot + '/episode-arm'
+    provider.producer = SitlBatteryProducer(provider.identity, epoch)
+    monkeypatch.setattr(scenario_api, '_mav', lambda *_, **__: (dict(time_boot_ms=45_000, time_usec=45_000_000), None))
 
-    provider = SimpleNamespace(parameters=SimpleNamespace(generation=0), evidence=evidence)
+    def raw_voltage(_state, _now, stamp, _hb):
+        source = stamp.hrt_us - voltage_age_us
+        return RawBatterySample(provider.identity, source, stamp.received_us - voltage_age_us, source, 0, 'px4_hrt',
+                                0, 'a' * 64, 0, epoch, 16.202, .002, 0, source, 0, 1, 0, True, False, True)
+
+    provider._battery = raw_voltage
+    position = SimpleNamespace(fix_and_sync_bound_m=1)
+    path = SimpleNamespace(ground_speed_upper_mps=1, verified_native_actions={'return'},
+                           native_home_ne_amsl=(0, 0, 318.23), altitude_error_m=1)
+    provider._position = lambda *_: (position, path, [])
+    provider.mc_bounds_readback = lambda *_: (SimpleNamespace(residual_m=0), None)
+    provider._electrical = SimpleNamespace(reading=lambda *_: None if counter_wh is None else SyntheticCounter(counter_wh))
     package = SimpleNamespace(document=dict(places={'poi:yard': (1000, 650)}, budget=dict(
         energy_wh=97.68, reserve_energy_wh=19.536, time_s=1000, reserve_time_s=120)))
     driver = PhaseCellScenario(scenario_id=scope_api.FULL_SCENARIO, opt_in=True, scope=scope,
@@ -551,9 +602,15 @@ def test_full_pack_send_requires_real_negative_headroom_veto(tmp_path):
     driver.clock = lambda: 45_000
     driver.record = rows.append
     driver.connection = SimpleNamespace(mav=SimpleNamespace(command_long_send=lambda *args: sent.append(args)))
-    with pytest.raises(PhaseAbort, match='energy_reserve'):
-        driver.send_native(1, 1, 20, 0, *([0] * 7))
-    assert not sent and driver.dispatched is False
-    final, aborted = rows
-    assert final['battery_wh'] == (95.0, 95.1) and final['counter']['used_wh_upper'] == 0
-    assert final['reason'] == aborted['reason'] == 'energy_reserve'
+    command = (1, 1, 20, 0, *([0] * 7))
+    if reason is None:
+        driver.send_native(*command)
+        with pytest.raises(PhaseAbort, match='route_ownership_unavailable'):
+            driver.send_native(*command)
+        assert sent == [command] and driver.dispatched
+        assert rows[0]['battery_wh'] == (95.0, 95.1)
+    else:
+        with pytest.raises(PhaseAbort, match=reason):
+            driver.send_native(*command)
+        assert not sent and driver.dispatched is False
+    assert rows[0]['allowed'] is (reason is None) and rows[0]['reason'] == reason

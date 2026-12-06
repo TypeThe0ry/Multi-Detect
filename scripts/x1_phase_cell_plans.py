@@ -3,8 +3,10 @@
 
 import argparse
 from bisect import bisect_left
+from dataclasses import asdict
 from fractions import Fraction
-from hashlib import file_digest
+from hashlib import file_digest, sha256
+from itertools import pairwise
 import json
 import os
 from math import ceil, floor, hypot, isfinite
@@ -14,6 +16,9 @@ from tempfile import TemporaryDirectory
 from multidetect.autonomy.mission_package import load_mission_package
 from multidetect.autonomy.x1_visible_calibration import MAX_AGE_US, _CAPACITY, _wh_wire
 from multidetect.sim_teacher import x1_mc_stress as stress
+from multidetect.sim_teacher.x1_sitl_electrical_counter import (
+    MAX_AGE_US as ESC_MAX_AGE_US, ElectricalCounter, EscSample,
+)
 from scripts import run_x1_autonomy_demo as demo
 from scripts import x1_phase_cell_scope as pins
 from scripts.collect_sim_teacher_episodes import _scenario_channels
@@ -137,6 +142,209 @@ def tracking(replay, terrain, direction, cruise):
                 cruise_pairs=steady_count, mavlink=receipt(path, replay['mavlink_sha256'])), speed_rows
 
 
+def fraction(value):
+    return Fraction(str(value))
+
+
+def rtl_witness(replay, handoff, direction, native):
+    """Derive timing proxies, not ULog-bracketed phase or certified coverage."""
+    contact = handoff['touchdown_certification']['touchdown_sample']['hrt_us']
+    sent, = (row['sent_monotonic_ns'] for row in handoff['handoffs'] if row['action'] == 'return')
+    before = first = last = None
+    spans, truth = [], []
+    with Path(replay['mavlink']).open('rb') as stream:
+        for line, raw in enumerate(stream, 1):
+            if b'"scenario_visible_truth_sample"' not in raw:
+                continue
+            row = json.loads(raw)
+            if row['message_type'] != 'scenario_visible_truth_sample':
+                continue
+            t = row['hrt_us']
+            if row['received_us'] * 1000 < sent:
+                before = (line, t)
+                continue
+            if t > contact:
+                break
+            witness = (line, t)
+            if truth and t <= truth[-1][0][1]:
+                raise ValueError('RTL truth clock is not increasing')
+            along, _ = project(row['vx'], row['vy'], direction)
+            truth.append((witness, row))
+            if -along >= stress.LEGACY_PROGRESS_MPS:
+                first = first or witness
+                last = witness
+            elif first:
+                spans.append((first, last, witness))
+                first = last = None
+    if before is None or not spans:
+        raise ValueError('missing send or positive return progress witness')
+    cruise, brake_lo, brake_hi = max(spans, key=lambda s: s[1][1] - s[0][1])
+    terminal = next(w for w, r in truth if w[1] > brake_hi[1]
+                    and hypot(r['x'], r['y']) <= native['NAV_ACC_RAD']
+                    and r['vz'] >= native['MPC_LAND_SPEED']
+                    and hypot(r['vx'], r['vy'], r['vz']) <= stress.LAND_ENTRY_SPEED_MPS)
+    # Measure positive vertical excursion before descent relative to send.
+    peak, bottom = max(((w, -r['z']) for w, r in truth if w[1] <= terminal[1]), key=lambda x: x[1]), truth[0]
+    overshoot = outward(max(0, peak[1] + bottom[1]['z']))
+    return dict(send_monotonic_ns=sent, pre_send_truth=before, first_post_send_truth=truth[0][0],
+                cruise_first_truth=cruise, braking_truth_bracket=[brake_lo, brake_hi], terminal_first_truth=terminal,
+                contact_hrt_us=contact, climb_excursion_m=overshoot, climb_excursion_peak_truth=peak[0],
+                capture_proxy_s=(cruise[1] - before[1]) / 1e6,
+                braking_proxy_s=(terminal[1] - brake_lo[1]) / 1e6,
+                terminal_to_contact_s=(contact - terminal[1]) / 1e6,
+                largest_truth_interval_us=max(b[0][1] - a[0][1] for a, b in pairwise(truth)))
+
+
+def command_counter_estimates(path, staged_frames, *, expected_sha):
+    """Replay the approved long-57 counter model, not an enrolled command frame."""
+    manifest_path = pins.CONFIG / 'x1-sitl-electrical-counter-return-long-57.json'
+    approved = pins.pinned.load_electrical_counter_bounds(manifest_path)
+    if approved.review_sha256 is None:
+        raise ValueError('long-57 counter replay requires the existing approved model')
+    readings, requests = {}, None
+    counter = ElectricalCounter()
+    process = arm = host = previous = None
+    digest = sha256()
+    with path.open('rb') as stream:
+        for line, raw in enumerate(stream, 1):
+            digest.update(raw)
+            if requests == []:
+                continue
+            burst = pins.strict_json_loads(raw, name='ESC raw burst')
+            status, end = burst['vehicle_after'], burst['end_us']
+            if (burst['vehicle_before'] != previous or not burst['process_boot_sha256']
+                    or (process is not None and process != burst['process_boot_sha256'])
+                    or type(end) is not int or end <= (host or 0)
+                    or len(status) != 3 or any(type(v) is not int for v in status)
+                    or (previous and status[0] < previous[0])):
+                raise ValueError(f'ESC clock/epoch/anchor chain mismatch at line {line}')
+            process = burst['process_boot_sha256']
+            samples = tuple(EscSample(t, tuple(v)) for t, v in burst['samples'])
+            same_arm = previous and previous[1:] == status[1:] and status[1] == 2
+            if samples and (not same_arm or abs(status[0] - samples[-1].hrt_us) > ESC_MAX_AGE_US):
+                raise ValueError(f'ESC samples outside the arm epoch at line {line}')
+            if status[1] == 2 and requests is None:
+                arm = status[2]
+                # The requested 13.3 s replay is a reference window AFTER the recorded arm event.
+                requests = sorted([(arm + 13_300_000, 'arm_plus_13_3s'), *staged_frames.items()])
+            if same_arm and not samples:
+                counter.mark_gap()
+            if status[0] > 0:  # Ignore pre-boot zero-status rows; they are not a pre-arm anchor.
+                counter.update(process, status, samples, end)
+            while requests and samples and samples[-1].hrt_us >= requests[0][0]:
+                frame, label = requests.pop(0)
+                reading = counter.reading(frame, end)
+                if reading is None:
+                    raise ValueError(f'ESC replay unavailable at {frame} us (line {line})')
+                readings[label] = dict(asdict(reading), boot_frame_us=frame, since_arm_us=frame-arm, burst_line=line,
+                                       allowance_wh=outward(Fraction(reading.used_hj_upper, 36), 1000))
+            previous, host = status, end
+    if digest.hexdigest() != expected_sha or requests != []:
+        raise ValueError('ESC replay digest mismatch or requested frame not reached')
+    return dict(state='estimate_only', model_sha256=approved.sha256, model_review_sha256=approved.review_sha256,
+                raw_process_boot_sha256=process, arm_hrt_us=arm, readings=readings,
+                staged_frame_basis='replay at staged-ready and deadline boot proxies; outbound load only, no joined native send',
+                equation='ceil_0.001Wh(ElectricalCounter.reading(frame).used_hj_upper / 36)')
+
+
+def native_quote(cell, target, staging, native, phase):
+    """Price a staged target, not a continuous grid bin or a signer certificate."""
+    rtl = cell['action'] == 'return'
+    radius_tol, height_tol, speed_tol = (fraction(staging[k]) for k in
+                                        ('radius_tolerance_m', 'height_tolerance_m', 'speed_tolerance_mps'))
+    # The report's minimum allowance equals the current signed position proof cap.
+    pos_error = Fraction('20.5')
+    datum = stress.HOME_DATUM_ERROR_M
+    r_hi = fraction(target['radius_m']) + radius_tol + pos_error + datum
+    z_err = max(height_tol, phase['height_error_m']) + datum
+    h_low, h_hi = fraction(target['height_m']) - z_err, fraction(target['height_m']) + z_err
+    # Targets and collector grid bounds already represent age-inflated 3D speed.
+    # Only the nominal horizontal command needs the extra 2*max(host,HRT age).
+    age_s = Fraction(MAX_AGE_US, 1_000_000)
+    speed_hi = fraction(target['entry_speed_mps']) + speed_tol
+    speed_hi = min(speed_hi, fraction(cell['entry_speed_mps'][-1]) if rtl else stress.LAND_ENTRY_SPEED_MPS)
+    command_age_hi = abs(fraction(staging['command_speed_mps'])) + 2 * age_s
+    path_speed = max(stress.CRUISE_MAX_SPEED_MPS, speed_hi, command_age_hi)
+    witness = phase['rtl_witness']
+    # Use the existing RTL sweep's entire vertical padding as the planning
+    # allowance for overshoot; this does not prove its dwell time or containment.
+    overshoot = max(fraction(witness['climb_excursion_m']), phase['rtl_vertical_padding_m']) if rtl else 0
+    zenith = h_hi + overshoot
+    rtl_clearance = h_low - (native['RTL_RETURN_ALT'] + datum)
+    if rtl and rtl_clearance < 0:
+        raise ValueError(f'{cell["cell_id"]}: no bound for the possible sustained RTL climb')
+    # Planning allowance, not a proven maximum interval. In the phase audit,
+    # each adjacent phase instead pays for every actual touching ESC interval.
+    bracket = max(age_s, Fraction(witness['largest_truth_interval_us'], 1_000_000))
+    boundary = bracket + 2 * Fraction(ESC_MAX_AGE_US, 1_000_000)
+    mode = fraction(ACK_TIMEOUT_S) + fraction(CONFIRM_TIMEOUT_S)
+    power = phase['power_w']
+    parts = {}
+
+    def add(name, seconds, watts, equation, *, shared_edges):
+        billed = ceil(seconds + shared_edges * boundary)
+        length = outward(billed * path_speed)
+        parts[name] = dict(base_time_s=float(seconds), shared_edges=shared_edges, time_upper_s=billed,
+                           power_w=watts, energy_w_s=billed * watts, length_upper_m=length, equation=equation)
+
+    terminal = stress._landing_phases(zenith, native)
+    if rtl:
+        capture = age_s + mode + fraction(witness['capture_proxy_s'])
+        # During the age window integrate the inflated speed and the pinned
+        # horizontal acceleration allowance, crediting no inward velocity.
+        drift_speed = max(speed_hi, command_age_hi)
+        drift = min(path_speed * age_s, drift_speed * age_s + fraction(native['MPC_ACC_HOR_MAX']) * age_s**2 / 2)
+        excursion = drift + (capture - age_s) * path_speed
+        cruise_distance = r_hi + excursion  # No braking credit. No sustained climb in this scope.
+        cruise = cruise_distance / stress.LEGACY_PROGRESS_MPS
+        braking = max(fraction(CONFIRM_TIMEOUT_S), fraction(witness['braking_proxy_s']))
+        add('capture', capture, max(power['hover'], power['climb']),
+            'T=decision proof age + full ACK+mode windows + witnessed send-to-sustained projected progress; L=V*T',
+            shared_edges=1)
+        add('cruise', cruise, power['cruise'],
+            'T=(R_hi+age-window drift+V*(T_capture-age))/legacy 4 m/s along-track floor, without braking credit; L=V*T', shared_edges=2)
+        add('braking', braking, max(power['hover'], power['cruise']),
+            'T=max(mode-confirm window used as planning allowance, witnessed progress-loss to in-pad descent); L=V*T',
+            shared_edges=2)
+    else:
+        # LAND has no cruise or independent RTL braking. Charge the mode/entry
+        # interval separately, even if guidance starts descending concurrently.
+        capture = age_s + mode
+        add('capture', capture, max(power['hover'], power['descent']),
+            'T=decision-to-send proof age+ACK+mode windows; L=V*T; add even for hover', shared_edges=1)
+    descent = max(terminal['descent'], phase['terminal_s'] - terminal['touchdown'],
+                  ceil(fraction(witness['terminal_to_contact_s'])))
+    add('descent', descent, power['descent'],
+        'T=max(pinned landing calculation at H_hi including RTL overshoot, pinned terminal minus settle, witness terminal-to-contact); L=V*T',
+        shared_edges=2)
+    add('touchdown', terminal['touchdown'], power['touchdown'],
+        'T=pinned contact/settle allowance; L=V*T', shared_edges=1)
+    return dict(measurement_status=FOLLOWUP, target=target, phase_vector=parts,
+                inputs=dict(radius_tolerance_m=float(radius_tol), position_error_m=float(pos_error), home_error_m=datum,
+                            worst_case_radius_m=outward(r_hi),
+                            land_eligible_radius_ceiling_m=None if rtl else phase['pad_radius_m'] - phase['pad_padding_m'],
+                            height_error_plus_datum_m=float(z_err),
+                            height_lower_m=float(h_low), terminal_height_upper_m=float(zenith),
+                            landing_phase_seconds=terminal, rtl_overshoot_m=float(overshoot), age_s=float(age_s),
+                            speed_tolerance_mps=float(speed_tol), nominal_capture_path_speed_upper_mps=stress.CRUISE_MAX_SPEED_MPS,
+                            capture_drift_upper_m=outward(drift) if rtl else None,
+                            capture_drift_accel_mps2=native['MPC_ACC_HOR_MAX'] if rtl else None,
+                            speed_upper_mps=float(speed_hi), command_age_upper_mps=float(command_age_hi),
+                            path_speed_upper_mps=float(path_speed), no_climb_guard_margin_m=float(rtl_clearance) if rtl else None,
+                            vertical_target_m=native['RTL_RETURN_ALT'] if rtl else None,
+                            progress_floor_mps=stress.LEGACY_PROGRESS_MPS if rtl else None,
+                            capture_excursion_m=outward(excursion) if rtl else None,
+                            cruise_chord_m=outward(cruise_distance) if rtl else None,
+                            clock_bracket_s=float(bracket), touching_esc_interval_s=ESC_MAX_AGE_US / 1e6,
+                            shared_boundary_charge_per_side_s=float(boundary)),
+                totals=dict(time_upper_s=sum(p['time_upper_s'] for p in parts.values()),
+                            length_upper_m=outward(sum(fraction(p['length_upper_m']) for p in parts.values())),
+                            energy_upper_wh=outward(Fraction(sum(p['energy_w_s'] for p in parts.values()), 3600), 1000)),
+                unverified=['post-mode capture and short-leg combined branch', 'effective no-climb and terminal overshoot',
+                            'sustained progress and path speed', 'braking/terminal overlap and dwell',
+                            'ESC phase peaks, boundary cadence and residual', 'LAND pad tracking and seek time'])
+
+
 def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault_seen_s):
     target = {axis: cell[axis][len(cell[axis]) // 2] for axis in AXES}
     is_return = cell['action'] == 'return'
@@ -173,16 +381,6 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
         pad_room = scope['pad']['radius_m'] - stress.HOME_DATUM_ERROR_M - phase['pad_padding_m']
         pad_limit = (pad_room**2 - cross_tol**2)**.5 - radius_tol
         limit = -min(runout, floor(pad_limit * 100) / 100)
-    height_hi = target['height_m'] + max(height_tol, phase['height_error_m']) + stress.HOME_DATUM_ERROR_M
-    terminal = sum(stress._landing_phases(height_hi, native).values())
-    # The old surveyed native legs provide the conservative time quote when no
-    # positive progress floor or ULog phase brackets are available for this cell.
-    # Use the highest relevant phase floor over each unsplit leg.
-    terminal_s = max(terminal + (stress.CAPTURE_S if speed and not is_return else 0), phase['terminal_s'])
-    transit_s = phase['transit_s'] if is_return else 0
-    terminal_w = max(phase['power_w'][key] for key in ('descent', 'touchdown', 'hover'))
-    transit_w = max(phase['power_w'][key] for key in ('hover', 'climb', 'cruise'))
-    native_energy = ceil(Fraction((terminal_s * terminal_w + transit_s * transit_w) * 1000, 3600)) / 1000
     positioning_s = (max(0, start - phase['witness_radius_m']) / stress.LEGACY_PROGRESS_MPS)
     # Use boot duration as a planning quote for a longer wall-clock deadline.
     # The collector still has to verify the runtime relationship to the boot clock.
@@ -190,20 +388,35 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
                     2 * (ACK_TIMEOUT_S + CONFIRM_TIMEOUT_S))
     stage = dict(radius_tolerance_m=radius_tol, height_tolerance_m=height_tol, speed_tolerance_mps=speed_tol,
                  cross_track_m=cross_tol, start_along_m=start, loiter_along_m=loiter, limit_along_m=limit,
-                 command_speed_mps=speed if is_return else -speed if speed else 0, stage_deadline_s=deadline,
-                 native_time_upper_s=terminal_s + transit_s, native_energy_upper_wh=native_energy)
+                 command_speed_mps=speed if is_return else -speed if speed else 0, stage_deadline_s=deadline)
     plan = dict(schema='x1.phase-cell-plan.v1', scenario_id=scope['scenario_id'],
                 scope_sha256=scope['scope_sha256'], cell_id=cell['cell_id'], target=target, staging=stage)
-    details = dict(pinned_terminal_time_s=terminal, terminal_height_upper_m=height_hi, terminal_time_s=terminal_s,
-                   terminal_power_w=terminal_w, return_time_s=transit_s, return_power_w=transit_w if is_return else 0,
-                   mode_window_runout_m=runout if speed else 0, runup_m=runup, runup_witnesses=witnesses,
+    details = dict(mode_window_runout_m=runout if speed else 0, runup_m=runup, runup_witnesses=witnesses,
                    fault_earliest_boot_s=(scope['initial_battery']['staging_not_before_ms'] if 'initial_battery' in scope
                                           else scope['inherited_physical_inputs']['at_ms']) / 1000,
                    stage_deadline_boot_quote_s=boot_origin_s + deadline)
+    if scope['scenario_id'] == pins.FULL_SCENARIO:
+        quote = native_quote(cell, target, stage, native, phase)
+        stage['native_time_upper_s'] = quote['totals']['time_upper_s']
+        stage['native_energy_upper_wh'] = quote['totals']['energy_upper_wh']
+        details['native_quote'] = quote
+    else:
+        # Preserve the signed legacy 57% measurement scope's original quote.
+        height_hi = target['height_m'] + max(height_tol, phase['height_error_m']) + stress.HOME_DATUM_ERROR_M
+        terminal = sum(stress._landing_phases(height_hi, native).values())
+        terminal_s = max(terminal + (stress.CAPTURE_S if speed and not is_return else 0), phase['terminal_s'])
+        transit_s = phase['transit_s'] if is_return else 0
+        power = phase['power_w']
+        terminal_w = max(power[key] for key in ('descent', 'touchdown', 'hover'))
+        transit_w = max(power[key] for key in ('hover', 'climb', 'cruise')) if is_return else 0
+        stage.update(native_time_upper_s=terminal_s + transit_s,
+                     native_energy_upper_wh=outward(Fraction(terminal_s * terminal_w + transit_s * transit_w, 3600), 1000))
+        details.update(pinned_terminal_time_s=terminal, terminal_height_upper_m=height_hi, terminal_time_s=terminal_s,
+                       terminal_power_w=terminal_w, return_time_s=transit_s, return_power_w=transit_w)
     return plan, details
 
 
-def static_checks(scope, cell, plan, details, site, survey, package, profile, template):
+def static_checks(scope, cell, plan, details, site, survey, package, profile, template, *, counter_estimate=None):
     checks = {}
 
     def check(name, operation, *args, **kwargs):
@@ -233,36 +446,47 @@ def static_checks(scope, cell, plan, details, site, survey, package, profile, te
     verdict(stage_check, stage_rejection(frame, stage, cell, target, floor=scope.get('fault_floor_pct'), pad_radius=pad))
     budget = package.document['budget']
     voltage_ceiling_wh = _wh_wire(Fraction(pct, 100) * _CAPACITY, _CAPACITY)[0]
-    # The full-package screen quotes the initial budget at zero spend. The
-    # existing voltage model has a separate, lower ceiling at the wire.
-    modeled_wh = budget['energy_wh'] if full_pack else voltage_ceiling_wh
-    # Counter consumption is nonnegative. A rejection at zero is conclusive at
-    # the modeled stock floor; a pass still requires a live counter and voltage.
-    reason = reserve_rejection(elapsed_s=details['fault_earliest_boot_s'], battery_lower_wh=modeled_wh, counter_used_wh=0,
-                               stage=stage, budget=budget)
-    verdict('reserve_at_full_package_zero_counter_earliest_boot' if full_pack
+    reason = reserve_rejection(elapsed_s=details['fault_earliest_boot_s'], battery_lower_wh=voltage_ceiling_wh,
+                               counter_used_wh=0, stage=stage, budget=budget, scope=scope)
+    verdict('reserve_at_wire_ceiling_zero_counter_earliest_boot' if full_pack
             else 'reserve_at_57_pct_zero_counter_earliest_boot', reason)
     quote_reason = reserve_rejection(elapsed_s=details['stage_deadline_boot_quote_s'],
-                                     battery_lower_wh=modeled_wh, counter_used_wh=0, stage=stage, budget=budget)
-    available = Fraction(str(min(budget['energy_wh'], modeled_wh)))
-    max_counter = available - Fraction(str(budget['reserve_energy_wh'])) - Fraction(str(stage['native_energy_upper_wh']))
+                                     battery_lower_wh=voltage_ceiling_wh, counter_used_wh=0,
+                                     stage=stage, budget=budget, scope=scope)
     result = dict(cell_id=cell['cell_id'], status='statically_infeasible' if any(
         row['status'] == 'rejected' for row in checks.values()) else 'no_static_veto', checks=checks,
-        max_counter_used_wh=floor(max_counter * 1000) / 1000,
         reserve_energy_wh=budget['reserve_energy_wh'], reserve_time_s=budget['reserve_time_s'],
         mission_time_s=budget['time_s'], deadline_boot_quote_rejection=quote_reason,
         same_datum_pad_check='runtime same-frame truth and position residual required' if cell['action'] == 'land-now' else None,
         measurement_status=FOLLOWUP)
     if full_pack:
-        voltage_headroom = (Fraction(str(voltage_ceiling_wh)) - Fraction(str(budget['reserve_energy_wh']))
-                            - Fraction(str(stage['native_energy_upper_wh'])))
-        result.update(initial_package_wh=modeled_wh, package_headroom_wh=float(max_counter),
+        required = pins.battery_sufficiency_required_wh(scope, budget)
+        if required is None:
+            raise ValueError('phase_cell_battery_sufficiency_package_mismatch')
+        counter_limit = fraction(voltage_ceiling_wh) - required
+
+        def wire_screen(used, elapsed):
+            return dict(counter_used_wh=used, elapsed_boot_s=elapsed,
+                        headroom_wh=float(counter_limit - fraction(used)),
+                        rejection=reserve_rejection(elapsed_s=elapsed, battery_lower_wh=voltage_ceiling_wh,
+                                                    counter_used_wh=used, stage=stage, budget=budget, scope=scope))
+
+        at_zero = wire_screen(0, details['fault_earliest_boot_s'])
+        result.update(required_lower_bound_wh=float(required), counter_used_exclusive_limit_wh=float(counter_limit),
                       voltage_lower_bound_ceiling_wh=voltage_ceiling_wh,
-                      voltage_ceiling_headroom_wh=float(voltage_headroom),
-                      voltage_ceiling_rejection=reserve_rejection(elapsed_s=details['fault_earliest_boot_s'],
-                          battery_lower_wh=voltage_ceiling_wh, counter_used_wh=0, stage=stage, budget=budget))
+                      voltage_ceiling_headroom_wh=at_zero['headroom_wh'], voltage_ceiling_rejection=at_zero['rejection'],
+                      wire_screens=dict(zero_counter=at_zero,
+                                        zero_counter_deadline=wire_screen(0, details['stage_deadline_boot_quote_s'])))
+        if counter_estimate is not None:
+            for label, key in details['counter_estimate_readings'].items():
+                reading = counter_estimate['readings'][key]
+                result['wire_screens'][label] = wire_screen(reading['allowance_wh'], reading['boot_frame_us'] / 1e6)
+            result['estimated_staged_screen'] = 'fail' if any(result['wire_screens'][key]['rejection']
+                for key in ('stage_ready', 'deadline')) else 'pass'
     else:
-        result['stock_floor_lower_wh'] = modeled_wh
+        available = fraction(min(budget['energy_wh'], voltage_ceiling_wh))
+        max_counter = available - fraction(budget['reserve_energy_wh']) - fraction(stage['native_energy_upper_wh'])
+        result.update(stock_floor_lower_wh=voltage_ceiling_wh, max_counter_used_wh=floor(max_counter * 1000) / 1000)
     if cell['action'] == 'land-now':
         result['pad_truth_radius_plus_residual_must_be_below_m'] = (
             pad - stress.HOME_DATUM_ERROR_M - template['native']['return']['3']['value']['legs'][1]['padding_ne_m'])
@@ -284,8 +508,44 @@ PROVENANCE = {
     'staging.limit_along_m': f'{STAGING}, pinned MPC_XY_VEL_MAX × (ACK timeout + mode timeout + stream period); moving LAND clipped using pad radius, datum allowance and terminal padding',
     'staging.command_speed_mps': f'scope MPC_XY_CRUISE clips target before age inflation; positive outbound RTL, negative inward LAND; {MC} legacy 5 m/s RTL and 2 m/s LAND guards',
     'staging.stage_deadline_s': f'{TRACKING}, max archived fault observation time plus runup time and any distance beyond the archived radius at {MC} legacy progress rate (quote only), plus prestream and two ACK/mode windows',
-    'staging.native_time_upper_s': f'{MODEL}, {TEMPLATE} native 130 s return and 85 s terminal quote, max with {MC} inflated landing calculation plus pinned moving-LAND capture allowance',
-    'staging.native_energy_upper_wh': f'{MODEL}, sum of conservative quoted leg times × max applicable pinned phase wattage floors / 3600, rounded up to 0.001 Wh',
+    'staging.native_time_upper_s': f'{MODEL}, full-pack: sum of outward-rounded phase times in native_quote; legacy: retain the {TEMPLATE} native legs and inflated landing floor',
+    'staging.native_energy_upper_wh': f'{MODEL}, full-pack: ceil_0.001(sum of phase seconds × pinned phase watts / 3600); legacy: original unsplit leg maxima',
+}
+
+
+QUOTE_PROVENANCE = {
+    'target': 'Pinned scope axes: median element or LAND singleton; not a continuous grid bin.',
+    'radius': f'{MODEL}: R_hi=target radius + radial acceptance tolerance + EPS + independent HOME allowance. '
+              'EPS=20.5 m from x1_visible_calibration.assumed_sim_distance_error (8+1+1+21*0.5); '
+              'HOME=1 m from x1_mc_stress.HOME_DATUM_ERROR_M. LAND separately must pass the same-frame pad sweep.',
+    'altitude': f'{MODEL}: target ± (max(height tolerance, 3 m) + HOME datum). RTL terminal upper height adds '
+                'max(pinned RTL transit sweep vertical padding, rounded-up witness positive excursion); sustained climb not priced '
+                'because h_low >= pinned RTL_RETURN_ALT + datum (confirm effective no-climb).',
+    'speed': f'{STAGING}: entry grid and frame speed already include 2*max(host age, HRT age); '
+             'clip target + speed tolerance to the grid upper edge or LAND gate. Inflate the nominal command separately '
+             'by 2*MAX_AGE_US/1e6. V=max(these upper speeds, x1_mc_stress.CRUISE_MAX_SPEED_MPS).',
+    'capture': 'Use the full ACK and mode watchdog windows plus the RTL send-to-first sustained inward-progress truth proxy '
+               'and proof age. LAND uses the windows and age, without RTL reversal. RTL drift during proof age is '
+               'min(V*age, max(inflated entry, inflated command)*age + MPC_ACC_HOR_MAX*age^2/2); remaining excursion V*(T-age).',
+    'cruise': f'{MODEL}: (R_hi + capture excursion)/{MC} LEGACY_PROGRESS_MPS; no braking credit or sustained climb. '
+              'Archived inward velocity projection supports this only on the observed path, not every cell.',
+    'braking': 'Max of pinned mode confirmation duration used as a planning allowance and witness elapsed HRT from last '
+               'sustained progress to first in-pad descent proxy; cruise still pays the entire chord.',
+    'descent_touchdown': f'{MC} _landing_phases (pinned native rates/thresholds and settle), '
+                         f'with {TEMPLATE} 85 s terminal floor and witnessed terminal-to-contact. '
+                         'Power applies the pinned descent and touchdown floors to the full priced windows.',
+    'boundary_overlap': 'Charge each adjacent phase the full proxy bracket max(provider proof age, maximum witness truth '
+                        'cadence) plus two counter MAX_AGE_US allowances for ESC intervals touching its ends. '
+                        'This is a planning proxy pending verified ULog and actual ESC brackets.',
+    'path': 'Ceil each phase length V*rounded phase seconds to cm, then sum; length is diagnostic and not a sweep veto replacement.',
+    'totals': 'Time rounds each widened phase up to a whole second; energy uses the exact integer W*s sum /3600 rounded '
+              'up to 0.001 Wh. Watts: pinned _phase_power = ceil(max(profile*1.5, replay P95*1.1, replay peak)+100 W).',
+    'witness': 'Certified long-57 RTL truth is joined to the single send by receive-monotonic time and durations use HRT. '
+               'Use the longest contiguous inward projection >= legacy 4 m/s, then first local point inside NAV_ACC_RAD '
+               'with descent >= MPC_LAND_SPEED and age-free 3D speed <= LAND_ENTRY_SPEED_MPS. Proxy only; not a new phase proof.',
+    'reserve': 'Time uses absolute boot seconds + quoted native time + 120 s <= 1000 s. The native energy quote '
+               'is informational and needs_measurement_followup. Replay at staged-ready and per-cell deadline '
+               'boot proxies is separate from the 13.3 s arm-relative sensitivity point.',
 }
 
 
@@ -296,18 +556,32 @@ def review_request(scope, rows, sources, evidence_sha):
              '`needs_measurement_followup` for attainment, timing, and phase power.', '',
              f'- Scope SHA-256 `{scope["scope_sha256"]}`', f'- Evidence SHA-256 `{evidence_sha}`', '',
              '| Plan | SHA-256 | Offline result | Rejection reasons |'
-             + (' Package headroom (Wh) | Voltage ceiling headroom (Wh) |' if full_pack else ''),
-             '|---|---|---|---|' + ('---:|---:|' if full_pack else '')]
+             + (' Zero counter (Wh) | Arm+13.3 s (Wh) | Staged ready (Wh) | Deadline (Wh) |' if full_pack else ''),
+             '|---|---|---|---|' + ('---:|---:|---:|---:|' if full_pack else '')]
+    if full_pack:
+        required = rows[0][2]['required_lower_bound_wh']
+        lines[4:4] = [
+            'Unsigned review request for `mc-return-longphase-full` (SITL-only / ASSUMED_SIM).', '',
+            f'The fresh command-frame voltage lower bound `b[0]` minus the process-bound ESC counter upper bound '
+            f'must be strictly greater than **{required:.3f} Wh** (50% of 95.04 Wh plus 19.536 Wh). '
+            'The time gate still uses absolute boot seconds + quoted native time + 120 s <= 1000 s.', '',
+            scope['measurement_energy_gate']['rationale'], '',
+            f'- Counter manifest SHA-256 `{sources["counter manifest"]["sha256"]}` (review pending)',
+        ]
     for plan, _, safety, digest in rows:
-        reasons = [row['reason'] for row in safety['checks'].values() if row['status'] == 'rejected']
-        row = f'| `{plan["cell_id"]}` | `{digest}` | {safety["status"]} | {"; ".join(reasons)} |'
+        reasons = sorted({row['reason'] for row in safety['checks'].values() if row['status'] == 'rejected'})
+        status = safety['status']
+        if status == 'no_static_veto' and safety.get('estimated_staged_screen') == 'fail':
+            status = 'staged_estimate_fail'
+        row = f'| `{plan["cell_id"]}` | `{digest}` | {status} | {"; ".join(reasons)} |'
         if full_pack:
-            row += f' {safety["package_headroom_wh"]:.3f} | {safety["voltage_ceiling_headroom_wh"]:.3f} |'
+            for name in ('zero_counter', 'arm_plus_13_3s', 'stage_ready', 'deadline'):
+                screen = safety['wire_screens'][name]
+                row += f' {screen["headroom_wh"]:+.3f} ({screen["rejection"] or "pass"}) |'
         lines.append(row)
-    battery_basis = ('The full-pack reserve screen uses the pinned 97.68 Wh package budget and zero counter '
-                     'consumption. The voltage producer’s 95.0 Wh maximum wire lower bound is shown separately. '
-                     'Stage depletion and counter consumption reduce the runtime headroom. The RTL cells are '
-                     'blocked at runtime under this voltage model and quote.' if full_pack else
+    battery_basis = ('The full-pack battery screen uses the 95.0 Wh maximum wire lower bound. '
+                     'Each result subtracts the same 67.056 Wh requirement and the named counter debit. The replay estimates '
+                     'are approach proxies. Dispatch requires fresh voltage and ESC evidence.' if full_pack else
                      'The reserve screen uses the modeled stock battery floor and zero counter consumption.')
     lines.extend(['', battery_basis, 'Actual dispatch requires the live PX4 boot clock, same-frame voltage '
                   'and process-bound consumption counter.', '', '## Sources', '', '| Source | Path | SHA-256 |', '|---|---|---|'])
@@ -316,8 +590,9 @@ def review_request(scope, rows, sources, evidence_sha):
     lines.extend(['', '## Numeric provenance', '', '| Field | Derivation |', '|---|---|'])
     lines.extend(f'| `{name}` | {source} |' for name, source in PROVENANCE.items())
     if full_pack:
-        lines.extend(['| `initial_package_wh` | Pinned mission package `budget.energy_wh`, zero consumption |',
-                      '| `package_headroom_wh` | Collector formula at the package ceiling and zero counter use |',
+        lines.extend(f'| `{key}` | {value} |' for key, value in QUOTE_PROVENANCE.items())
+        lines.extend(['| `required_lower_bound_wh` | Signed 50% floor on the 95.04 Wh pack plus 19.536 Wh reserve |',
+                      '| `counter_used_exclusive_limit_wh` | 95.0 Wh wire ceiling minus the requirement |',
                       '| `voltage_lower_bound_ceiling_wh` | 95.04 Wh voltage producer capacity rounded down to wire precision |',
                       '| `voltage_ceiling_headroom_wh` | Collector formula at the maximum voltage-derived lower bound and zero counter use |'])
     field_names = list(PROVENANCE)
@@ -363,7 +638,11 @@ def generate(args):
         ('transit audit', args.transit, None), ('certified witness flight', args.witness_attempt / 'flight/result.json', None),
     )}
     for filename in (*pins.SOURCE_FILES, MC, 'scripts/x1_long57_transit_audit.py',
-                     'scripts/x1_closed_loop_mc.py', 'src/multidetect/autonomy/x1_visible_calibration.py'):
+                     'scripts/x1_closed_loop_mc.py', 'src/multidetect/autonomy/x1_visible_calibration.py',
+                     'src/multidetect/sim_teacher/x1_sitl_electrical_counter.py'):
+        sources[filename] = receipt(pins.ROOT / filename)
+    if full_pack:
+        filename = 'scripts/x1_phase_cell_audit.py'
         sources[filename] = receipt(pins.ROOT / filename)
     sources['plan generator'] = receipt(Path(__file__))
     for filename in ('suite.log', 'truth.jsonl', 'esc.jsonl'):
@@ -401,6 +680,9 @@ def generate(args):
                  power_w=stress._phase_power(pins.AIRFRAME_PATH.read_bytes(),
                      pins.pinned.MC_PHASE_PROFILE_SAFETY_FACTOR, stress.PHASE_REPLAY),
                  witness_radius_m=min(row['ticket']['radius_m'] for row in stats))
+    if full_pack:
+        phase.update(rtl_witness=rtl_witness(old, handoff, direction, scope['parameters']),
+                     rtl_vertical_padding_m=transit_leg['padding_alt_m'], pad_radius_m=scope['pad']['radius_m'])
     boot_origin = max(row['timing']['origin_boot_ms'] for row in stats) / 1000
     fault_seen = max(row['timing']['observed_ms'] for row in stats) / 1000
     evidence = dict(schema='x1.phase-cell-plan-evidence.v1', basis=scope['basis'], scope=scope['scope'],
@@ -426,16 +708,49 @@ def generate(args):
                      '57% same-frame voltage and nonnegative process-bound ESC consumption'),
                     'native phase boundaries, progress, braking, no-climb branch, descent and settle power',
                     'the archived 59% transit supplies tracking evidence and has no reviewed phase power bound'])
+    candidates = [make_plan(scope, cell, tracking_max, speeds, phase, boot_origin, fault_seen)
+                  for cell in scope['cells'] + scope['land_controls']]
+    counter_estimate = None
+    if full_pack:
+        esc_receipt = sources['transit collection esc.jsonl']
+        # Sample the outbound counter at both staged-entry clock quotes, in
+        # addition to the requested short arm-relative reference. One reading
+        # per unique boot timestamp keeps shared cell fixtures deterministic.
+        staging_ready_s = boot_origin + scope['initial_battery']['staging_not_before_ms'] / 1000
+        deadlines = {ceil(fraction(details['stage_deadline_boot_quote_s']) * 1_000_000)
+                     for _, details in candidates}
+        ready_us = ceil(fraction(staging_ready_s) * 1_000_000)
+        for filename in ('x1-sitl-electrical-counter-return-long-57.json',
+                         'x1-sitl-electrical-counter-return-long-57.validation.json'):
+            sources[filename] = receipt(pins.CONFIG / filename)
+        counter_estimate = command_counter_estimates(Path(esc_receipt['path']),
+            {hrt: f'boot_{hrt}us' for hrt in deadlines | {ready_us}}, expected_sha=esc_receipt['sha256'])
+        evidence['command_counter_estimate'] = counter_estimate
+        required = pins.battery_sufficiency_required_wh(scope, package.document['budget'])
+        if required is None:
+            raise ValueError('phase_cell_battery_sufficiency_package_mismatch')
+        evidence['measurement_energy_gate'] = {**scope['measurement_energy_gate'],
+            'nominal_floor_pct': scope['initial_battery']['nominal_floor_pct'],
+            'required_lower_bound_wh': float(required)}
+        evidence['native_quote_provenance'] = QUOTE_PROVENANCE
+        for _, details in candidates:
+            end_us = ceil(fraction(details['stage_deadline_boot_quote_s']) * 1_000_000)
+            details['counter_estimate_readings'] = dict(arm_plus_13_3s='arm_plus_13_3s',
+                                                        stage_ready=f'boot_{ready_us}us', deadline=f'boot_{end_us}us')
+            details['stage_ready_boot_quote_s'] = staging_ready_s
     candidate_rows = []
-    for cell in scope['cells'] + scope['land_controls']:
-        plan, details = make_plan(scope, cell, tracking_max, speeds, phase, boot_origin, fault_seen)
-        safety = static_checks(scope, cell, plan, details, site, survey, package, profile, template)
+    for cell, (plan, details) in zip(scope['cells'] + scope['land_controls'], candidates, strict=True):
+        safety = static_checks(scope, cell, plan, details, site, survey, package, profile, template,
+                               counter_estimate=counter_estimate)
         candidate_rows.append((plan, details, safety))
     evidence['derivations'] = {plan['cell_id']: details for plan, details, _ in candidate_rows}
     evidence_bytes = pins.manifest_bytes(evidence)
     evidence_sha = pins.digest(evidence_bytes)
     rows = []
     files = {'evidence.json': evidence_bytes}
+    if full_pack:
+        files.update({'scope.json': pins.manifest_bytes(scope),
+                      'counter.json': pins.manifest_bytes(pins.generate_counter(scope))})
     for plan, details, safety in candidate_rows:
         plan['evidence_sha256'] = evidence_sha
         data = pins.manifest_bytes(plan)
@@ -474,7 +789,8 @@ def main(argv=None):
             staged.rename(args.output)
     except (OSError, ValueError, KeyError, StopIteration) as exc:
         parser.exit(2, f'{parser.prog}: {exc}\n')
-    print(f'{len(files) - 4} unsigned plans: {args.output.resolve()}')
+    plan_count = sum(name.startswith('plans/') for name in files)
+    print(f'{plan_count} unsigned plans: {args.output.resolve()}')
 
 
 if __name__ == '__main__':

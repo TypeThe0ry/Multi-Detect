@@ -1,6 +1,7 @@
 """Owned SITL transport and one-shot measurement gate. No policy issuance or selector call."""
 
 from dataclasses import asdict, dataclass, replace
+from fractions import Fraction
 from math import atan2, hypot
 from hashlib import sha256
 from types import SimpleNamespace
@@ -15,7 +16,9 @@ from multidetect.sim_teacher.x1_mc_stress import TOUCHDOWN_SETTLE_S
 from multidetect.sim_teacher.streams import MavlinkReader
 from multidetect.sim_teacher.x1_scenario import CollectorScenario, SitlScenarioTransport, wind_baseline
 from multidetect.sim_teacher.x1_visible_provider import SitlVisibleProvider, _mav
-from scripts.x1_phase_cell_scope import FULL_SCENARIO, PREARM_FULL_PCT_MIN, PROFILES, finite
+from scripts.x1_phase_cell_scope import (
+    FULL_SCENARIO, PREARM_FULL_PCT_MIN, PROFILES, battery_sufficiency_required_wh, finite,
+)
 PREARM_STATIONARY_MPS = 0.01  # Existing touchdown certificate stationary-spawn predicate.
 
 OFFBOARD = (6, 0)
@@ -71,11 +74,17 @@ def stage_rejection(frame, stage, cell, target, *, floor, pad_radius):
     return None
 
 
-def reserve_rejection(*, elapsed_s, battery_lower_wh, counter_used_wh, stage, budget):
+def reserve_rejection(*, elapsed_s, battery_lower_wh, counter_used_wh, stage, budget, scope=None):
     if not all(finite(v) and v >= 0 for v in (elapsed_s, battery_lower_wh, counter_used_wh)):
         return 'reserve_inputs_unverified'
     if elapsed_s + stage['native_time_upper_s'] + budget['reserve_time_s'] > budget['time_s']:
         return 'time_reserve'
+    if scope is not None and scope.get('scenario_id') == FULL_SCENARIO:
+        required = battery_sufficiency_required_wh(scope, budget)
+        if required is None:
+            return 'reserve_inputs_unverified'
+        remaining = Fraction(str(battery_lower_wh)) - Fraction(str(counter_used_wh))
+        return 'energy_reserve' if remaining <= required else None
     remaining = min(budget['energy_wh'], battery_lower_wh) - counter_used_wh
     if stage['native_energy_upper_wh'] + budget['reserve_energy_wh'] > remaining:
         return 'energy_reserve'
@@ -282,7 +291,8 @@ class PhaseCellScenario(CollectorScenario):
             boot_ms = self.clock()
             elapsed_s = boot_ms / 1000 if type(boot_ms) is int and boot_ms >= self.dispatch_origin_ms else None
             reason = reason or reserve_rejection(elapsed_s=elapsed_s, battery_lower_wh=battery.b[0],
-                counter_used_wh=reading.used_wh_upper, stage=self.stage, budget=self.package.document['budget'])
+                counter_used_wh=reading.used_wh_upper, stage=self.stage, budget=self.package.document['budget'],
+                scope=self.scope)
             if time.monotonic_ns() - now > MAX_AGE_US * 1000:
                 reason = reason or 'entry_proof_stale_at_dispatch'
             self.mark('phase_cell_precommand_reserve', frame_id=stamp.frame_id, frame=asdict(frame),
@@ -489,7 +499,7 @@ class PhaseCellScenario(CollectorScenario):
         elapsed_s = boot_ms / 1000 if type(boot_ms) is int and boot_ms >= origin else None
         if battery is not None:
             reason = reason or reserve_rejection(elapsed_s=elapsed_s, battery_lower_wh=battery.b[0],
-                counter_used_wh=reading.used_wh_upper, stage=self.stage, budget=budget)
+                counter_used_wh=reading.used_wh_upper, stage=self.stage, budget=budget, scope=self.scope)
         request = render_x1_request(task='Measure the reviewed Iowa SITL phase cell.',
             base_request={'request_id': str(now)}, wire=VisibleTicketFacts(
                 b=battery.b if battery else None, q=(budget['reserve_energy_wh'], budget['reserve_time_s'])))
