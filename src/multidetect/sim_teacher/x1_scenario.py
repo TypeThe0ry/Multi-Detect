@@ -1341,7 +1341,7 @@ class CollectorScenario:
                     self.tick(index, gimbal, step_boundary=True, retask_gimbal_ready=retask_gimbal_ready,
                               _boundary_waits=_boundary_waits - 1)
 
-    def attach_goal(self, decider=None):
+    def attach_goal(self, decider=None, *, config=None, replan=None):
         """Opt in: observe the flight through GoalHost; done only after landing is confirmed.
 
         The X1 decision executor still owns every route write.  The goal layer
@@ -1349,7 +1349,7 @@ class CollectorScenario:
         ``goal_complete`` once PX4 reports the native landing.
         """
         from multidetect.autonomy.goal_driver import GoalHost
-        from multidetect.autonomy.goal_session import GoalDecision, GoalMove, GoalSession
+        from multidetect.autonomy.goal_session import GoalConfig, GoalDecision, GoalMove, GoalSession
         from multidetect.autonomy.x1_goal_port import X1GoalPort
 
         self._goal_state = {}
@@ -1358,8 +1358,11 @@ class CollectorScenario:
                           start_native_return=lambda reason: self.record(
                               {"message_type": "goal_return_requested", "reason": reason,
                                "receive_monotonic_ns": time.monotonic_ns()}))
-        session = GoalSession(decider or (lambda obs, sess: GoalDecision(GoalMove.RETURN, "plan finished")))
-        self.goal = {"host": GoalHost(port, session, classify=port.classify), "port": port,
+        session_args = (GoalConfig(**config),) if config else ()
+        session = GoalSession(decider or (lambda obs, sess: GoalDecision(GoalMove.RETURN, "plan finished")),
+                              *session_args)
+        self.goal = {"host": GoalHost(port, session, replan, classify=port.classify), "port": port,
+                     "wait_until": None,
                      "session": session, "started": started, "summary_written": False,
                      "fallback": None}
 
@@ -1397,6 +1400,20 @@ class CollectorScenario:
                 row["error"] = f"{type(exc).__name__}: {exc}"[:200]
         self.record(row)
 
+    def _goal_active_blocker(self):
+        """A blocker only from a fault window that PX4/the tracker has actually shown, while it lasts."""
+        timeline = self.worker.timeline
+        clock = getattr(self, "clock", None)
+        boot_ms = clock() if clock is not None else None
+        if timeline is None or boot_ms is None:
+            return None
+        kinds = {"wind_step": ("weather", "wind_step_observed"), "target_lost": ("occluded", "target_lost_observed")}
+        for index in sorted(self.processed_events):
+            fault = self.faults[index]
+            if fault.kind in kinds and boot_ms - timeline.origin < fault.end_ms:
+                return kinds[fault.kind]
+        return None
+
     def _goal_step(self, frame):
         goal = self.goal
         if goal is None or goal["summary_written"]:
@@ -1408,16 +1425,27 @@ class CollectorScenario:
         landed = returning and native.landed() is not None
         # A battery drop observed from PX4 telemetry is a real low-energy event, whatever X1 decides.
         low_event = any(self.faults[i].kind == "battery_drop" for i in self.processed_events)
+        active = self._goal_active_blocker()
         self._goal_state.update({
             "remaining_energy_wh": frame.remaining_energy_wh,
             "time_margin_s": None, "route_done": self.native_active,
             "landed": landed,
-            "blocker": Blocker.LOW_ENERGY.value if returning or low_event else "none",
-            "blocker_detail": f"native_{native.action}" if returning else ("battery_drop_observed" if low_event else ""),
+            "blocker": (Blocker.LOW_ENERGY.value if returning or low_event
+                        else active[0] if active else "none"),
+            "blocker_detail": (f"native_{native.action}" if returning else
+                               "battery_drop_observed" if low_event else active[1] if active else ""),
         })
+        now = time.monotonic()
+        if (goal["wait_until"] is not None and now < goal["wait_until"] and not returning and not low_event
+                and goal["session"].phase.value == "waiting"):
+            return  # an honoured WAIT: no new decision until wait_s has elapsed
+        goal["wait_until"] = None
         goal["port"].refresh()
         decision = goal["host"].step(landed=landed)
-        now = time.monotonic()
+        if decision.move.value == "wait" and goal["session"].phase.value == "waiting":
+            goal["wait_until"] = now + float(decision.params.get("wait_s", 0))
+            self.record({"message_type": "goal_wait", "wait_s": decision.params.get("wait_s"),
+                         "blocker": self._goal_state["blocker"], "receive_monotonic_ns": time.monotonic_ns()})
         if goal["port"].returns:
             goal.setdefault("return_t", now)
             if not landed:
