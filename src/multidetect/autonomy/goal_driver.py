@@ -77,6 +77,7 @@ class GoalHost:
         self.session = session
         self.replan = replan
         self.classify = classify or (lambda sup: (Blocker.NONE, ""))
+        self.last_obs: GoalObservation | None = None
         supervisor.goal_mode = True
 
     def step(self, *, landed: bool, goal_satisfied: bool = False) -> GoalDecision:
@@ -85,6 +86,7 @@ class GoalHost:
         landed_home = bool(landed) and self.session.phase is GoalPhase.RETURNING
         obs = observe(sup, blocker=blocker, detail=detail,
                       goal_satisfied=goal_satisfied, landed_home=landed_home)
+        self.last_obs = obs
         decision = apply(self.session, sup, obs, self.replan)
         record = getattr(sup, "_record", None)
         if callable(record):  # downlink to the ground station (Polaris goal panel)

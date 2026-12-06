@@ -1,3 +1,4 @@
+import pytest
 from multidetect.autonomy.goal_driver import GoalHost
 from multidetect.autonomy.goal_session import (
     Blocker, GoalDecision, GoalMove, GoalPhase, GoalSession,
@@ -62,7 +63,7 @@ def test_collector_scenario_goal_completes_only_after_landing():
         l = None
 
     sc._goal_step(frame)  # route still flying
-    assert not rows
+    assert not [r for r in rows if r["message_type"] != "goal_obs"]
     sc.native = Native()
     sc.route_gate.claim("native_return")
     sc._goal_step(frame)  # returning, not landed
@@ -149,7 +150,7 @@ def test_goal_backstop_off_without_goal_mode_or_low_energy_event(monkeypatch):
     sc, rows, t, frame = _goal_scenario(monkeypatch, battery_event=False)
     t[0] = 60.0
     sc._goal_step(frame)
-    assert sc.native.rtls == 0 and not rows
+    assert sc.native.rtls == 0 and not [r for r in rows if r["message_type"] != "goal_obs"]
     from multidetect.sim_teacher.x1_scenario import CollectorScenario
     plain = CollectorScenario((), clearance=None)
     plain._goal_step(frame)  # goal is None: no-op
@@ -165,3 +166,21 @@ def test_goal_summary_reports_touchdown_certification_beside_goal_complete():
     assert merge(rows, {"state": "failed"})["touchdown_certified"] == "false"
     assert merge(rows, None)["status"] == "goal_complete"
     assert merge([{"message_type": "x"}], {"state": "certified"}) is None
+
+
+def test_goal_obs_rows_carry_margin_from_recovery_rows_and_none_without(monkeypatch):
+    from types import SimpleNamespace
+
+    sc, rows, t, frame = _goal_scenario(monkeypatch, battery_event=False)
+    frame = SimpleNamespace(remaining_energy_wh=60.0, remaining_time_s=500.0)
+    sc._goal_step(frame)  # no recovery rows yet: margins are None, not invented
+    first = [r for r in rows if r["message_type"] == "goal_obs"][0]
+    assert first["energy_margin_wh"] is None and first["time_margin_s"] is None
+    assert first["remaining_energy_wh"] == 60.0
+    sc.decision.last_recovery = {"q": [19.6, 120], "r": [1, 20.0, 30.0, 100.0, 150.0, 5]}
+    t[0] = 5.0
+    sc._goal_step(frame)
+    obs = [r for r in rows if r["message_type"] == "goal_obs"][-1]
+    assert obs["energy_margin_wh"] == pytest.approx(60.0 - 30.0 - 19.6)
+    assert obs["time_margin_s"] == pytest.approx(500.0 - 150.0 - 120)
+    assert obs["return_energy_wh"] == 30.0 and obs["reserve_energy_wh"] == 19.6

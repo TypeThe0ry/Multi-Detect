@@ -1366,6 +1366,14 @@ class CollectorScenario:
                      "session": session, "started": started, "summary_written": False,
                      "fallback": None}
 
+    def _goal_executor_verdict(self):
+        admitted = getattr(self.decision, "last_admission", None)
+        if admitted is None:
+            return None
+        admission = admitted[0]
+        return {"status": getattr(admission, "status", None), "action": getattr(admission, "action", None),
+                "reason": getattr(admission, "reason", None)}
+
     def _goal_native_return(self, goal, now):
         """Backstop: GoalSession chose RETURN but the X1 executor dispatched no return.
 
@@ -1426,9 +1434,21 @@ class CollectorScenario:
         # A battery drop observed from PX4 telemetry is a real low-energy event, whatever X1 decides.
         low_event = any(self.faults[i].kind == "battery_drop" for i in self.processed_events)
         active = self._goal_active_blocker()
+        # Margins use only numbers the executor itself uses: its frame energy/time, and the reserves q and the
+        # return demand r that were put in front of the model.  Before the first decision request there is no
+        # recovery row, so those fields stay None; nothing is substituted.
+        recovery = getattr(self.decision, "last_recovery", None) or {}
+        q, r_row = recovery.get("q"), recovery.get("r")
+        reserve_wh = q[0] if q else None
+        return_wh = r_row[2] if r_row else None
+        remaining_t = getattr(frame, "remaining_time_s", None)
+        time_margin = None
+        if q and r_row and r_row[4] is not None and remaining_t is not None:
+            time_margin = remaining_t - r_row[4] - q[1]
         self._goal_state.update({
             "remaining_energy_wh": frame.remaining_energy_wh,
-            "time_margin_s": None, "route_done": self.native_active,
+            "return_energy_wh": return_wh, "reserve_energy_wh": reserve_wh,
+            "time_margin_s": time_margin, "route_done": self.native_active,
             "landed": landed,
             "blocker": (Blocker.LOW_ENERGY.value if returning or low_event
                         else active[0] if active else "none"),
@@ -1442,6 +1462,19 @@ class CollectorScenario:
         goal["wait_until"] = None
         goal["port"].refresh()
         decision = goal["host"].step(landed=landed)
+        obs = goal["host"].last_obs
+        if obs is not None and (now - goal.get("obs_t", -1e9) >= 1.0 or decision.move.value != goal.get("obs_move")):
+            goal["obs_t"], goal["obs_move"] = now, decision.move.value
+            self.record({"message_type": "goal_obs", "boot_ms": self.clock() if getattr(self, "clock", None) else None,
+                         "plan_finished": obs.plan_finished, "blocker": obs.blocker.value,
+                         "energy_margin_wh": obs.energy_margin_wh, "time_margin_s": obs.time_margin_s,
+                         "remaining_energy_wh": self._goal_state.get("remaining_energy_wh"),
+                         "return_energy_wh": self._goal_state.get("return_energy_wh"),
+                         "reserve_energy_wh": self._goal_state.get("reserve_energy_wh"),
+                         "waits": goal["session"].waits, "degrades": goal["session"].degrades,
+                         "move": decision.move.value, "reason": decision.reason,
+                         "executor_reject": self._goal_executor_verdict(),
+                         "receive_monotonic_ns": time.monotonic_ns()})
         if decision.move.value == "wait" and goal["session"].phase.value == "waiting":
             goal["wait_until"] = now + float(decision.params.get("wait_s", 0))
             self.record({"message_type": "goal_wait", "wait_s": decision.params.get("wait_s"),
