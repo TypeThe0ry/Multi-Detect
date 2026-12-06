@@ -1,0 +1,310 @@
+"""CPU contracts for the isolated phase-cell collector and exact archive replay."""
+
+from dataclasses import asdict, replace
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from multidetect.autonomy.serialization import canonical_sha256
+from multidetect.autonomy.x1_request_wire import VisibleTicketFacts, render_x1_request
+from scripts import x1_longphase_audit, x1_phase_cell_audit as audit, x1_phase_cell_collect as collect
+from scripts import x1_phase_cell_scope as scope_api
+from scripts.x1_phase_cell_scenario import PhaseAbort, PhaseCellScenario, StageFrame, reserve_rejection, stage_rejection
+
+
+def write_json(path, doc):
+    path.write_bytes(scope_api.manifest_bytes(doc))
+    return path
+
+
+def write_rows(path, rows):
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+
+def put_plan(inputs, scope, *, code='rtl-r1-h1-v1'):
+    evidence = inputs / 'plan-evidence'
+    evidence.write_text('synthetic unit-test evidence\n')
+    target = dict(radius_m=65, height_m=84, entry_speed_mps=1)
+    stage = dict(radius_tolerance_m=2, height_tolerance_m=1, speed_tolerance_mps=0.25,
+                 cross_track_m=5, start_along_m=60, loiter_along_m=64, limit_along_m=70,
+                 command_speed_mps=1, stage_deadline_s=90, native_time_upper_s=100, native_energy_upper_wh=30)
+    plan = dict(schema='x1.phase-cell-plan.v1', scenario_id=scope_api.SCENARIO, scope_sha256=scope['scope_sha256'],
+                cell_id=code, target=target, staging=stage, evidence_sha256=scope_api.digest(evidence.read_bytes()))
+    path = write_json(inputs / 'plan.json', plan)
+    review = write_json(inputs / 'plan-review.json', dict(schema='x1.phase-cell-plan-review.v1', basis='ASSUMED_SIM',
+                        scope='SITL-only', decision='approved', scope_sha256=scope['scope_sha256'],
+                        plan_sha256=scope_api.digest(path.read_bytes())))
+    return scope_api.check_plan(scope, path, review, evidence)
+
+
+def test_exact_scope_and_counter_legacy_pins():
+    scope = scope_api.checked_scope()
+    assert scope['scope_sha256'] == canonical_sha256({k: v for k, v in scope.items() if k != 'scope_sha256'})
+    assert [row['cell_id'] for row in scope['cells']] == [
+        f'rtl-r{r}-h{h}-v{v}' for r in (1, 2, 3) for h in (1, 2) for v in (1, 2, 3)
+    ]
+    assert len(scope['land_controls']) == 6 and {row['action'] for row in scope['land_controls']} == {'land-now'}
+    kwargs = dict(mode='sim', world=scope_api.pinned.WORLD, image=scope_api.pinned.IMAGE,
+                  profile_path=scope_api.AIRFRAME_PATH)
+    for profile, pins in scope_api.pinned.MC_BATTERY_SCOPES.items():
+        template = (scope_api.ROOT / pins.template).read_bytes()
+        assert scope_api.digest(template) == pins.template_sha256, profile
+    pinned = scope_api.pinned
+    for variant in (None, *pinned.RETASK_EVENT_VARIANTS):
+        pins = pinned.retask_event_pins(variant)
+        assert scope_api.digest((scope_api.ROOT / pins.bounds).read_bytes()) == pins.template_sha256
+    shadow = scope_api.check_counter(scope_api.COUNTER_PATH, scope)
+    assert shadow.review_sha256 is None and shadow.scope_sha256 == scope['scope_sha256']
+    assert shadow.template_sha256 == scope_api.digest(scope_api.SCOPE_PATH.read_bytes())
+
+
+def test_phase_cell_cli_requires_both_opt_ins(tmp_path, monkeypatch, capsys):
+    assert collect.main(['--list-cells']) == 0
+    assert len(json.loads(capsys.readouterr().out)['cells']) == 18
+    complete = ['--cell-id', 'rtl-r1-h1-v1', '--slot', '0']
+    for arg in ['plan', 'review', 'evidence', 'output', 'world-root', 'site-bounds']:
+        complete += ['--' + arg, str(tmp_path / arg)]
+    monkeypatch.setattr(collect, '_launch', lambda *_: pytest.fail('invalid CLI would reach SITL'))
+    for extra in [[], ['--enable-sitl-phase-cell'], ['--scenario-id', scope_api.SCENARIO],
+                  ['--enable-sitl-phase-cell', '--scenario-id', 'mc-battery-drop-return-long-57']]:
+        with pytest.raises(SystemExit) as error:
+            collect.main([*complete, *extra])
+        assert error.value.code == 2
+    with pytest.raises(ValueError, match='explicit_scenario_opt_in'):
+        PhaseCellScenario(scenario_id=scope_api.SCENARIO, opt_in=False, scope=scope_api.checked_scope(),
+                          plan=None, cell=None, provider=None, site=None, package=None, faults=())
+
+
+GOOD_FRAME = StageFrame(65, 84, 65, 0, 0.9, 1, (4, 3), True, True, True, 57)
+
+
+@pytest.mark.parametrize('change,reason', [
+    ({}, None), ({'speed_upper_mps': 0.2}, 'loiter_transition_removed_target_speed'),
+    ({'along_velocity_mps': -1}, 'loiter_transition_removed_target_speed'),
+    ({'mode': (6, 0)}, 'airborne_mc_or_auto_loiter_unconfirmed'),
+    ({'control_ok': False}, 'airborne_mc_or_auto_loiter_unconfirmed'),
+    ({'cross_m': 6}, 'route_fence'), ({'corridor_ok': False}, 'route_fence'),
+    ({'geofence_ok': False}, 'geofence'), ({'battery_pct': 56}, 'battery_floor'),
+    ({'radius_m': 69}, 'radius_m_miss'), ({'height_m': 87}, 'height_m_miss'),
+])
+def test_post_loiter_gate(tmp_path, change, reason):
+    scope = scope_api.checked_scope()
+    plan, cell = put_plan(tmp_path, scope)
+    assert stage_rejection(replace(GOOD_FRAME, **change), plan['staging'], cell, plan['target'],
+                           floor=57, pad_radius=scope['pad']['radius_m']) == reason
+
+
+def test_reserves_are_independent_and_shadow_only_debits(tmp_path):
+    plan, _ = put_plan(tmp_path, scope_api.checked_scope())
+    budget = dict(time_s=1000, reserve_time_s=120, energy_wh=97.68, reserve_energy_wh=19.536)
+    kwargs = dict(stage=plan['staging'], budget=budget, elapsed_s=780, counter_used_wh=1, battery_lower_wh=51)
+    assert reserve_rejection(**kwargs) is None
+    assert reserve_rejection(**{**kwargs, 'elapsed_s': 781}) == 'time_reserve'
+    assert reserve_rejection(**{**kwargs, 'counter_used_wh': 2}) == 'energy_reserve'
+    assert reserve_rejection(**{**kwargs, 'counter_used_wh': -5}) == 'reserve_inputs_unverified'
+
+
+@pytest.mark.parametrize(('mode', 'age_ns', 'expected'), [
+    ((4, 3), 1, None), ((6, 0), 1, 'entry_mode_or_fault_generation_changed'),
+    ((4, 3), 501_000_000, 'entry_proof_stale_at_dispatch'),
+])
+def test_one_shot_transport_gate(tmp_path, mode, age_ns, expected):
+    driver = object.__new__(PhaseCellScenario)
+    sent, rows = [], []
+    driver.route_gate = SimpleNamespace(owner='native', claim=lambda _: None)
+    driver.dispatched = False
+    driver.dispatch_frame_ns = 1_000_000_000
+    driver.scope = scope_api.checked_scope()
+    driver.plan, driver.cell = put_plan(tmp_path, driver.scope)
+    driver.stage = driver.plan['staging']
+    driver.provider = SimpleNamespace(parameters=SimpleNamespace(generation=1))
+    driver.read_frame = lambda **_: (replace(GOOD_FRAME, mode=mode), None, driver.dispatch_frame_ns + age_ns, None, None)
+    driver.record = rows.append
+    driver.connection = SimpleNamespace(mav=SimpleNamespace(command_long_send=lambda *args: sent.append(args)))
+    command = (1, 1, 20, 0, *([0] * 7))
+    if expected:
+        with pytest.raises(PhaseAbort, match=expected):
+            driver.send_native(*command)
+        assert rows[0]['reason'] == expected and sent == []
+    else:
+        driver.send_native(*command)
+        with pytest.raises(PhaseAbort, match='route_ownership_unavailable'):
+            driver.send_native(*command)
+        assert sent == [command]
+
+
+def synthetic_attempt(root):
+    scope = scope_api.checked_scope()
+    inputs = root / 'inputs'
+    inputs.mkdir()
+    episode = root / 'flight/episodes/episode-0000-cpu'
+    episode.mkdir(parents=True)
+    plan, cell = put_plan(inputs, scope)
+    (inputs / 'scope.json').write_bytes(scope_api.SCOPE_PATH.read_bytes())
+    (inputs / 'counter.json').write_bytes(scope_api.COUNTER_PATH.read_bytes())
+    # Use the real pinned bytes for inputs, never have the verifier skip a pin.
+    world = Path(os.environ['MULTIDETECT_RTF_WORLD_ROOT']) / (scope['world'] + '.sdf')
+    base = scope_api.ROOT
+    config = base / 'configs/scenarios/realworld/delta_tailsitter_gimbal_cam'
+    stem = config / scope['world']
+    from scripts.collect_sim_teacher_episodes import _scenario_channels
+    from scripts.realworld.long_range_flight import sidecar_path
+
+    scenario = stem.with_suffix('.scenario.json')
+    runtime, truth_channel = _scenario_channels(scenario)
+    legacy = scope_api.LEGACY
+    for name, path in {'scenario.json': scenario, 'runtime.json': runtime, 'truth.json': truth_channel,
+                       'site.json': sidecar_path(scenario), 'world.sdf': world,
+                       'dem.json': base / 'simulation/terrain' / (scope['world'] + '.dem.json'),
+                       'package.json': base / legacy.package, 'schedule.json': base / legacy.schedule,
+                       'long57-template.json': base / legacy.template, 'airframe.json': scope_api.AIRFRAME_PATH}.items():
+        (inputs / name).write_bytes(path.read_bytes())
+    survey = write_json(inputs / 'iowa.site-bounds.json', {'dem_sha256': scope['dem_sha256']})
+    write_json(inputs / 'iowa.provenance.json', dict(world_sha256=scope['world_sha256'], dem_sha256=scope['dem_sha256'],
+                                                    bounds_sha256=scope_api.digest(survey.read_bytes())))
+    write_json(inputs / 'source.json', dict(revision='1' * 40, files=dict.fromkeys(scope_api.SOURCE_FILES, '2' * 64)))
+    epoch, parameter = 'synthetic-container/123:456', 'a' * 64
+    boot = scope_api.digest(epoch.encode())
+    offset = 100_000_000
+    contact_us, settle_us = 52_000_000, 57_000_000
+    hrt_frame = 45_020_000
+    frame_id = str((hrt_frame + offset) * 1000)
+    send_ns = int(frame_id) + 1_000_000
+    hrt_pre, arm = 100_000, 3_000_000
+    rows, raw_truth = [], []
+
+    def event(kind, **data):
+        rows.append(dict(message_type=kind, **data))
+
+    for i, hrt in enumerate(range(hrt_pre, settle_us + 1, 50_000), 1):
+        ground = hrt < arm or hrt >= contact_us
+        pose = dict(ref_alt=318.23, ref_lat=42.0, ref_lon=-93.0, x=0.0, y=0.0,
+                    z=0.0 if ground else -0.31, vx=0.0, vy=0.0, vz=0.0,
+                    xy_reset_counter=0, z_reset_counter=0, vxy_reset_counter=0, vz_reset_counter=0)
+        raw_truth.append(dict(received_us=hrt + offset, notification=i, row=dict(timestamp=hrt, **pose)))
+        event('scenario_visible_truth_sample', basis='ASSUMED_SIM', hrt_us=hrt, received_us=hrt + offset,
+              process_boot_sha256=boot, **pose)
+        event('EXTENDED_SYS_STATE', _source_system=1, _source_component=1, landed_state=1 if ground else 2,
+              vtol_state=3, receive_monotonic_ns=(hrt + offset) * 1000)
+    write_rows(root / 'truth.jsonl', raw_truth)
+    bursts, before = [], None
+    for hrt in [hrt_pre, arm, *range(arm + 20_000, settle_us + 1, 20_000)]:
+        status = [hrt, 1, 0] if hrt == hrt_pre else [hrt, 2, arm]
+        bursts.append(dict(process_boot_sha256=boot, end_us=offset + hrt, vehicle_before=before,
+                           vehicle_after=status, samples=[] if hrt <= arm else [[hrt, [550] * 4]]))
+        before = status
+    write_rows(root / 'esc.jsonl', bursts)
+    from multidetect.sim_teacher.x1_sitl_electrical_counter import ElectricalCounter, EscSample
+    counter = ElectricalCounter()
+    for burst in bursts:
+        counter.update(epoch, burst['vehicle_after'], [EscSample(t, tuple(s)) for t, s in burst['samples']], burst['end_us'])
+        if burst['vehicle_after'][0] == hrt_frame:
+            break
+    reading = counter.reading(hrt_frame, hrt_frame + offset)
+    assert reading is not None
+    event('phase_cell_prearm', parameters=scope['parameters'], peer=[1, 1], scope_sha256=scope['scope_sha256'],
+          px4_revision=scope['px4_commit'], boot_sha256=boot, truth_hrt_us=hrt_pre,
+          receive_monotonic_ns=(hrt_pre + offset + 10_000) * 1000)
+    event('scenario_injected', scheduled_offset_ms=40000, observed_boot_ms=41000, origin_boot_ms=1000,
+          applied={'floor_pct': 57, 'drain_s': 1})
+    event('phase_cell_fault_observed', generation=1, battery_pct=57, parameter_sha256=parameter)
+    event('phase_cell_stage_mode_confirmed', mode=[4, 3], heartbeat_ns=int(frame_id) - 1)
+    event('phase_cell_decision', frame=asdict(GOOD_FRAME), frame_id=frame_id, cell_id=plan['cell_id'],
+          allowed=True, reason=None, action='return', origin_boot_ms=1000, elapsed_s=hrt_frame / 1e6,
+          battery_lower_wh=55, counter_used_wh=reading.used_wh_upper)
+    request = render_x1_request(task='CPU synthetic', base_request={'request_id': frame_id},
+                               wire=VisibleTicketFacts(b=(55, 56), q=(19.536, 120)))
+    event('phase_cell_wire_v2', frame_id=frame_id, request=dict(request.request), gaps={'l': ['measurement_only']})
+    event('collector_route_superseded', owner='native', phase='phase_cell', receive_monotonic_ns=int(frame_id) + 1)
+    event('scenario_native_command', sent_monotonic_ns=send_ns, ack_result=0, mode_before=[4, 3],
+          action='return', command=20, params=[0] * 7, expected_mode=[4, 5], ack_monotonic_ns=send_ns + 1)
+    event('scenario_native_handoff', status='confirmed', action='return', command=20, expected_mode=[4, 5],
+          sent_monotonic_ns=send_ns, ack_monotonic_ns=send_ns + 1, receive_monotonic_ns=send_ns + 2)
+    event('phase_cell_settle', start_boot_ms=contact_us // 1000, end_boot_ms=settle_us // 1000,
+          start_ns=(offset + contact_us) * 1000, end_ns=(offset + settle_us) * 1000)
+    prearm_counter = scope_api.check_counter(scope_api.COUNTER_PATH, scope)
+    event('scenario_sitl_electrical_counter', status='bound', basis='ASSUMED_SIM', scope='SITL-only', applies=False,
+          frame_id=frame_id, bounds_sha256=prearm_counter.sha256, review_sha256=None, generation=1,
+          parameter_sha256=parameter, frame_received_us=hrt_frame + offset, frame_hrt_us=hrt_frame,
+          raw_voltage_v=15.4, raw_voltage_source_us=hrt_frame, counter=asdict(reading))
+    write_rows(episode / 'mavlink.jsonl', rows)
+    landing = dict(status='landed', method='native_return', landed_state=1, vtol_state=3)
+    return scope, cell, landing
+
+
+def test_synthetic_collection_round_trips_to_cli(tmp_path, capsys):
+    scope, cell, landing = synthetic_attempt(tmp_path)
+    _, result = collect.finalize(tmp_path, scope, cell, landing, None)
+    assert result['status'] == 'collected', result['reason']
+    assert result['contact']['state'] == 'certified'
+    x1_longphase_audit.main([str(tmp_path), '--phase-cell'])
+    out, = json.loads(capsys.readouterr().out)['attempts']
+    assert out['energy']['state'] == 'covered', out['energy']
+    assert out['coverage'] == 'unknown' and out['reason'] == 'counter_review_pending'
+    assert 'rtl_phases' not in out['energy']
+    with (tmp_path / 'truth.jsonl').open('a') as stream:
+        stream.write('{}\n')
+    with pytest.raises(ValueError, match='artifact_binding_mismatch:truth.jsonl'):
+        audit.audit_attempt(tmp_path)
+
+
+def test_reviewed_hrt_brackets_require_real_archived_ulog_endpoints(tmp_path, capsys):
+    import struct
+    from scripts.analyze_px4_ulog import HEADER_SIZE, MAGIC
+
+    scope, cell, landing = synthetic_attempt(tmp_path)
+    boundaries = {'cruise': [46_000_000, 46_020_000], 'braking': [48_000_000, 48_020_000],
+                  'terminal': [50_000_000, 50_020_000]}
+
+    def record(kind, payload):
+        return struct.pack('<Hc', len(payload), kind) + payload
+
+    raw = bytearray(MAGIC.ljust(HEADER_SIZE, b'\x00'))
+    for index, topic in enumerate(sorted(audit.ULOG_TOPICS)):
+        raw.extend(record(b'F', f'{topic}:uint64_t timestamp;'.encode()))
+        raw.extend(record(b'A', struct.pack('<BH', 0, index) + topic.encode()))
+        for timestamp in (t for edge in boundaries.values() for t in edge):
+            raw.extend(record(b'D', struct.pack('<HQ', index, timestamp)))
+    ulog = tmp_path / 'flight/episodes/episode-0000-cpu/flight.ulg'
+    ulog.write_bytes(raw)
+    _, result = collect.finalize(tmp_path, scope, cell, landing, None)
+    assert result['status'] == 'collected', result['reason']
+    observations = write_json(tmp_path / 'observations.json', boundaries)
+    x1_longphase_audit.main([str(tmp_path), '--phase-cell', '--ulog', str(ulog),
+                            '--record-phase-observations', str(observations)])
+    out, = json.loads(capsys.readouterr().out)['attempts']
+    assert (tmp_path / 'phase-windows.json').is_file()
+    assert out['energy']['rtl_phases']['state'] == 'observed_path_only'
+    assert out['coverage'] == 'unknown' and out['reason'] == 'counter_review_pending'
+    windows_path = tmp_path / 'phase-windows.json'
+    windows = json.loads(windows_path.read_bytes())
+    windows['boundaries_hrt_us']['cruise'][0] += 1
+    write_json(windows_path, windows)
+    with pytest.raises(ValueError, match='annotation_needs_ulog_hrt_bracket:cruise'):
+        audit.audit_attempt(tmp_path, phase_windows=windows_path, ulog=ulog)
+
+
+def test_offline_prepare_binds_owned_cpu_iowa_configuration(tmp_path, monkeypatch):
+    from scripts import run_x1_autonomy_demo as demo
+
+    scope = scope_api.checked_scope()
+    monkeypatch.setattr(demo, '_verified_site_bounds', lambda *_: {
+        'dem_sha256': scope['dem_sha256'], 'obstacle_coverage': [-1200, 1200, -1200, 1200, 200, 500],
+        'obstacles': [],
+    })
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    plan, cell = put_plan(inputs, scope)
+    bounds = write_json(inputs / 'iowa.site-bounds.json', {})
+    receipt = write_json(inputs / 'iowa.provenance.json', {})
+    args = SimpleNamespace(slot=7, scenario_id=scope_api.SCENARIO, enable_sitl_phase_cell=True)
+    counter = scope_api.check_counter(scope_api.COUNTER_PATH, scope)
+    cfg, mission, policy, scenario = collect._prepare_live(args, tmp_path, scope, plan, cell, counter, bounds, receipt)
+    assert cfg.attach_container is None and cfg.gpu_render is False and cfg.steps_per_episode == 0
+    assert (cfg.image, cfg.px4_profile, cfg.seed, cfg.takeoff_altitude_m) == (scope['image_id'], 'pinned', 91000, 84)
+    assert cfg.keep_px4_ulog and not cfg.compress_mavlink
+    assert mission['targets'] == [] and policy.vtol_hover_mission
+    assert scenario.faults[0].at_ms == scope['inherited_physical_inputs']['at_ms']

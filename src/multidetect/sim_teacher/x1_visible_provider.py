@@ -442,6 +442,16 @@ class SitlVisibleProvider:
             or sha256(template_bytes).hexdigest() != capability.template_sha256
         ):
             raise ValueError("electrical counters require the issued 57% return scope")
+        self._init_readbacks(capability, template_bytes, profile_bytes, terrain=terrain, revision=revision,
+                             home=home, pad=pad, mc_bounds_readback=mc_bounds_readback, truth_seed=truth_seed,
+                             truth_diagnostics=truth_diagnostics, propulsion_sample=propulsion_sample,
+                             propulsion_dynamics_sha256=propulsion_dynamics_sha256,
+                             electrical_bounds=electrical_bounds)
+
+    def _init_readbacks(self, capability, template_bytes, profile_bytes, *, terrain, revision, home, pad,
+                        mc_bounds_readback=None, truth_seed=None, truth_diagnostics=False,
+                        propulsion_sample=None, propulsion_dynamics_sha256=None, electrical_bounds=None):
+        self._trace_process_binding = capability.profile_id == MC_LONG_RETURN_PROFILE
         self.electrical_bounds = electrical_bounds
         self._electrical = ElectricalCounter() if electrical_bounds is not None else None
         self._electrical_thread = self._electrical_record = None
@@ -564,7 +574,7 @@ class SitlVisibleProvider:
                 else:
                     self._electrical_thread = Thread(
                         target=self._poll_electrical, args=(docker, identity.boot.split("/", 1)[0]),
-                        kwargs={"record_binding": self.cap.profile_id == MC_LONG_RETURN_PROFILE},
+                        kwargs={"record_binding": self._trace_process_binding},
                         name="x1-sitl-electrical", daemon=True,
                     )
                     self._electrical_thread.start()
@@ -763,7 +773,7 @@ class SitlVisibleProvider:
                         **({"soc_error_pct": evidence.soc_error_pct, "wire_lower_wh": evidence.wire_lower_wh,
                             "counter": {**asdict(evidence.reading), "used_wh_upper": evidence.reading.used_wh_upper},
                             **({"raw_voltage_v": raw.voltage_v, "raw_voltage_source_us": raw.source_us}
-                               if self.cap.profile_id == MC_LONG_RETURN_PROFILE else {})}
+                               if self._trace_process_binding else {})}
                            if evidence is not None else {}),
                     }
                     if diagnostics is not None:
@@ -1008,7 +1018,7 @@ class SitlVisibleProvider:
         self._trace_truth("started")
         # Long missions have exhibited temporary idle streams before reaching
         # the fault point. Keep the process and HRT fences across a reconnect.
-        if self.cap.profile_id == MC_LONG_RETURN_PROFILE:
+        if self._trace_process_binding:
             self._truth_stream_cursor = [None, None]
         try:
             while not self.stop.is_set():
@@ -1144,7 +1154,7 @@ class SitlVisibleProvider:
                             if self._truth_diagnostics and new_publication:
                                 self._record_truth_sample(reading.row, received, **(
                                     {"process_boot_sha256": sha256(container_id.encode() + b"/" + boot).hexdigest()}
-                                    if self.cap.profile_id == MC_LONG_RETURN_PROFILE else {}))
+                                    if self._trace_process_binding else {}))
                     raw.clear()
                 elif done := _TRUTH_DONE.fullmatch(line):
                     if begin is None:

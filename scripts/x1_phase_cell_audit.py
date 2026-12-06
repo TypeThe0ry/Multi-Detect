@@ -1,0 +1,298 @@
+"""Verify the independent phase-cell archive before the native energy replay."""
+
+from pathlib import Path
+
+from multidetect.autonomy.serialization import strict_json_loads
+from multidetect.sim_teacher.x1_sitl_electrical_counter import MAX_AGE_US
+from scripts import x1_phase_cell_scope as scope_api
+from scripts.x1_mc_native_energy import audit_native_energy
+from scripts.x1_phase_cell_collect import RESULT_SCHEMA, artifact, read_rows
+from scripts.x1_touchdown_certification import (
+    TRUTH_POSE_FIELDS, TRUTH_REFERENCE_FIELDS, TRUTH_RESET_FIELDS, certify_touchdown,
+)
+from multidetect.sim_teacher.x1_mc_stress import TOUCHDOWN_SETTLE_S
+
+
+def _load(path):
+    return strict_json_loads(path.read_bytes(), name=str(path))
+
+
+def _checked_file(root, descriptor, *, expected_path=None):
+    rel = Path(descriptor['path'])
+    path = root / rel
+    if (rel.is_absolute() or '..' in rel.parts or path.resolve() != path
+            or (expected_path is not None and rel.as_posix() != expected_path)
+            or descriptor != artifact(path, root)):
+        raise ValueError('phase_cell_artifact_binding_mismatch:' + str(rel))
+    return path
+
+
+def certify_episode_contact(rows, scope, sent_ns, raw):
+    truth = [row for row in rows if row.get('message_type') == 'scenario_visible_truth_sample']
+    ess = [row for row in rows if row.get('message_type') == 'EXTENDED_SYS_STATE'
+           and (row.get('_source_system'), row.get('_source_component')) == (1, 1)]
+    gap = next((row['gap'] for row in rows if row.get('message_type') == 'scenario_visible_truth_poll'
+                and row.get('event') == 'exited' and row.get('gap')), None)
+    return certify_touchdown(truth, ess, pad_radius_m=scope['pad']['radius_m'],
+        home_amsl_m=scope['inherited_physical_inputs']['home_ne_amsl_m'][2],
+        poller_gap=gap or ('native_send_not_recorded' if type(sent_ns) is not int or sent_ns <= 0 else None),
+        not_before_received_us=sent_ns // 1000 if type(sent_ns) is int else None, raw_logs=raw)
+
+
+def _one(rows, kind, predicate=lambda _: True):
+    selected = [row for row in rows if row.get('message_type') == kind and predicate(row)]
+    if len(selected) != 1:
+        raise ValueError(f'phase_cell_requires_exactly_one:{kind}')
+    return selected[0]
+
+
+def _verify_pins(root, inputs, scope):
+    inherited = scope['inherited_physical_inputs']
+    pins = {
+        'scenario.json': inherited['scenario_sha256'], 'runtime.json': inherited['runtime_sha256'],
+        'truth.json': inherited['truth_sha256'], 'site.json': inherited['site_profile_sha256'],
+        'world.sdf': scope['world_sha256'], 'dem.json': scope['dem_sha256'], 'package.json': inherited['package_sha256'],
+        'schedule.json': inherited['schedule_sha256'], 'long57-template.json': inherited['long57_template_sha256'],
+        'airframe.json': scope['airframe_profile_sha256'],
+    }
+    for name, wanted in pins.items():
+        _checked_file(root, inputs[name], expected_path='inputs/' + name)
+        if inputs[name]['sha256'] != wanted:
+            raise ValueError(f'phase_cell_pinned_input_mismatch:{name}')
+    survey = _load(_checked_file(root, inputs['iowa.site-bounds.json'], expected_path='inputs/iowa.site-bounds.json'))
+    receipt = _load(_checked_file(root, inputs['iowa.provenance.json'],
+                                  expected_path='inputs/iowa.provenance.json'))
+    if (survey.get('dem_sha256') != scope['dem_sha256'] or receipt.get('world_sha256') != scope['world_sha256']
+            or receipt.get('dem_sha256') != scope['dem_sha256']
+            or receipt.get('bounds_sha256') != inputs['iowa.site-bounds.json']['sha256']):
+        raise ValueError('phase_cell_survey_binding_mismatch')
+
+
+
+def _verify_raw_capture(root, rows, prearm, settle):
+    boot = prearm['boot_sha256']
+    truth = [row for row in rows if row.get('message_type') == 'scenario_visible_truth_sample']
+    fields = TRUTH_POSE_FIELDS + TRUTH_REFERENCE_FIELDS + TRUTH_RESET_FIELDS
+    raw = {}
+    for entry in read_rows(root / 'truth.jsonl'):
+        raw[(entry['received_us'], entry['row']['timestamp'])] = entry['row']
+    for row in truth:
+        source = raw.get((row['received_us'], row['hrt_us']))
+        if (source is None or row['process_boot_sha256'] != boot
+                or any(source[key] != row[key] for key in fields)):
+            raise ValueError('phase_cell_raw_truth_join_mismatch')
+    if (not truth or not truth[0]['hrt_us'] <= prearm['truth_hrt_us'] < truth[-1]['hrt_us']
+            or truth[-1]['hrt_us'] < settle['end_boot_ms'] * 1000 - MAX_AGE_US):
+        raise ValueError('phase_cell_raw_truth_does_not_cover_settle')
+    previous = None
+    host_us = 0
+    prearm_anchor = False
+    for burst in read_rows(root / 'esc.jsonl'):
+        status = burst['vehicle_after']
+        if (burst['process_boot_sha256'] != boot or burst['vehicle_before'] != previous
+                or not host_us < burst['end_us'] or (previous is not None and status[0] < previous[0])):
+            raise ValueError('phase_cell_raw_esc_chain_mismatch')
+        prearm_anchor |= status[1:] == [1, 0] and burst['end_us'] <= prearm['receive_monotonic_ns'] // 1000
+        previous, host_us = status, burst['end_us']
+    if (not prearm_anchor or previous is None or previous[0] < settle['end_boot_ms'] * 1000 - MAX_AGE_US):
+        raise ValueError('phase_cell_raw_esc_does_not_cover_settle')
+    return truth
+
+def verify_attempt(attempt):
+    root = attempt.resolve()
+    result_path = root / 'flight/result.json'
+    result = _load(result_path)
+    if (result['schema'], result['basis'], result['scope'], result['scenario_id'], result['retries']) != (
+        RESULT_SCHEMA, 'ASSUMED_SIM', 'SITL-only', scope_api.SCENARIO, 0,
+    ) or type(result['retries']) is not int:
+        raise ValueError('expected an exact phase-cell collection result')
+    inputs = result['inputs']
+    scope_path = _checked_file(root, inputs['scope.json'], expected_path='inputs/scope.json')
+    scope = scope_api.checked_scope(scope_path)
+    if result['scope_sha256'] != scope['scope_sha256']:
+        raise ValueError('phase_cell_result_scope_mismatch')
+    trace = dict(attempt=str(root), basis='ASSUMED_SIM', scope='SITL-only',
+                 scope_sha256=scope['scope_sha256'], cell_id=result['cell_id'], action=result['action'],
+                 flight_result_sha256=artifact(result_path, root)['sha256'], coverage='unknown')
+    if result['status'] != 'collected':
+        return dict(trace, reason=result['reason'] or 'phase_cell_not_collected'), None
+    _verify_pins(root, inputs, scope)
+    source = _load(_checked_file(root, inputs['source.json'], expected_path='inputs/source.json'))
+    if set(source['files']) != set(scope_api.SOURCE_FILES):
+        raise ValueError('phase_cell_source_receipt_incomplete')
+    counter_path = _checked_file(root, inputs['counter.json'], expected_path='inputs/counter.json')
+    if 'counter.validation.json' in inputs:
+        _checked_file(root, inputs['counter.validation.json'], expected_path='inputs/counter.validation.json')
+    elif counter_path.with_suffix('.validation.json').exists():
+        raise ValueError('phase_cell_counter_review_unarchived')
+    counter = scope_api.check_counter(counter_path, scope)
+    plan, cell = scope_api.check_plan(scope, *(
+        _checked_file(root, inputs[name], expected_path='inputs/' + name)
+        for name in ('plan.json', 'plan-review.json', 'plan-evidence')
+    ))
+    if result['cell_id'] != cell['cell_id'] or result['action'] != cell['action']:
+        raise ValueError('phase_cell_result_plan_mismatch')
+    mavlink = _checked_file(root, result['mavlink'])
+    episodes = list((root / 'flight/episodes').glob('*/mavlink.jsonl'))
+    if episodes != [mavlink]:
+        raise ValueError('phase_cell_mavlink_not_single_owned_episode')
+    rows = read_rows(mavlink)
+    decisions = _load(_checked_file(root, result['decisions'], expected_path='decisions.json'))
+    groups = ('phase_cell_', 'scenario_native_', 'scenario_sitl_electrical_counter', 'scenario_injected',
+              'collector_route_superseded')
+    if decisions != [row for row in rows if row.get('message_type', '').startswith(groups)]:
+        raise ValueError('phase_cell_decision_archive_differs_from_episode')
+    action = cell['action']
+    command = _one(rows, 'scenario_native_command')
+    handoff = _one(rows, 'scenario_native_handoff')
+    superseded = _one(rows, 'collector_route_superseded')
+    prearm = _one(rows, 'phase_cell_prearm')
+    observed = _one(rows, 'phase_cell_fault_observed')
+    injected = _one(rows, 'scenario_injected')
+    loiter = _one(rows, 'phase_cell_stage_mode_confirmed', lambda row: row['mode'] == [4, 3])
+    decision = _one(rows, 'phase_cell_decision')
+    wire = _one(rows, 'phase_cell_wire_v2')
+    if [row for row in rows if row.get('message_type') == 'phase_cell_abort']:
+        raise ValueError('phase_cell_archive_contains_abort')
+    wanted = (20, [0] * 7, [4, 5]) if action == 'return' else (176, [1, 4, 6, 0, 0, 0, 0], [4, 6])
+    sent = command['sent_monotonic_ns']
+    frame_id = decision['frame_id']
+    frame_ns = int(frame_id)
+    settle = _one(rows, 'phase_cell_settle')
+    if (settle['end_boot_ms'] - settle['start_boot_ms'] < TOUCHDOWN_SETTLE_S * 1000
+            or not handoff['receive_monotonic_ns'] <= settle['start_ns'] <= settle['end_ns']
+            or type(sent) is not int or command['ack_result'] != 0 or command['mode_before'] != [4, 3]
+            or command['action'] != action or (command['command'], command['params'], command['expected_mode']) != wanted
+            or handoff['status'] != 'confirmed' or handoff['action'] != action or handoff['command'] != wanted[0]
+            or handoff['sent_monotonic_ns'] != sent or handoff['expected_mode'] != wanted[2]
+            or handoff['ack_monotonic_ns'] != command['ack_monotonic_ns']
+            or not 0 <= sent - frame_ns <= MAX_AGE_US * 1000
+            or not (loiter['heartbeat_ns'] <= frame_ns < superseded['receive_monotonic_ns'] <= sent
+                    <= command['ack_monotonic_ns'] <= handoff['receive_monotonic_ns'] <= settle['end_ns'])
+            or superseded['owner'] != 'native' or superseded['phase'] != 'phase_cell'
+            or prearm['scope_sha256'] != scope['scope_sha256'] or prearm['peer'] != [1, 1]
+            or prearm['px4_revision'] != scope['px4_commit']
+            or any(prearm['parameters'].get(name) != value for name, value in scope['parameters'].items())
+            or observed['generation'] != 1 or observed['battery_pct'] != scope['fault_floor_pct']
+            or injected['scheduled_offset_ms'] != scope['inherited_physical_inputs']['at_ms']
+            or injected['origin_boot_ms'] != decision['origin_boot_ms']
+            or injected['observed_boot_ms'] < injected['origin_boot_ms'] + injected['scheduled_offset_ms']
+            or injected['applied']['floor_pct'] != scope['fault_floor_pct'] or injected['applied']['drain_s'] != 1
+            or decision['allowed'] is not True or decision['cell_id'] != cell['cell_id'] or decision['action'] != action
+            or wire['request']['wire_v'] != 2 or wire['frame_id'] != frame_id or not wire['gaps'].get('l')
+            or result['landing']['landed_state'] != 1 or result['landing']['method'] != 'native_' + action):
+        raise ValueError('phase_cell_dispatch_contract_unproven')
+    from scripts.x1_phase_cell_scenario import StageFrame, reserve_rejection, stage_rejection
+
+    data = decision['frame']
+    frame = StageFrame(**{**data, 'mode': tuple(data['mode'])})
+    if stage_rejection(frame, plan['staging'], cell, plan['target'],
+                       floor=scope['fault_floor_pct'], pad_radius=scope['pad']['radius_m']):
+        raise ValueError('phase_cell_staging_contract_unproven')
+    package = _load(root / 'inputs/package.json')
+    budget = package['budget']
+    if reserve_rejection(elapsed_s=decision['elapsed_s'], battery_lower_wh=decision['battery_lower_wh'],
+                         counter_used_wh=decision['counter_used_wh'], stage=plan['staging'], budget=budget):
+        raise ValueError('phase_cell_reserve_contract_unproven')
+    raw = result['raw_logs']
+    for kind in ('esc', 'truth'):
+        _checked_file(root, raw[kind], expected_path=kind + '.jsonl')
+    truth = _verify_raw_capture(root, rows, prearm, settle)
+    contact = certify_episode_contact(rows, scope, sent, raw)
+    if contact != result['contact'] or contact['state'] != 'certified':
+        # The certificate uses tuples in memory and arrays in JSON.
+        if scope_api.manifest_bytes(contact) != scope_api.manifest_bytes(result['contact']) or contact['state'] != 'certified':
+            raise ValueError('phase_cell_contact_replay_mismatch')
+    bound = _one(rows, 'scenario_sitl_electrical_counter', lambda row: row.get('frame_id') == frame_id)
+    if (bound['status'] != 'bound' or bound['basis'] != 'ASSUMED_SIM' or bound['scope'] != 'SITL-only'
+            or bound['applies'] is not False or bound['bounds_sha256'] != counter.sha256
+            or bound['review_sha256'] != counter.review_sha256 or bound['generation'] != 1
+            or decision['counter_used_wh'] != bound['counter']['used_hj_upper'] / 36.0
+            or decision['battery_lower_wh'] != wire['request']['recovery']['b'][0]
+            or bound['parameter_sha256'] != observed['parameter_sha256']
+            or bound['counter']['process_boot_sha256'] != prearm['boot_sha256']
+            or bound['frame_received_us'] != frame_ns // 1000
+            or not 0 <= bound['frame_hrt_us'] - bound['raw_voltage_source_us'] <= MAX_AGE_US
+            or not 0 <= bound['frame_hrt_us'] - bound['counter']['source_us'] <= MAX_AGE_US):
+        raise ValueError('phase_cell_same_frame_counter_binding_mismatch')
+    trace.update(mavlink=str(mavlink), mavlink_sha256=result['mavlink']['sha256'],
+                 touchdown_state=contact['state'], native_send_ns=sent, settle=settle,
+                 counter_review_sha256=counter.review_sha256, mode=wanted[2])
+    return trace, (result, rows, truth, contact, bound)
+
+
+
+# Required native-flight ULog evidence. Raw truth remains an independent join.
+ULOG_TOPICS = frozenset({'vehicle_local_position_groundtruth', 'position_setpoint_triplet',
+                         'trajectory_setpoint', 'vehicle_status', 'vehicle_local_position',
+                         'vehicle_attitude', 'battery_status', 'vehicle_land_detected'})
+PHASE_EVIDENCE_TOPICS = ULOG_TOPICS - {'vehicle_attitude', 'battery_status', 'vehicle_land_detected'}
+
+
+def _phase_annotations(root, result, mavlink_sha, ulog, boundaries):
+    from scripts.analyze_px4_ulog import _parse_internal
+
+    data = ulog.read_bytes()
+    sha = scope_api.digest(data)
+    if not any(artifact(_checked_file(root, row), root)['sha256'] == sha for row in result['ulogs']):
+        raise ValueError('phase_cell_ulog_not_archived')
+    parsed = _parse_internal(data, ulog)
+    missing = ULOG_TOPICS - {name for name, topic in parsed.topics.items() if topic.rows}
+    if missing or parsed.warnings:
+        raise ValueError(f'phase_cell_ulog_evidence_incomplete: missing={sorted(missing)}, warnings={parsed.warnings}')
+    times = {row['timestamp'] for name in PHASE_EVIDENCE_TOPICS for row in parsed.topics[name].rows
+             if type(row.get('timestamp')) is int}
+    if not isinstance(boundaries, dict):
+        raise ValueError('phase_cell_annotation_phase_set_invalid')
+    order = ('climb', 'cruise', 'braking', 'terminal') if 'climb' in boundaries else ('cruise', 'braking', 'terminal')
+    if set(boundaries) != set(order):
+        raise ValueError('phase_cell_annotation_phase_set_invalid')
+    last = 0
+    for label in order:
+        edge = boundaries[label]
+        if (not isinstance(edge, list) or len(edge) != 2 or any(type(t) is not int or t not in times for t in edge)
+                or not last < edge[0] < edge[1]):
+            raise ValueError(f'phase_cell_annotation_needs_ulog_hrt_bracket:{label}')
+        last = edge[1]
+    return dict(mavlink_sha256=mavlink_sha, ulog_sha256=sha, boundaries_hrt_us=boundaries)
+
+
+def record_phase_windows(attempt, *, observations, ulog):
+    """Bind reviewer-marked HRT pairs to the archived inputs and persist exactly once."""
+    trace, evidence = verify_attempt(attempt)
+    if evidence is None or evidence[0]['action'] != 'return':
+        raise ValueError('phase_cell_annotations_require_collected_rtl')
+    result = evidence[0]
+    windows = _phase_annotations(attempt.resolve(), result, trace['mavlink_sha256'], ulog, _load(observations))
+    destination = attempt.resolve() / 'phase-windows.json'
+    with destination.open('xb') as stream:
+        stream.write(scope_api.manifest_bytes(windows))
+    return destination
+
+def audit_attempt(attempt, *, phase_windows=None, ulog=None, esc_override=None):
+    trace, evidence = verify_attempt(attempt)
+    if evidence is None:
+        return trace
+    result, _, truth, contact, counter = evidence
+    root = attempt.resolve()
+    boundaries = None
+    if phase_windows is not None:
+        if result['action'] != 'return' or ulog is None:
+            raise ValueError('only phase-cell RTL accepts bound ULog and HRT phase annotations')
+        windows = _load(phase_windows)
+        boundaries = windows['boundaries_hrt_us']
+        if windows != _phase_annotations(root, result, trace['mavlink_sha256'], ulog, boundaries):
+            raise ValueError('phase_cell_annotation_binding_mismatch')
+        trace.update(phase_annotation_sha256=scope_api.digest(phase_windows.read_bytes()),
+                     ulog_sha256=windows['ulog_sha256'])
+    esc = result['raw_logs']['esc']
+    esc_path = esc_override.resolve() if esc_override is not None else root / esc['path']
+    energy = audit_native_energy(contact, truth, action=result['action'], sent_ns=trace['native_send_ns'],
+                                 esc_log={**esc, 'path': str(esc_path)}, counter_meta=counter,
+                                 rtl_boundaries=boundaries)
+    phase = energy.get('rtl_phases', {})
+    # An unsigned counter can be replayed for diagnosis without granting coverage.
+    reason = (energy.get('reason') or ('counter_review_pending' if counter['review_sha256'] is None else None)
+              or (phase.get('reason', 'rtl_phase_boundaries_missing')
+                  if result['action'] == 'return' and phase.get('state') != 'observed_path_only' else None))
+    return dict(trace, energy=energy, coverage='observed_path_only' if reason is None else 'unknown', reason=reason)

@@ -520,8 +520,8 @@ class ScenarioWorker:
         self.thread = None
         self.error = None
 
-    def start(self, faults, clock, transport, record):
-        origin = clock()
+    def start(self, faults, clock, transport, record, *, origin_ms=None):
+        origin = clock() if origin_ms is None else origin_ms
         if origin is None:
             raise RuntimeError("X1 scenario needs PX4 LOCAL_POSITION_NED boot time")
         self.timeline = ScenarioTimeline(faults, clock, transport, record, origin_ms=origin)
