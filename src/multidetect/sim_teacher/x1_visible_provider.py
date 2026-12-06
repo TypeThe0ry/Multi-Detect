@@ -19,7 +19,7 @@ from dataclasses import asdict, replace
 from hashlib import file_digest, sha256
 from pathlib import Path, PurePosixPath
 from selectors import DefaultSelector, EVENT_READ
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
 from multidetect.autonomy.x1_sitl_policy import (
@@ -172,6 +172,35 @@ _TRUTH_SAMPLE = re.compile(rb"X1-SAMPLE ([0-9]+:[0-9]+)\n")
 _TRUTH_DONE = re.compile(rb"X1-DONE ([0-9]+)\n")
 _TRUTH_BOOT = re.compile(rb"\nX1-PX4-BOOT ([0-9]+:[0-9]+)\n\Z")
 _TRUTH_BOOT_CHANGED = b"\nX1-PX4-BOOT-CHANGED\n"
+
+_UORB_READY = re.compile(rb"X1-UORB-READY ([0-9]+:[0-9]+)\n")
+_UORB_DONE = re.compile(rb"X1-UORB-DONE ([0-9]+) ([0-9]+:[0-9]+)\n")
+_UORB_POLL_EXEC = _PX4_PROCESS_IDENTITY + r"""
+boot_changed() { printf '\nX1-PX4-BOOT-CHANGED\n'; exit 75; }
+boot=$(identity) || exit 74
+listener=$1
+while :; do
+    printf 'X1-UORB-READY %s\n' "$boot" || exit
+    IFS= read -r topic || exit 0
+    case $topic in
+        battery_status|vehicle_local_position) ;;
+        *) exit 74 ;;
+    esac
+    [ "$(identity)" = "$boot" ] || boot_changed
+    LC_ALL=C "$listener" "$topic" -i 0 -n 1 </dev/null
+    status=$?
+    [ "$(identity)" = "$boot" ] || boot_changed
+    printf '\nX1-UORB-DONE %s %s\n' "$status" "$boot" || exit
+done
+"""
+_UORB_BATTERY_KEYS = frozenset({"timestamp", "voltage_v", "connected", "current_a"})
+_UORB_RESET_KEYS = frozenset({
+    "timestamp",
+    "xy_reset_counter",
+    "z_reset_counter",
+    "vxy_reset_counter",
+    "vz_reset_counter",
+})
 
 
 _ESC_VEHICLE = b"X1-VEHICLE-STATUS\n"
@@ -451,6 +480,9 @@ class SitlVisibleProvider:
             "px4_native_parameters"
         ]["value"]
         self.lock, self.stop = Lock(), Event()
+        self._uorb_ready = Condition(self.lock)
+        self._uorb_waiters = 0
+        self._uorb_wake_seq = 0
         self.identity = self.producer = self.thread = None
         self.parameters = self.reset_state = self.watchdog = None
         self._battery_samples = deque(maxlen=8)
@@ -532,7 +564,11 @@ class SitlVisibleProvider:
                     )
                     self._electrical_thread.start()
             self.thread = Thread(
-                target=self._poll, args=(command,), name="x1-visible-uorb", daemon=True
+                target=self._poll,
+                args=(command,),
+                kwargs={"docker": docker, "container_id": identity.boot.split("/", 1)[0]},
+                name="x1-visible-uorb",
+                daemon=True,
             )
             self.thread.start()
             if self._truth_seed is not None:
@@ -595,6 +631,7 @@ class SitlVisibleProvider:
             self.parameters = None
             self._battery_samples.clear()
             self._invalidate_truth("mc_truth_scope_mismatch")
+            self._uorb_ready.notify_all()
         yield
         try:
             parameters = self._parameters(get_param)
@@ -604,6 +641,7 @@ class SitlVisibleProvider:
         with self.lock:
             self._battery_generation_started_ns = time.monotonic_ns()
             self.parameters = parameters
+            self._uorb_ready.notify_all()
 
     def _poll_electrical(self, docker, container_id):
         argv = [docker, "exec", "-i", container_id, "/bin/sh", "-c", _TRUTH_EXEC, "x1-electrical", _PX4,
@@ -724,59 +762,201 @@ class SitlVisibleProvider:
                         self._electrical_record(row)
             return reviewed, evidence
 
-    def _poll(self, command):
-        # Rate-limited, bounded one-shot reads; no container process survives close.
-        battery_keys = {"timestamp", "voltage_v", "connected", "current_a"}
-        reset_keys = {
-            "timestamp",
-            "xy_reset_counter",
-            "z_reset_counter",
-            "vxy_reset_counter",
-            "vz_reset_counter",
-        }
+    _UORB_FRESH_MARGIN_US = 50_000
+    _UORB_WAIT_BUDGET_S = 0.35
+
+    def _clear_uorb_on_boot_change(self):
+        with self.lock:
+            self._battery_samples.clear()
+            self.reset_state = None
+            self._uorb_ready.notify_all()
+
+    def _store_reset(self, source, ns, counts):
+        with self.lock:
+            prior = self.reset_state
+            if prior is None or prior[0] < source:
+                # Wait a full freshness window after a reset.
+                stable = prior[3] if prior and prior[2] == counts else source
+                self.reset_state = source, ns, counts, stable
+                self._uorb_ready.notify_all()
+
+    def _poll_one_cycle(self, params, read_topic):
+        result, boot_changed = read_topic("battery_status")
+        if boot_changed:
+            self._clear_uorb_on_boot_change()
+            return False
+        if result is not None:
+            text, before, after = result
+            try:
+                b = _listener(text, _UORB_BATTERY_KEYS)
+                hrt = int(b["timestamp"])
+                voltage = float(b["voltage_v"])
+                if (
+                    not 0 < hrt < 2**32 * 1000
+                    or not 0 < voltage < 65
+                    or b["connected"].lower() not in {"true", "1"}
+                    or float(b["current_a"]) != -1
+                ):
+                    raise ValueError("not the pinned simulator battery publication")
+                self._store_battery(params, hrt, before, after, voltage)
+            except (ValueError, KeyError, TypeError):
+                pass  # Last successful read still expires on both clocks.
+        if self.stop.is_set():
+            return True
+        result, boot_changed = read_topic("vehicle_local_position")
+        if boot_changed:
+            self._clear_uorb_on_boot_change()
+            return False
+        if result is not None:
+            text, _, _ = result
+            try:
+                reset = _listener(text, _UORB_RESET_KEYS)
+                source = int(reset.pop("timestamp"))
+                counts = tuple(int(reset[key]) for key in sorted(reset))
+                if 0 < source < 2**32 * 1000 and all(0 <= count <= 255 for count in counts):
+                    self._store_reset(source, time.monotonic_ns(), counts)
+            except (ValueError, KeyError, TypeError):
+                pass
+        return True
+
+    def _wait_poll_cycle(self, seen_wake):
+        with self._uorb_ready:
+            if self.stop.is_set() or self._uorb_wake_seq != seen_wake:
+                return
+            deadline = time.monotonic() + (0.015 if self._uorb_waiters else 0.04)
+            while not self.stop.is_set() and self._uorb_wake_seq == seen_wake:
+                if self._uorb_waiters:
+                    deadline = min(deadline, time.monotonic() + 0.015)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                self._uorb_ready.wait(remaining)
+
+    def _run_uorb_stream(self, docker, container_id):
+        argv = [
+            docker, "exec", "-i", container_id, "/bin/sh", "-c", _UORB_POLL_EXEC,
+            "x1-uorb", _PX4, _PX4 + "-listener",
+        ]
+        boot = None
+        with self._truth_stream(argv) as (control, lines):
+            line_iter = iter(lines)
+
+            def read_topic(topic):
+                nonlocal boot
+                ready_line = next(line_iter, None)
+                if ready_line is None:
+                    raise OSError("uORB stream closed before ready")
+                if ready_line == _TRUTH_BOOT_CHANGED.lstrip(b"\n"):
+                    return None, True
+                ready = _UORB_READY.fullmatch(ready_line)
+                if ready is None:
+                    raise ValueError("invalid uORB stream ready marker")
+                if boot is not None and ready[1] != boot:
+                    return None, True
+                boot = ready[1]
+                payload = (topic + "\n").encode("ascii")
+                before = time.monotonic_ns()
+                if control.write(payload) != len(payload):
+                    raise OSError("short uORB stream write")
+                raw = bytearray()
+                for line in line_iter:
+                    if line == _TRUTH_BOOT_CHANGED.lstrip(b"\n"):
+                        return None, True
+                    if done := _UORB_DONE.fullmatch(line):
+                        after = time.monotonic_ns()
+                        if done[2] != boot:
+                            return None, True
+                        if int(done[1]) != 0:
+                            return None, False
+                        return (raw.decode("utf-8"), before, after), False
+                    raw.extend(line)
+                    if len(raw) > _TRUTH_RECORD_BYTES:
+                        raise ValueError("uORB stream record too large")
+                raise OSError("uORB stream closed mid-read")
+
+            while not self.stop.is_set():
+                with self.lock:
+                    params = self.parameters
+                    seen_wake = self._uorb_wake_seq
+                if params is not None:
+                    if not self._poll_one_cycle(params, read_topic):
+                        return False
+                self._wait_poll_cycle(seen_wake)
+        return True
+
+    def _poll(self, command, *, docker=None, container_id=None):
+        # Persistent guarded exec avoids per-sample docker exec spawn latency under load;
+        # falls back to one-shot command reads when no container exec target is provided.
+        if docker is not None and container_id is not None:
+            while not self.stop.is_set():
+                try:
+                    if not self._run_uorb_stream(docker, container_id):
+                        return
+                except (*_READ_ERRORS, TimeoutError):
+                    # Back off so a persistently failing docker exec cannot respawn ~25 times per second under load.
+                    self.stop.wait(0.5)
+            return
+
+        def read_topic(topic):
+            try:
+                before = time.monotonic_ns()
+                text = command(_PX4 + "-listener", topic, "-i", "0", "-n", "1")
+                after = time.monotonic_ns()
+                return (text, before, after), False
+            except _READ_ERRORS:
+                return None, False
+
         while not self.stop.is_set():
             with self.lock:
                 params = self.parameters
+                seen_wake = self._uorb_wake_seq
             if params is not None:
-                try:
-                    before = time.monotonic_ns()
-                    b = _listener(
-                        command(_PX4 + "-listener", "battery_status", "-i", "0", "-n", "1"),
-                        battery_keys,
-                    )
-                    after = time.monotonic_ns()
-                    hrt = int(b["timestamp"])
-                    voltage = float(b["voltage_v"])
-                    if (
-                        not 0 < hrt < 2**32 * 1000
-                        or not 0 < voltage < 65
-                        or b["connected"].lower() not in {"true", "1"}
-                        or float(b["current_a"]) != -1
-                    ):
-                        raise ValueError("not the pinned simulator battery publication")
-                    self._store_battery(params, hrt, before, after, voltage)
-                except _READ_ERRORS:
-                    pass  # Last successful read still expires on both clocks.
-                if self.stop.is_set():
-                    break
-                try:
-                    reset = _listener(
-                        command(_PX4 + "-listener", "vehicle_local_position", "-i", "0", "-n", "1"),
-                        reset_keys,
-                    )
-                    source = int(reset.pop("timestamp"))
-                    counts = tuple(int(reset[key]) for key in sorted(reset))
-                    if 0 < source < 2**32 * 1000 and all(0 <= count <= 255 for count in counts):
-                        with self.lock:
-                            ns = time.monotonic_ns()
-                            prior = self.reset_state
-                            if prior is None or prior[0] < source:
-                                # Wait a full freshness window after a reset.
-                                stable = prior[3] if prior and prior[2] == counts else source
-                                self.reset_state = source, ns, counts, stable
-                except _READ_ERRORS:
-                    pass
-            self.stop.wait(0.08)
+                self._poll_one_cycle(params, read_topic)
+            self._wait_poll_cycle(seen_wake)
+
+    def _uorb_samples_fresh_locked(self, now_ns, *, margin_us=_UORB_FRESH_MARGIN_US):
+        limit_ns = max(0, MAX_AGE_US - margin_us) * 1000
+        if not self._battery_samples:
+            return False
+        _, before, after, _, confirmed = self._battery_samples[-1]
+        if not confirmed or after > now_ns or not 0 <= now_ns - before <= limit_ns:
+            return False
+        resets = self.reset_state
+        if resets is None or not 0 <= now_ns - resets[1] <= limit_ns:
+            return False
+        return True
+
+    def wait_for_fresh_uorb(self, *, timeout_s=_UORB_WAIT_BUDGET_S, margin_us=_UORB_FRESH_MARGIN_US):
+        """Wait within a bounded budget for the background uORB poller to commit fresh samples.
+
+        Performs no synchronous I/O and never accepts a stale or missing sample as fresh:
+        on timeout, the caller proceeds and FrameStamp.age(MAX_AGE_US) still vetoes stale evidence.
+        """
+        thread = self.thread
+        if thread is None or not thread.is_alive() or self.stop.is_set():
+            return False
+        with self._uorb_ready:
+            if self.parameters is None or self._bad_pack:
+                return False
+            if self._uorb_samples_fresh_locked(time.monotonic_ns(), margin_us=margin_us):
+                return True
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            self._uorb_waiters += 1
+            self._uorb_wake_seq += 1
+            self._uorb_ready.notify_all()
+            try:
+                while not self.stop.is_set() and self.parameters is not None and not self._bad_pack:
+                    if self._uorb_samples_fresh_locked(time.monotonic_ns(), margin_us=margin_us):
+                        return True
+                    if not thread.is_alive():
+                        return False
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._uorb_ready.wait(min(remaining, 0.05))
+            finally:
+                self._uorb_waiters -= 1
+        return False
 
     def _truth_thread_state(self):
         return {"started_us": self._truth_started_us, "exited_us": self._truth_exited_us,
@@ -1043,9 +1223,12 @@ class SitlVisibleProvider:
                 # The first sample after an edge can still describe the previous
                 # generation. Do not certify until we observe a later integration.
                 self._battery_samples.append((hrt, before, after, voltage, prior is not None))
+                self._uorb_ready.notify_all()
 
     def close(self):
         self.stop.set()
+        with self._uorb_ready:
+            self._uorb_ready.notify_all()
         if self.thread is not None:
             self.thread.join(timeout=4.5)
         if self._truth_thread is not None:
@@ -1062,17 +1245,23 @@ class SitlVisibleProvider:
             params, resets = self.parameters, self.reset_state
             if params is None:
                 return None
-            # The streams interleave; a current global fix can be newer than
-            # LOCAL_POSITION_NED by one PX4 tick. Include that source in the MC
+            # The streams interleave; a current global or GPS fix can be newer than
+            # LOCAL_POSITION_NED by one PX4 tick. Include those sources in the scoped
             # evidence frame only. Keep the watchdog on the collector clock.
-            frame_hrt = boot_ms * 1000
-            # The FW retask scope has the same interleaving: a global fix one PX4 tick newer than the local
-            # sample made every retask ticket fail with global_outside_frame_age under host load.
+            base_hrt = boot_ms * 1000
+            frame_hrt = base_hrt
+            # The FW retask scope has the same interleaving: a global or GPS fix one PX4 tick
+            # newer than the local sample made retask tickets fail with global_outside_frame_age
+            # or gps_outside_frame_age under host load.
             if advances_frame_to_global(self.cap.profile_id, self.mc_battery) and point is not None:
-                global_row, _ = _mav(state, "GLOBAL_POSITION_INT", self.peer, now_ns)
-                global_hrt = _time_us(global_row, "time_boot_ms", 1000)
-                if global_hrt is not None and 0 < global_hrt - frame_hrt <= MAX_AGE_US:
-                    frame_hrt = global_hrt
+                for name, field, scale in (
+                    ("GLOBAL_POSITION_INT", "time_boot_ms", 1000),
+                    ("GPS_RAW_INT", "time_usec", 1),
+                ):
+                    row, _ = _mav(state, name, self.peer, now_ns)
+                    source_hrt = _time_us(row, field, scale)
+                    if source_hrt is not None and 0 < source_hrt - base_hrt <= MAX_AGE_US:
+                        frame_hrt = max(frame_hrt, source_hrt)
             stamp = FrameStamp(
                 self.identity,
                 str(now_ns),
@@ -1269,7 +1458,11 @@ class SitlVisibleProvider:
         ):
             return None
         wire_ms = state.received_vehicle_ms.get("BATTERY_STATUS")
-        if type(wire_ms) is int and wire_ms * 1000 > stamp.hrt_us and self.mc_battery:
+        if (
+            type(wire_ms) is int
+            and wire_ms * 1000 > stamp.hrt_us
+            and advances_frame_to_global(self.cap.profile_id, self.mc_battery)
+        ):
             wire_ms = self._prior_battery_wire_ms(state, stamp, now_ns, row)
         if diagnostics is not None:
             diagnostics["selected_wire_vehicle_ms"] = wire_ms
