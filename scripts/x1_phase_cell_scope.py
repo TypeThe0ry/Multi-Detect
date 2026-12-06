@@ -3,7 +3,7 @@
 from fractions import Fraction
 from hashlib import sha256
 from itertools import product
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 
 from multidetect.autonomy.x1_visible_calibration import PX4_PIN
@@ -22,10 +22,15 @@ FULL_PROFILE = 'x1-mc-return-longphase-full-v1'
 FULL_SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-full.json'
 FULL_COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-full.json'
 FULL_SCHEDULE_PATH = CONFIG / 'x1-phase-cell-longphase-full-faults.json'
+LONG200_SCENARIO = 'mc-return-longphase-200'
+LONG200_PROFILE = 'x1-mc-return-longphase-200-v1'
+LONG200_SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-200.json'
+LONG200_COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-200.json'
+FULL_PACK_SCENARIOS = frozenset({FULL_SCENARIO, LONG200_SCENARIO})
 EMPTY_SCHEDULE = b'{\n  "schema": "x1.contingency.faults.v1",\n  "faults": []\n}\n'
-SCOPE_PATHS = {SCENARIO: SCOPE_PATH, FULL_SCENARIO: FULL_SCOPE_PATH}
-COUNTER_PATHS = {SCENARIO: COUNTER_PATH, FULL_SCENARIO: FULL_COUNTER_PATH}
-PROFILES = {SCENARIO: PROFILE, FULL_SCENARIO: FULL_PROFILE}
+SCOPE_PATHS = {SCENARIO: SCOPE_PATH, FULL_SCENARIO: FULL_SCOPE_PATH, LONG200_SCENARIO: LONG200_SCOPE_PATH}
+COUNTER_PATHS = {SCENARIO: COUNTER_PATH, FULL_SCENARIO: FULL_COUNTER_PATH, LONG200_SCENARIO: LONG200_COUNTER_PATH}
+PROFILES = {SCENARIO: PROFILE, FULL_SCENARIO: FULL_PROFILE, LONG200_SCENARIO: LONG200_PROFILE}
 AIRFRAME_PATH = ROOT / 'configs/airframes/delta_tailsitter_gimbal.json'
 REPORT_SHA = '717faee97ef9e6cb338171db97e40eb3c960288dfad3d43106542026c31e78d2'
 # Full-pack has no battery-drop fault to wait for; 20 s after scenario origin gives >=6.0 s of settled
@@ -47,6 +52,40 @@ SOURCE_FILES = (
 LEGACY = pinned.MC_BATTERY_SCOPES[pinned.MC_LONG_RETURN_PROFILE]
 
 
+# Exact published phase rows from dispatch1125/annot/final-covered-cells.json.
+# Tuples are capture, cruise, braking and terminal, each (seconds, Wh, peak W).
+LONG200_MEASUREMENTS = (
+    ('rtl-r1-h1-v1', 'phasecell-rtl-r1-h1-v1-20261206T170800Z',
+     'bf0e0ad0fba8018341763ea882476973a49620e2232d11f2664f2f23e5e4c2a3',
+     ((6.8, 1.92, 2873), (12.0, 3.36, 2810), (5.5, 1.47, 1015), (62.8, 16.39, 2792)), 23.08),
+    ('rtl-r1-h1-v2', 'phasecell-rtl-r1-h1-v2-20261206T171549Z',
+     '637e4848b4faf74e54aaad093d020e059b4648b685fec772992017a43955ddd9',
+     ((6.9, 1.89, 1049), (12.3, 3.42, 1038), (5.4, 1.44, 1008), (64.8, 16.72, 2674)), 23.44),
+    ('rtl-r1-h2-v1', 'phasecell-rtl-r1-h2-v1-20261206T195633Z',
+     '24c60edbef761306a70c61c2ac74b727e7584888c313f788ea89f70a607bd29b',
+     ((6.8, 1.89, 1061), (12.0, 3.36, 2694), (5.3, 1.42, 1016), (64.8, 16.75, 2672)), 23.33),
+    ('rtl-r1-h2-v2', 'phasecell-rtl-r1-h2-v2-20261206T185042Z',
+     '5a8f2010a8828a7de8bf0087389ea65cc36c582317c96e4e6ff195252a47ea71',
+     ((6.8, 1.89, 1055), (12.3, 3.47, 3090), (5.4, 1.44, 1014), (64.0, 16.61, 2883)), 23.36),
+    ('rtl-r2-h1-v1', 'phasecell-rtl-r2-h1-v1-20261206T190620Z',
+     '16ec7a6fa1519217e464c459c76d48dfd9b552a4fb65c88e910b7d37b4be4294',
+     ((6.8, 1.86, 1058), (29.3, 8.22, 2896), (5.3, 1.44, 1009), (62.5, 16.17, 2674)), 27.64),
+    ('rtl-r2-h1-v2', 'phasecell-rtl-r2-h1-v2-20261206T200137Z',
+     '5ddcd923d55f169044fa885b8428ff4a82db450ea441c3fe614434169a205c64',
+     ((6.9, 1.94, 2797), (29.5, 8.33, 2698), (5.1, 1.39, 2666), (61.9, 16.0, 2674)), 27.58),
+    ('rtl-r2-h2-v2', 'phasecell-rtl-r2-h2-v2-20261206T192328Z',
+     '61300f50a23ae5cd894c580468e8dc5f6d3c9b6e5dc53cbbbe8503aeb480b47e',
+     ((6.9, 1.92, 1041), (29.5, 8.22, 1024), (5.3, 1.42, 1014), (64.9, 16.83, 3029)), 28.33),
+)
+LONG200_SUMMARY_SHA256 = '9e5ec99282cbab0cfe145e1fe76fc1613e6d50e1c887fc7cef269ced203b95f4'
+LONG200_PHASES = ('capture', 'cruise', 'braking', 'terminal')
+
+
+def long200_summary_rows():
+    return [[cell, dict(zip(LONG200_PHASES, map(list, values), strict=True)), total]
+            for cell, _, _, values, total in LONG200_MEASUREMENTS]
+
+
 def cells():
     radii = ((30, 65, 100), (100, 150, 200), (200, 225, 250))
     heights = ((83, 84, 85), (85, 85.5, 86))
@@ -54,6 +93,12 @@ def cells():
     return [dict(cell_id=f'rtl-r{r+1}-h{h+1}-v{v+1}', action='return',
                  radius_m=list(radii[r]), height_m=list(heights[h]), entry_speed_mps=list(speeds[v]))
             for r, h, v in product(range(len(radii)), range(len(heights)), range(len(speeds)))]
+
+
+def long200_cells():
+    selected = {'rtl-r2-h1-v1', 'rtl-r2-h1-v2', 'rtl-r2-h2-v2'}
+    return [{**cell, 'cell_id': cell['cell_id'].replace('rtl-r2-', 'rtl-200-'), 'radius_m': [200]}
+            for cell in cells() if cell['cell_id'] in selected]
 
 
 def land_controls():
@@ -82,7 +127,7 @@ def generate(*, mode, world, image, profile_path, scenario_id=SCENARIO):
                pad=legacy['landing_pad']['value'], fault_floor_pct=legacy['battery']['value']['fault_floor_pct'],
                approved_reserve_source=LEGACY.package_sha256,
                cells=cells(), land_controls=land_controls())
-    if scenario_id == FULL_SCENARIO:
+    if scenario_id in FULL_PACK_SCENARIOS:
         physical = doc['inherited_physical_inputs']
         del physical['at_ms'], physical['duration_ms']
         physical['schedule_sha256'] = digest(EMPTY_SCHEDULE)
@@ -96,6 +141,16 @@ def generate(*, mode, world, image, profile_path, scenario_id=SCENARIO):
             predicate='fresh battery.b[0] - process-bound ESC counter used_wh_upper > '
                       'initial_battery.nominal_floor_pct / 100 * pack_wh + reserve_energy_wh',
             rationale=FULL_GATE_RATIONALE)
+    if scenario_id == LONG200_SCENARIO:
+        doc.update(cells=long200_cells(), land_controls=[], measurement_energy_gate=dict(
+            rule='native_energy_prediction', floor_wh=47.52, energy_multiplier=1.5,
+            predicate='fresh battery.b[0] - process-bound ESC counter used_wh_upper > max(floor_wh, '
+                      'energy_multiplier * staging.native_energy_upper_wh)',
+            rationale='Only tests the long-distance model in SITL. Never use as a product reserve '
+                      'or to relax a product gate.'),
+            prediction_policy=dict(progress_mps=3.9, headwind_mps=0, path_margin_m=1,
+                                   phase_time_multiplier=1.1, archive_sha256=LONG200_SUMMARY_SHA256,
+                                   source_results={attempt: digest for _, attempt, digest, _, _ in LONG200_MEASUREMENTS}))
     return {**doc, 'scope_sha256': canonical_sha256(doc)}
 
 
@@ -103,13 +158,13 @@ def generate_counter(scope):
     doc = manifest(template_sha256=digest(manifest_bytes(scope)), scope_sha256=scope['scope_sha256'],
                    schedule_sha256=scope['inherited_physical_inputs']['schedule_sha256'],
                    image_id=scope['image_id'], profile_id=scope['profile_id'])
-    if scope['scenario_id'] == FULL_SCENARIO:
+    if scope['scenario_id'] in FULL_PACK_SCENARIOS:
         doc['model']['soc_policy'] = 'verified_same_generation_nominal_simulator_voltage'
     return doc
 
 
 def schedule_path(scope):
-    return FULL_SCHEDULE_PATH if scope['scenario_id'] == FULL_SCENARIO else ROOT / LEGACY.schedule
+    return FULL_SCHEDULE_PATH if scope['scenario_id'] in FULL_PACK_SCENARIOS else ROOT / LEGACY.schedule
 
 
 def expected_scope(scenario_id=SCENARIO):
@@ -129,7 +184,14 @@ def finite(value):
     return type(value) in (int, float) and isfinite(value)
 
 
-def battery_sufficiency_required_wh(scope, budget):
+def battery_sufficiency_required_wh(scope, budget, stage=None):
+    if scope.get('scenario_id') == LONG200_SCENARIO:
+        gate = scope['measurement_energy_gate']
+        predicted = stage.get('native_energy_upper_wh') if stage is not None else None
+        if not finite(predicted) or predicted <= 0:
+            return None
+        return max(Fraction(str(gate['floor_wh'])),
+                   Fraction(str(gate['energy_multiplier'])) * Fraction(str(predicted)))
     if scope.get('scenario_id') != FULL_SCENARIO:
         return None
     gate = scope.get('measurement_energy_gate')
@@ -141,9 +203,11 @@ def battery_sufficiency_required_wh(scope, budget):
 
 def plan_cell(plan, scope):
     """Resolve a stable cell and exact reviewed test point (shared endpoints are legal)."""
-    if not isinstance(plan, dict) or set(plan) != {
-        'schema', 'scenario_id', 'scope_sha256', 'cell_id', 'target', 'staging', 'evidence_sha256',
-    } or (plan['schema'], plan['scenario_id'], plan['scope_sha256']) != (
+    long200 = scope['scenario_id'] == LONG200_SCENARIO
+    fields = {'schema', 'scenario_id', 'scope_sha256', 'cell_id', 'target', 'staging', 'evidence_sha256'}
+    if long200:
+        fields.add('energy_prediction')
+    if not isinstance(plan, dict) or set(plan) != fields or (plan['schema'], plan['scenario_id'], plan['scope_sha256']) != (
         'x1.phase-cell-plan.v1', scope['scenario_id'], scope['scope_sha256'],
     ):
         raise ValueError('phase_cell_plan_scope_mismatch')
@@ -176,6 +240,12 @@ def plan_cell(plan, scope):
     duration, energy = _native_terminal_floor(scope, target, stage)
     if stage['native_time_upper_s'] < duration or Fraction(str(stage['native_energy_upper_wh'])) < energy:
         raise ValueError('phase_cell_native_bound_below_pinned_terminal_floor')
+    if long200:
+        prediction = long200_prediction(scope, target, stage)
+        if (canonical_sha256(plan['energy_prediction']) != canonical_sha256(prediction)
+                or stage['native_time_upper_s'] != prediction['native_time_upper_s']
+                or stage['native_energy_upper_wh'] != prediction['E_pred_wh']):
+            raise ValueError('phase_cell_native_prediction_mismatch')
     evidence = plan['evidence_sha256']
     if not isinstance(evidence, str) or len(evidence) != 64 or any(c not in '0123456789abcdef' for c in evidence):
         raise ValueError('phase_cell_review_evidence_digest_invalid')
@@ -191,6 +261,58 @@ def _native_terminal_floor(scope, target, stage):
     phases = _phase_power(AIRFRAME_PATH.read_bytes(), pinned.MC_PHASE_PROFILE_SAFETY_FACTOR, PHASE_REPLAY)
     energy = Fraction(max(phases['descent'], phases['touchdown']) * duration, 3600)
     return duration, energy
+
+
+def long200_prediction(scope, target, stage):
+    """Build the reviewed still-air quote using exact archived averages and rational arithmetic."""
+    def number(value):
+        return Fraction(str(value))
+
+    def rounded_up(value):
+        return Fraction(ceil(value * 1000), 1000)
+
+    policy = scope['prediction_policy']
+    sources = []
+    for (cell, attempt, digest, _, _), (_, phases, _) in zip(
+        LONG200_MEASUREMENTS, long200_summary_rows(), strict=True,
+    ):
+        sources.append(dict(cell=cell, attempt=attempt, flight_result_sha256=digest, phases=phases))
+    maxima = {name: max(number(row['phases'][name][0]) for row in sources) for name in LONG200_PHASES}
+    power = {}
+    for phase in ('cruise', 'terminal', 'capture_braking'):
+        labels = ('capture', 'braking') if phase == 'capture_braking' else (phase,)
+        mean, attempt = max((
+            sum(number(row['phases'][name][1]) for name in labels)
+            / sum(number(row['phases'][name][0]) for name in labels), row['attempt']
+        ) for row in sources)
+        power[phase] = dict(exact_mean_wh_per_s=str(mean), attempt=attempt)
+    margin = number(policy['phase_time_multiplier'])
+    terminal_floor, _ = _native_terminal_floor(scope, target, stage)
+    times = dict(capture=rounded_up(maxima['capture'] * margin), braking=rounded_up(maxima['braking'] * margin),
+                 terminal=rounded_up(max(maxima['terminal'], number(terminal_floor)) * margin))
+    chord = number(target['radius_m'])
+    error = number(stage['radius_tolerance_m']) + number(stage['cross_track_m'])
+    capture_m = times['capture'] * number(scope['parameters']['MPC_XY_VEL_MAX'])
+    progress = number(policy['progress_mps']) - number(policy['headwind_mps'])
+    times['cruise'] = rounded_up((chord + error + number(policy['path_margin_m']) + capture_m) / progress)
+    energy = dict(cruise=times['cruise'], terminal=times['terminal'], capture_braking=times['capture'] + times['braking'])
+    energy = {name: seconds * Fraction(power[name]['exact_mean_wh_per_s']) for name, seconds in energy.items()}
+    return dict(archive_sha256=policy['archive_sha256'], sources=sources, max_observed_time_s={
+                    name: float(value) for name, value in maxima.items()},
+                mean_power=power, chord_m=float(chord), error_m=float(error), capture_m=float(capture_m),
+                path_margin_m=policy['path_margin_m'], progress_mps=policy['progress_mps'],
+                headwind_mps=policy['headwind_mps'], terminal_floor_s=terminal_floor,
+                phase_time_multiplier=policy['phase_time_multiplier'],
+                time_upper_s={name: float(value) for name, value in times.items()},
+                energy_wh={name: float(value) for name, value in energy.items()},
+                native_time_upper_s=float(sum(times.values())), E_pred_wh=float(rounded_up(sum(energy.values()))),
+                derivation='Maximum measured mean per phase across covered attempts. Capture+braking uses '
+                           '(capture Wh + braking Wh)/(capture s + braking s) per attempt. '
+                           'Capture and braking charge 110% of their maximum observed duration. Terminal charges '
+                           '110% of the greater of the observed maximum and pinned terminal floor. '
+                           'Cruise = (chord + radial tolerance + cross-track tolerance + 1 m + capture excursion) '
+                           '/ (3.9 m/s - 0 m/s), where capture excursion = capture time x MPC_XY_VEL_MAX. '
+                           'Round durations up to ms and the sum of time x mean power up to 0.001 Wh.')
 
 
 def check_plan(scope, plan_path, review_path, evidence_path):

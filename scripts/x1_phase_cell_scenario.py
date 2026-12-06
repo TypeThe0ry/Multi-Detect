@@ -17,7 +17,7 @@ from multidetect.sim_teacher.streams import MavlinkReader
 from multidetect.sim_teacher.x1_scenario import CollectorScenario, SitlScenarioTransport, wind_baseline
 from multidetect.sim_teacher.x1_visible_provider import SitlVisibleProvider, _mav
 from scripts.x1_phase_cell_scope import (
-    FULL_SCENARIO, PREARM_FULL_PCT_MIN, PROFILES, battery_sufficiency_required_wh, finite,
+    FULL_PACK_SCENARIOS, PREARM_FULL_PCT_MIN, PROFILES, battery_sufficiency_required_wh, finite,
 )
 PREARM_STATIONARY_MPS = 0.01  # Existing touchdown certificate stationary-spawn predicate.
 
@@ -187,8 +187,8 @@ def reserve_rejection(*, elapsed_s, battery_lower_wh, counter_used_wh, stage, bu
         return 'reserve_inputs_unverified'
     if elapsed_s + stage['native_time_upper_s'] + budget['reserve_time_s'] > budget['time_s']:
         return 'time_reserve'
-    if scope is not None and scope.get('scenario_id') == FULL_SCENARIO:
-        required = battery_sufficiency_required_wh(scope, budget)
+    if scope is not None and scope.get('scenario_id') in FULL_PACK_SCENARIOS:
+        required = battery_sufficiency_required_wh(scope, budget, stage)
         if required is None:
             return 'reserve_inputs_unverified'
         remaining = Fraction(str(battery_lower_wh)) - Fraction(str(counter_used_wh))
@@ -257,7 +257,7 @@ class PhaseCellScenario(CollectorScenario):
                  swept_transit_cross_track_m=None):
         if opt_in is not True or scenario_id not in PROFILES or scope['scenario_id'] != scenario_id:
             raise ValueError('phase_cell_explicit_scenario_opt_in_required')
-        self.full_pack = scenario_id == FULL_SCENARIO
+        self.full_pack = scenario_id in FULL_PACK_SCENARIOS
         if self.full_pack and faults:
             raise ValueError('phase_cell_full_pack_requires_empty_fault_schedule')
         super().__init__(faults, clearance=lambda *_: None)
@@ -1126,7 +1126,7 @@ class PhaseCellScenario(CollectorScenario):
                 )
             if reason == 'energy_reserve' and battery is not None and reading is not None:
                 # Read-only observation: the measured values behind the fail-closed energy gate.
-                required = battery_sufficiency_required_wh(self.scope, active_budget)
+                required = battery_sufficiency_required_wh(self.scope, active_budget, self.stage)
                 used = Fraction(str(reading.used_wh_upper))
                 self.mark('phase_cell_energy_reserve_rejection', frame_id=stamp.frame_id, frame_hrt_us=stamp.hrt_us,
                           parameter_sha256=stamp.parameter_sha256, generation=stamp.fault_generation,

@@ -154,7 +154,7 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
         raise ValueError('phase_cell_survey_home_mismatch')
     demo.verify_retask_home_survey(site.terrain, home[:2], template, survey)
     swept_transit_cross_track_m = check_static_geometry(scope, plan, site, survey, package, profile, template)
-    if scope['scenario_id'] == scope_api.FULL_SCENARIO and cell['action'] == 'return' and plan['staging']['command_speed_mps'] > 0:
+    if scope['scenario_id'] in scope_api.FULL_PACK_SCENARIOS and cell['action'] == 'return' and plan['staging']['command_speed_mps'] > 0:
         runup = rtl_runup_screen(plan['staging'], plan['target'], scope['parameters'])
         if runup['reason'] is not None:
             raise ValueError(f'staging_runup_infeasible:{plan["cell_id"]}:{json.dumps(runup, sort_keys=True)}')
@@ -178,7 +178,7 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
     (output / 'inputs/source.json').write_bytes(manifest_bytes(source))
     provider = MeasurementReadbacks(scope, copies['long57-template.json'].read_bytes(),
                                    copies['airframe.json'].read_bytes(), counter, site.terrain, uuid4().hex)
-    faults = (() if scope['scenario_id'] == scope_api.FULL_SCENARIO
+    faults = (() if scope['scenario_id'] in scope_api.FULL_PACK_SCENARIOS
               else load_schedule(copies['schedule.json'], ('battery_drop',)))
     scenario = PhaseCellScenario(scenario_id=args.scenario_id, opt_in=args.enable_sitl_phase_cell,
                                  scope=scope, plan=plan, cell=cell, provider=provider, site=site, package=package,
@@ -274,6 +274,17 @@ def finalize(output, scope, cell, landing, failure, *, requested_cell_id=None):
                                 if (output / name).is_file()},
                   decisions=artifact(output / 'decisions.json', output))
     result_path = output / 'flight/result.json'
+    if scope['scenario_id'] == scope_api.LONG200_SCENARIO and result['status'] == 'collected':
+        from scripts.x1_phase_cell_audit import _verify_attempt
+
+        try:
+            trace, _ = _verify_attempt(output, draft_result=result)
+            result.update(prediction_exceeded=trace['prediction_exceeded'],
+                          energy_prediction_observation=trace['energy_prediction_observation'])
+        except (OSError, TypeError, ValueError, KeyError) as exc:
+            result.update(status='aborted', reason=f'archive_verification_failed:{exc}')
+        result_path.write_bytes(manifest_bytes(result))
+        return result_path, result
     result_path.write_bytes(manifest_bytes(result))
     if result['status'] == 'collected':
         from scripts.x1_phase_cell_audit import verify_attempt
@@ -306,6 +317,8 @@ def collect(args):
         if review.is_file():
             archive_input(review, output, 'counter.validation.json')
         counter = scope_api.check_counter(counter_path, scope)
+        if scenario_id == scope_api.LONG200_SCENARIO and counter.review_sha256 is None:
+            raise ValueError('phase_cell_prediction_counter_review_required')
         plan_path = archive_input(args.plan, output, 'plan.json')
         review_path = archive_input(args.review, output, 'plan-review.json')
         evidence_path = archive_input(args.evidence, output, 'plan-evidence')
