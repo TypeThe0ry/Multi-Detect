@@ -57,3 +57,16 @@ def test_no_candidate_is_logged_not_fatal():
     s = GoalSession(lambda o, s: GoalDecision(GoalMove.RETASK, "x"))
     goal_driver.apply(s, sup, goal_driver.observe(sup), lambda m, p, o: None)
     assert s.log[-1]["move"] == "retask_unavailable"
+
+
+def test_host_finishes_only_after_landed_home():
+    sup = FakeSup()
+    sup.finished = []
+    sup.finish = sup.finished.append
+    sup.executor.done = True
+    host = goal_driver.GoalHost(sup, GoalSession(lambda o, s: GoalDecision(GoalMove.RETURN, "x")))
+    assert sup.goal_mode is True
+    host.step(landed=True)  # not returning yet: landed flag ignored
+    assert sup.finished == [] and host.session.phase is GoalPhase.RETURNING
+    host.step(landed=True)
+    assert sup.finished == ["goal_complete"]

@@ -61,3 +61,32 @@ def apply(session: GoalSession, supervisor: Any, obs: GoalObservation,
         else:
             supervisor.request_retask(candidate, mode="replace", planner=lambda: candidate)
     return decision
+
+
+class GoalHost:
+    """Opt-in wrapper: a finished plan does not end the mission until landed home.
+
+    Sets ``supervisor.goal_mode`` so the supervisor stops self-finishing, then on
+    each call checks the goal state.  ``landed`` is read from telemetry by the
+    caller.  The summary is written once the session reaches COMPLETE/ABORTED.
+    """
+
+    def __init__(self, supervisor: Any, session: GoalSession, replan: Replan | None = None,
+                 classify: Callable[[Any], tuple[Blocker, str]] | None = None) -> None:
+        self.supervisor = supervisor
+        self.session = session
+        self.replan = replan
+        self.classify = classify or (lambda sup: (Blocker.NONE, ""))
+        supervisor.goal_mode = True
+
+    def step(self, *, landed: bool, goal_satisfied: bool = False) -> GoalDecision:
+        sup = self.supervisor
+        blocker, detail = self.classify(sup)
+        landed_home = bool(landed) and self.session.phase is GoalPhase.RETURNING
+        obs = observe(sup, blocker=blocker, detail=detail,
+                      goal_satisfied=goal_satisfied, landed_home=landed_home)
+        decision = apply(self.session, sup, obs, self.replan)
+        if self.session.phase in (GoalPhase.COMPLETE, GoalPhase.ABORTED):
+            done = self.session.phase is GoalPhase.COMPLETE
+            sup.finish("goal_complete" if done else "goal_aborted")
+        return decision
