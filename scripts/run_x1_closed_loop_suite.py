@@ -105,7 +105,11 @@ MC_BATTERY_VARIANT_CASES = tuple(case for case in assumptions.MC_BATTERY_CASE_PR
 WIRE_V2_EXPLICIT_CASES = (*MC_BATTERY_VARIANT_CASES, *MC_RETURN_57_CASES, lowpad.CASE_ID,
                           assumptions.RETASK_EVENT_CASE)
 WIRE_V2_CASES = (*WIRE_V2_DEFAULT_CASES, *WIRE_V2_EXPLICIT_CASES)
-_MC_BATTERY_RETURN_CASES = frozenset({"mc-battery-drop-return-40", "mc-battery-drop-return-40-near"})
+_MC_BATTERY_VARIANT_EXPECTED = {
+    "mc-battery-drop-return-40": ("return",),
+    "mc-battery-drop-return-40-near": ("return",),
+    "mc-battery-drop-low-20": ("land-now",),
+}
 
 
 CASES = (
@@ -156,12 +160,13 @@ CASES = (
                                           assumptions.MC_INSIDE_RETURN_CASE) else SENTENCE))
       for scope in (assumptions.MC_BATTERY_SCOPES[assumptions.MC_BATTERY_CASE_PROFILES[case_id]]
                     for case_id in MC_RETURN_57_CASES)),
-    *(Case(case_id, "mc", ("return",) if case_id in _MC_BATTERY_RETURN_CASES else ("hold",),
+    *(Case(case_id, "mc", _MC_BATTERY_VARIANT_EXPECTED.get(case_id, ("hold",)),
            0, 1, 300, 900, "battery_drop",
            assumptions.MC_BATTERY_SCOPES[assumptions.MC_BATTERY_CASE_PROFILES[case_id]].schedule,
            sentence=assumptions.MC_BATTERY_SENTENCE,
            mission_package=assumptions.MC_BATTERY_SCOPES[assumptions.MC_BATTERY_CASE_PROFILES[case_id]].package,
-           assumed=True, opt_in=True)
+           assumed=True, opt_in=True,
+           return_home=_MC_BATTERY_VARIANT_EXPECTED.get(case_id) != ("land-now",))
       for case_id in MC_BATTERY_VARIANT_CASES),
 )
 

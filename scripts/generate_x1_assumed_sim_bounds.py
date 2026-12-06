@@ -301,6 +301,18 @@ _MC_BATTERY_SCOPES = (
         "9563027c1bd788fbb0df3bc7f7d5465723297c9ad9ad26b55d00dd6e6a7f10dc",
     ),
     MCBatteryScope(
+        "mc-battery-drop-low-20",
+        "configs/simulation/x1-assumed-sim-bounds-iowa-mission-first-mc-battery-low-20.json",
+        "ac8240e85976d2b427b56657586affacf98fc3f1376eba468b109c31387996c9",
+        MC_BATTERY_PACKAGE,
+        MC_BATTERY_PACKAGE_SHA,
+        "configs/simulation/x1-mc-battery-faults-low-20-v1.json",
+        "7f65225d53ebf1122c3760b82e101c5f844292caea1d3c8c0604367685b305ec",
+        50000,
+        MC_BATTERY_BASE_SHA,
+        "b02834113a397192ff21c3b05db763cc0cafb567af2b551f19a82f6399a9d965",
+    ),
+    MCBatteryScope(
         "mc-battery-drop-return-40-near",
         "configs/simulation/x1-assumed-sim-bounds-iowa-mission-first-mc-battery-return-40-near.json",
         "69516d1bfdf22cbc5bd6432d034e7ff56368d798da7a9eca64667832bd1c80de",
