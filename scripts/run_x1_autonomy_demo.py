@@ -1012,10 +1012,16 @@ def make_scenario(args, mission, steps, record):
         from multidetect.sim_teacher.x1_return_inside import ReturnInsideScenario
 
         scenario_type = ReturnInsideScenario
+    fence_options = {}
+    if any(f.kind == "no_fly" for f in (faults or ())):
+        dem = mission["terrain"]
+        home = mission["geometry"].home
+        fence_options = {"fence_steps": steps,
+                         "fence_home_ne": dem.local_from_wgs84(home.latitude_deg, home.longitude_deg)}
     built = scenario_type(faults, clearance=forward_clearance(steps, mission["terrain"]),
                           make_decision=make_decision, terrain=mission["terrain"],
                           motion_evidence=motion_evidence, cadence_steps=steps if cadence_s or mc_battery else (),
-                          perception_tick=perception_tick)
+                          perception_tick=perception_tick, **fence_options)
     if getattr(args, "goal_mode", False):
         built.attach_goal()
     return built

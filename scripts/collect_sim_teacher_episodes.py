@@ -7488,15 +7488,15 @@ def run_episode(
                 _progress("mover_driver_started", command=mover_driver["command"])
                 _wait_for_mover_driver_start(plan, environment, mover_driver)
                 _progress("mover_driver_initial_visibility_ready")
-            if stabilization_target:
-                # GIMBAL_MANAGER_SET_ATTITUDE requires the MAVLink 2 dialect.
+            needs_mavlink2 = stabilization_target or getattr(x1_scenario, "no_fly_enabled", False)
+            if needs_mavlink2:
+                # Gimbal commands and the fence mission_type extension require MAVLink 2.
                 os.environ["MAVLINK20"] = "1"
             try:
                 from pymavlink import mavutil
             except ImportError as exc:
                 raise RuntimeError("pymavlink is required for a real SIM episode") from exc
-            if (stabilization_target
-                    and mavutil.mavlink.WIRE_PROTOCOL_VERSION != "2.0"):
+            if needs_mavlink2 and mavutil.mavlink.WIRE_PROTOCOL_VERSION != "2.0":
                 mavutil.set_dialect(mavutil.current_dialect)
             telemetry_connection = mavutil.mavlink_connection(
                 sim_udpin_endpoint(plan.telemetry_port, mode=plan.sim_network),
