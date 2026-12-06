@@ -1,5 +1,6 @@
 import json
 from hashlib import sha256
+import json
 from pathlib import Path
 
 import pytest
@@ -8,11 +9,14 @@ from scripts import generate_x1_assumed_sim_bounds as assumptions
 from scripts.x1_mc_native_energy import audit_native_energy
 
 
-def test_long57_counter_companion_requires_independent_review():
+def test_long57_counter_companion_is_bound_to_its_independent_review():
     path = Path("configs/simulation/x1-sitl-electrical-counter-return-long-57.json")
     bounds = assumptions.load_electrical_counter_bounds(path)
     assert bounds.sha256 == sha256(path.read_bytes()).hexdigest()
-    assert bounds.review_sha256 is None
+    approval = path.with_suffix(".validation.json")
+    assert approval.is_file()
+    assert bounds.review_sha256 is not None  # exact-byte approval record from the independent reviewer
+    assert json.loads(approval.read_text())["bounds_sha256"] == bounds.sha256
     with pytest.raises(ValueError, match="differ from the generated"):
         assumptions.load_electrical_counter_bounds(
             path, profile_id=assumptions.MC_SHORT_RETURN_PROFILE
