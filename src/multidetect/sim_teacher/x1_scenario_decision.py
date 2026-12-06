@@ -98,8 +98,17 @@ def constrained_json_schema(tools, menu_plan=None):
 
 
 def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_decision=False,
-                    retask_cpu_decision=False, retask_deferred=False, constrained_json=False):
+                    retask_cpu_decision=False, retask_deferred=False, constrained_json=False, orin_emu=None):
     """Return a backend that can synchronously audit each outbound model turn."""
+    if orin_emu is not None:
+        if retask_cpu_decision or retask_deferred or fl17_cpu_decision:
+            raise ValueError("orin-emu requires a GPU decision backend")
+        from .x1_orin_emu import DEVICE, paced_completion
+
+        device_info = {"decision_device": DEVICE}
+    else:
+        device_info = {}
+
     def post(request):
         rendered = render_x1_request(task=sentence, base_request=request)
         tools = ""
@@ -158,13 +167,18 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
             identity = {"request_id": request.get("request_id"), "call_index": call_index}
             _emit_audit(audit, kind="turn_sent", **identity, request=request,
                         messages=body["messages"], body=body, body_json=req.data.decode("utf-8"),
-                        **({"sent_monotonic_ns": time.monotonic_ns()} if fl17_cpu_decision or retask_cpu_decision else {}))
+                        **({"sent_monotonic_ns": time.monotonic_ns()} if fl17_cpu_decision or retask_cpu_decision else {}),
+                        **device_info)
             started_ns = time.monotonic_ns()
         wire = None
         backend_error = None
+        pacing = {}
         try:
-            with urlopen(req, timeout=timeout_s) as response:
-                wire = json.loads(response.read(65_536))["choices"][0]["message"]["content"]
+            if orin_emu is None:
+                with urlopen(req, timeout=timeout_s) as response:
+                    wire = json.loads(response.read(65_536))["choices"][0]["message"]["content"]
+            else:
+                wire = paced_completion(req, timeout_s=timeout_s, profile=orin_emu, audit=pacing)
         except Exception as exc:
             if audit is not None:
                 backend_error = {"type": type(exc).__name__, "message": str(exc)}
@@ -174,7 +188,8 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
                 _emit_audit(audit, kind="turn_result", **identity,
                             latency_ms=(time.monotonic_ns() - started_ns) / 1_000_000,
                             **({"http_timeout_s": timeout_s} if fl17_cpu_decision or retask_cpu_decision else {}),
-                            model_output=wire if backend_error is None else None, backend_error=backend_error)
+                            model_output=wire if backend_error is None else None, backend_error=backend_error,
+                            **device_info, **pacing)
         return wire
     post.x1_wire_version = wire_version
     post.x1_task = sentence

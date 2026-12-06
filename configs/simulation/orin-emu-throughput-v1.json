@@ -1,0 +1,21 @@
+{
+  "schema": "x1-orin-emu-throughput-v1",
+  "prefill": {
+    "tokens_per_s": 40.0,
+    "status": "to_be_calibrated_on_device",
+    "source": "ASSUMPTION: no measured public Altair prefill figure. A serialized full-weight reread at 68 GB/s and 1,258,664,832 bytes per pass is about 54 passes/s before Vega, KV and kernel overhead. Prompt batching reuses weights but raises compute demand. Use 40 tok/s as a conservative planning proxy pending measurements with Vega running."
+  },
+  "decode": {
+    "tokens_per_s": 22.13,
+    "status": "scaled_estimate_to_be_calibrated_on_device",
+    "source": "38 tok/s community llama.cpp decode reference for Cosmos-Reason2-2B / Qwen3-VL-2B Q4_K_M, 4096 ctx, Orin Nano Super 8GB MAXN_SUPER. Scale by 68/102 GB/s for non-Super vs Super and by projected Altair Q4_K_M over measured Altair Q5_K_M file size. NVIDIA's 43.07 tok/s MLC INT4 Llama 3.2 3B is a cross-check only.",
+    "formula": "38 * (68 / 102) * (1099629440 / 1258664832) = 22.13240 tok/s, rounded down to 22.13",
+    "q4_k_m_projected_file_bytes": 1099629440,
+    "q4_k_m_size_source": "CPU llama.cpp b11998 quantizer --dry-run --allow-requantize on p4b seed 57, 1,091,380,480 aligned tensor bytes from the dry-run tensor types and GGUF dimensions, plus the Q5 GGUF's 8,248,960-byte metadata and tensor table offset. Q4 file size is projected, with unchanged metadata layout.",
+    "q5_k_m_file_bytes": 1258664832,
+    "q5_k_m_size_source": "Local stat: p4b seeds 31, 43, and 57 lfm3-omni-2b-Q5_K_M.gguf exports",
+    "benchmark": "https://github.com/hokwangchoi/jetson-orin-nano-benchmarks",
+    "nvidia_reference": "https://developer.nvidia.com/blog/?p=93942",
+    "bandwidth_reference": "https://www.nvidia.com/en-us/autonomous-machines/embedded-systems/jetson-orin/"
+  }
+}

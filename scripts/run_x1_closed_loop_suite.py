@@ -25,12 +25,15 @@ from multidetect.autonomy.x1_retask_menu import AUTHORIZED_TASK  # noqa: E402
 from multidetect.autonomy.x1_sitl_policy import MC_RETURN_57_CASES  # noqa: E402
 from scripts import generate_x1_assumed_sim_bounds as assumptions  # noqa: E402
 from scripts import x1_propulsion_lowpad as lowpad  # noqa: E402
+from multidetect.sim_teacher import x1_orin_emu as orin  # noqa: E402
 
 SITE = "rw_farm_iowa_w6km"
 WORLD = f"{SITE}__clear_noon"
 SCENARIO = f"configs/scenarios/realworld/delta_tailsitter_gimbal_cam/{WORLD}.scenario.json"
 INSTALL = Path("/data/projects/Multi-Detect-env/Multi-Detect")
 LLAMA = INSTALL / "artifacts/cache/llama-cpp/b11552/llama-server"
+ORIN_LLAMA = Path("/data/scratch/llama-b11998/build-cuda/bin/llama-server")
+ORIN_PROFILE = ROOT / "configs/simulation/orin-emu-throughput-v1.json"
 ARCHIVE = Path("/data/scratch/x1-scn-run")
 ASSETS = Path("/data/datasets/multidetect-sim-assets/wide-collect/assets") / SITE
 WORLD_ROOT = Path("/data/scratch/cx-wc-sampling/.tmp/x1-iowa-world")
@@ -208,6 +211,18 @@ class Server:
         self.args = args
         self.root = root
         self.process = None
+        self.orin_profile = getattr(args, "orin_profile", None)
+        self.orin_receipt = None
+
+    def check_orin_memory(self, stage):
+        if self.orin_receipt is None:
+            return
+        receipt = orin.verify_gpu_memory(self.process.pid)
+        self.orin_receipt["memory_checks"].append({"stage": stage, **receipt})
+        self.orin_receipt["admission"] = "passed" if receipt["passed"] else "failed_closed"
+        write_json(self.root / "orin-emu.json", self.orin_receipt)
+        if not receipt["passed"]:
+            raise RuntimeError(f"Orin GPU memory check failed at {stage}: {receipt['error']}")
 
     def __enter__(self):
         port = self.args.port
@@ -220,9 +235,23 @@ class Server:
         command = [str(self.args.llama_server), "-m", str(self.args.checkpoint), "--host", "127.0.0.1",
                    "--port", str(port), "-ngl", "0" if cuda is None else "all", "-c", "8192",
                    "-np", "1", "--no-webui", "--cache-ram", "0"]
+        if self.orin_profile is not None:
+            projector = self.args.checkpoint.with_name(orin.MMPROJ_NAME)
+            command = command[:7] + list(orin.CUDA_FLAGS) + ["--mmproj", str(projector)]
         if cuda is None:
             command += ["--device", "none"]
         try:
+            if self.orin_profile is not None:
+                self.orin_receipt = {"basis": "ASSUMED_SIM", "decision_device": orin.DEVICE,
+                                     "admission": "pending", "memory_checks": [],
+                                     "cap_bytes": orin.CAP_BYTES, "argv": command}
+                profile = orin.Profile.load(self.orin_profile)
+                self.orin_receipt.update(profile={"path": str(profile.path), "sha256": profile.sha256,
+                                                  "prefill_tokens_per_s": profile.prefill_tokens_per_s,
+                                                  "decode_tokens_per_s": profile.decode_tokens_per_s},
+                                         checkpoint=orin.gguf_identity(self.args.checkpoint, orin.CHECKPOINT_NAME),
+                                         mmproj=orin.gguf_identity(projector, orin.MMPROJ_NAME))
+                write_json(self.root / "orin-emu.json", self.orin_receipt)
             with (self.root / "llama-server.log").open("wb") as log:
                 self.process = subprocess.Popen(command, cwd=self.args.llama_server.parent, env=env,
                                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -235,14 +264,20 @@ class Server:
                     raise RuntimeError(f"llama-server exited with {self.process.returncode}")
                 try:
                     health = local_json(port, "/health", timeout=min(1, remaining))
-                    if health.get("status") == "ok" and self.process.poll() is None:
-                        return self
                 except (OSError, ValueError):
-                    pass
+                    health = {}
+                if health.get("status") == "ok" and self.process.poll() is None:
+                    self.check_orin_memory("after_model_load")
+                    return self
                 time.sleep(min(.2, max(0, deadline - time.monotonic())))
             raise TimeoutError("llama-server readiness deadline")
-        except BaseException:
-            self.__exit__(None, None, None)
+        except BaseException as exc:
+            try:
+                if self.orin_receipt is not None:
+                    self.orin_receipt.update(admission="failed_closed", error=f"{type(exc).__name__}: {exc}")
+                    write_json(self.root / "orin-emu.json", self.orin_receipt)
+            finally:
+                self.__exit__(None, None, None)
             raise
 
     def __exit__(self, *exc):
@@ -279,6 +314,14 @@ def run_worker(spec):
 
     case, args = spec["case"], spec["args"]
     output = Path(spec["attempt_dir"])
+    demo_options = {}
+    if args.get("orin_profile") is not None:
+        profile = orin.Profile.load(args["orin_profile"])
+        receipt = read_json(output.parent.parent / "orin-emu.json")
+        if (receipt["admission"] != "passed" or receipt["profile"]["sha256"] != profile.sha256
+                or receipt["checkpoint"]["path"] != args["checkpoint"]):
+            raise ValueError("Orin worker inputs do not match the admitted server and profile")
+        demo_options["orin_emu"] = profile
     wire_v2 = args.get('decision_wire_v2', False)
     mc_profile = assumptions.MC_BATTERY_CASE_PROFILES.get(case['id']) if wire_v2 else None
     mc_battery = mc_profile is not None
@@ -373,9 +416,14 @@ def run_worker(spec):
     # come from the live decision endpoint, independently of this planner.
     post = (demo.recorded_backend(RETASK_EVENT_LAUNCH_PLAN) if retask_event
             else shared_planner(args["port"], args["planner_timeout_s"]))
-    rc = demo.main([*common, "--plan-only", "--output", str(output / "preflight")], shared_post=post)
+    rc = demo.main([*common, "--plan-only", "--output", str(output / "preflight")], shared_post=post, **demo_options)
     if rc:
         return rc
+    if demo_options:
+        memory = orin.verify_gpu_memory(receipt["memory_checks"][0]["pid"])
+        write_json(output / "orin-emu-after-planner.json", {"stage": "after_planner", **memory})
+        if not memory["passed"]:
+            raise RuntimeError(f"Orin GPU memory check failed after planner: {memory['error']}")
     if args["plan_only"] and not (retask_event or case.get("assumed_bounds") == CORRIDOR_BOUNDS):
         return 0
     preflight = read_json(output / "preflight/result.json")
@@ -397,7 +445,7 @@ def run_worker(spec):
     x1_site_evidence.write_bounds(bounds, preflight, read_json(Path(args["site_inventory"])))
     common += ["--live-evidence-bounds", str(bounds)]
     return demo.main([*common, "--decision-audit", str(output / "decisions.jsonl"),
-                      "--output", str(output / "flight")], shared_post=post)
+                      "--output", str(output / "flight")], shared_post=post, **demo_options)
 
 
 def read_trace(path, *, loads=json.loads):
@@ -861,7 +909,7 @@ def parse_args(argv=None):
     parser.add_argument("--mission-first", action="store_true",
                         help="use the mission-first SITL template on corridor-dogleg only")
     parser.add_argument("--checkpoint", type=lambda path: Path(path).resolve())
-    parser.add_argument("--llama-server", type=lambda path: Path(path).resolve(), default=LLAMA)
+    parser.add_argument("--llama-server", type=lambda path: Path(path).resolve())
     parser.add_argument("--cuda-device", type=int, help="physical CUDA index for Altair (default: CPU)")
     parser.add_argument("--port", type=int, default=9957, help="single port for planning and decision requests")
     parser.add_argument("--slot", action="append", type=int, choices=(5, 6, 7))
@@ -887,6 +935,10 @@ def parse_args(argv=None):
                         help="SITL decode option: constrain each model turn with a llama.cpp JSON schema (default off)")
     parser.add_argument("--retask-deferred", action="store_true",
                         help="SITL-only: open the retask ticket at the start of the last FW leg (needs --retask-cpu-decision)")
+    parser.add_argument("--decision-device", choices=(orin.DEVICE,),
+                        help="SITL-only Orin GPU memory and model timing emulation")
+    parser.add_argument("--orin-profile", type=lambda path: Path(path).resolve(),
+                        help="replace the default Orin throughput profile with a calibrated JSON file")
     parser.add_argument("--output", type=lambda path: Path(path).resolve())
     parser.add_argument("--plan-only", action="store_true", help="run the real planner and plan-only validation")
     parser.add_argument('--wire-v2', action='store_true',
@@ -931,6 +983,20 @@ def parse_args(argv=None):
         parser.error("--retask-cpu-decision requires --wire-v2, CPU and only the evidence-follow-event-v2 case")
     if args.retask_deferred and not args.retask_cpu_decision:
         parser.error("--retask-deferred requires --retask-cpu-decision")
+    if args.decision_device == orin.DEVICE:
+        if (not (args.goal_mode and all(case.assumed for case in selected)) or args.cuda_device is None
+                or args.retask_cpu_decision or args.retask_deferred or args.fl17_cpu_decision
+                or (args.plan_only and args.retask_variant is not None)):
+            parser.error("--decision-device orin-emu requires --goal-mode and only ASSUMED_SIM cases, --cuda-device, "
+                         "and a live model (excludes CPU decision and recorded plan modes)")
+        args.orin_profile = args.orin_profile or ORIN_PROFILE
+        try:
+            orin.Profile.load(args.orin_profile)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+    elif args.orin_profile is not None:
+        parser.error("--orin-profile requires --decision-device orin-emu")
+    args.llama_server = args.llama_server or (ORIN_LLAMA if args.orin_profile is not None else LLAMA)
     args.slots = tuple(args.slot or (7, 6, 5))
     if len(set(args.slots)) != len(args.slots):
         parser.error("--slot values must be unique")
@@ -1051,6 +1117,8 @@ def main(argv=None):
                                                 server_alive=lambda: server is None or server.process.poll() is None)
                 records.append(record)
                 failures.extend(harvest_rows)
+                if server is not None:
+                    server.check_orin_memory(f"after_case:{case.id}")
     except KeyboardInterrupt:
         error = "interrupted"
     except (OSError, ValueError, RuntimeError) as exc:

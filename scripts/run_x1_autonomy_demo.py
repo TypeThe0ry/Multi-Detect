@@ -900,7 +900,9 @@ def make_scenario(args, mission, steps, record):
         decision_sentence = getattr(args, "decision_sentence", None) or args.sentence
         fl17_cpu_decision = getattr(args, "fl17_cpu_decision", False)
         retask_cpu_decision = getattr(args, "retask_cpu_decision", False)
+        orin_emu = getattr(args, "orin_emu", None)
         backend = (llama_decisions(args.decision_port, decision_sentence,
+                                   **({} if orin_emu is None else {"orin_emu": orin_emu}),
                                    **({} if audit_sink is None else {"audit": audit_sink}),
                                    **({"wire_version": 2} if visible_wire else {}),
                                    **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}),
@@ -1801,7 +1803,7 @@ def run(args, *, post, launch=fly):
         print(result)
 
 
-def main(argv=None, *, shared_post=None):
+def main(argv=None, *, shared_post=None, orin_emu=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sentence", required=True)
     parser.add_argument("--decision-sentence", metavar="TEXT",
@@ -1858,6 +1860,12 @@ def main(argv=None, *, shared_post=None):
     parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
                         help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if orin_emu is not None:
+        if (shared_post is None or args.decision_port is None or args.decision_port != args.planner_port
+                or args.assumed_sim_bounds is None or args.recorded_retask is not None
+                or not args.goal_mode):
+            parser.error("orin-emu requires the suite-owned ASSUMED_SIM CUDA server")
+        args.orin_emu = orin_emu
     if args.retask_variant is not None and args.mission_first_profile != assumptions.RETASK_EVENT_PROFILE_ID:
         parser.error("--retask-variant requires the evidence-follow-event-v2 profile")
     if not math.isfinite(args.decision_cadence_s) or args.decision_cadence_s < 0:
