@@ -488,7 +488,8 @@ class PhaseCellScenario(CollectorScenario):
                 or (floor is not None and require_floor and pct != floor and not settled_disarm)):
             self.abort('battery_floor', stream_ages_ms=stream_ages)
         control = bool(ext.get('vtol_state') == 3 and ext.get('landed_state') == 2 and armed)
-        if not control and not (allow_ground and ext.get('vtol_state') == 3 and ext.get('landed_state') == 1):
+        # After the native command (allow_ground) PX4 reports landed_state 4 (LANDING) while AUTO.LAND/RTL descends, then 1.
+        if not control and not (allow_ground and ext.get('vtol_state') == 3 and ext.get('landed_state') in (1, 4)):
             self.abort('airborne_mc_unconfirmed', stream_ages_ms=stream_ages)
         point = (*self.site.terrain.local_from_wgs84(global_row['lat'] / 1e7, global_row['lon'] / 1e7),
                  global_row['alt'] / 1000)
