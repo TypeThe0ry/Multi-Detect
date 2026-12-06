@@ -899,6 +899,9 @@ def make_scenario(args, mission, steps, record):
 
             def audit_sink(row):
                 with lock, audit_path.open("a", encoding="utf-8") as handle:
+                    basis = getattr(args, "orin_emu_basis", None)
+                    if basis is not None:
+                        row = {**row, "orin_emu_basis": basis}
                     handle.write(json.dumps(row, allow_nan=False) + "\n")
         decision_sentence = getattr(args, "decision_sentence", None) or args.sentence
         fl17_cpu_decision = getattr(args, "fl17_cpu_decision", False)
@@ -1481,6 +1484,8 @@ def run(args, *, post, launch=fly):
               "flight": {"status": "not_started", "takeoff": None, "waypoints_reached": [],
                          "return_home": None, "landing": None}, "safety": {}, "markers": []}
     result = args.output / "result.json"
+    if getattr(args, "orin_emu_basis", None) is not None:
+        record.update(decision_device="orin-emu", orin_emu_basis=args.orin_emu_basis)
     try:
         faults = ()
         cadence_s = getattr(args, "decision_cadence_s", 0)
@@ -1822,7 +1827,7 @@ def run(args, *, post, launch=fly):
         print(result)
 
 
-def main(argv=None, *, shared_post=None, orin_emu=None):
+def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sentence", required=True)
     parser.add_argument("--decision-sentence", metavar="TEXT",
@@ -1880,9 +1885,24 @@ def main(argv=None, *, shared_post=None, orin_emu=None):
     args = parser.parse_args(argv)
     if orin_emu is not None:
         if (shared_post is None or args.decision_port is None or args.decision_port != args.planner_port
-                or args.assumed_sim_bounds is None or args.recorded_retask is not None
-                or not args.retask_deferred_gpu):
-            parser.error("orin-emu requires the suite-owned ASSUMED_SIM CUDA server")
+                or args.recorded_retask is not None):
+            parser.error("orin-emu requires the suite-owned CUDA server")
+        if orin_emu_goal_case is None:
+            if args.assumed_sim_bounds is None or not args.retask_deferred_gpu:
+                parser.error("orin-emu requires the suite-owned ASSUMED_SIM CUDA server")
+        else:
+            from multidetect.sim_teacher.x1_orin_emu import UNBOUND_GOAL_BASIS, UNBOUND_GOAL_CASES
+
+            if (not getattr(args, "goal_mode", False) or orin_emu_goal_case not in UNBOUND_GOAL_CASES
+                    or args.goal_scenario != UNBOUND_GOAL_CASES[orin_emu_goal_case]
+                    or args.inject_fault != [orin_emu_goal_case] or args.contingency_scenario is None
+                    or args.checkpoint is None or args.assumed_sim_bounds is not None
+                    or args.mission_first_profile is not None or args.fw_rtl_host_manifest is not None
+                    or args.decision_wire_v2 or args.decision_session_wire_version != 1
+                    or args.retask_deferred_gpu or args.retask_cpu_decision or args.retask_deferred
+                    or args.fl17_cpu_decision or args.retask_variant is not None):
+                parser.error("orin-emu goal scenario requires unbound, suite-owned goal-mode admission")
+            args.orin_emu_basis = UNBOUND_GOAL_BASIS
         args.orin_emu = orin_emu
     if args.retask_variant is not None and args.mission_first_profile != assumptions.RETASK_EVENT_PROFILE_ID:
         parser.error("--retask-variant requires the evidence-follow-event-v2 profile")

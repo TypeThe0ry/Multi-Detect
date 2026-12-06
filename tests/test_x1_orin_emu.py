@@ -1,3 +1,4 @@
+from dataclasses import asdict
 import hashlib
 import io
 import json
@@ -129,9 +130,7 @@ def test_profile_provenance_and_custom_rates(tmp_path, profile):
 
 
 def suite_argv():
-    mode = ["--goal-mode"] if '--goal-mode' in Path(suite.__file__).read_text() else ["--retask-deferred-gpu"]
-    return ["--list-cases", "--wire-v2", "--case", suite.RETASK_EVENT_CASE if hasattr(suite, "RETASK_EVENT_CASE")
-            else suite.assumptions.RETASK_EVENT_CASE, *mode]
+    return ["--list-cases", "--wire-v2", "--case", suite.assumptions.RETASK_EVENT_CASE, "--retask-deferred-gpu"]
 
 
 def test_cli_opt_in_preserves_existing_controls():
@@ -157,12 +156,13 @@ def test_cli_rejects_incomplete_or_conflicting_modes(args):
     assert exc.value.code == 2
 
 
-def test_launch_fails_closed_and_records_actual_model_hash(tmp_path, monkeypatch, profile):
+@pytest.mark.parametrize("basis", [None, orin.UNBOUND_GOAL_BASIS])
+def test_launch_fails_closed_and_records_actual_model_hash(tmp_path, monkeypatch, profile, basis):
     path = tmp_path / orin.CHECKPOINT_NAME
     path.write_bytes(b"GGUF model")
     path.with_name(orin.MMPROJ_NAME).write_bytes(b"GGUF projector")
     args = SimpleNamespace(port=1, checkpoint=path, llama_server=Path("/unused/llama-server"),
-                           cuda_device=0, orin_profile=profile.path, startup_timeout_s=1)
+                           cuda_device=0, orin_profile=profile.path, startup_timeout_s=1, orin_emu_basis=basis)
     process = SimpleNamespace(pid=42, poll=lambda: None)
     monkeypatch.setattr(suite.socket, "socket", lambda: _FakeSocket())
     monkeypatch.setattr(suite.subprocess, "Popen", lambda *a, **kw: process)
@@ -174,6 +174,7 @@ def test_launch_fails_closed_and_records_actual_model_hash(tmp_path, monkeypatch
         with suite.Server(args, tmp_path):
             pytest.fail("a failed memory check must never admit a worker")
     receipt = json.loads((tmp_path / "orin-emu.json").read_bytes())
+    assert receipt["basis"] == (basis or "ASSUMED_SIM") and receipt.get("orin_emu_basis") == basis
     assert receipt["admission"] == "failed_closed" and receipt["memory_checks"][0]["stage"] == "after_model_load"
     assert receipt["checkpoint"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     assert receipt["checkpoint"]["bytes"] == path.stat().st_size
@@ -210,3 +211,119 @@ def test_backend_records_orin_device_and_timing_without_affecting_control(monkey
     assert rows[-1]["n_prompt_tokens"] == rows[-1]["n_decode_tokens"] == 2
     with pytest.raises(ValueError, match="requires a GPU"):
         decision.llama_decisions(1, "survey", orin_emu=profile, retask_cpu_decision=True)
+
+
+GOAL_ORIN = ["--goal-mode", "--decision-device", "orin-emu", "--cuda-device", "0"]
+GOAL_SCENARIOS = [("target_lost", "occlusion"), ("wind_step", "weather"), ("no_fly", "nofly")]
+
+
+@pytest.mark.parametrize("fault,scenario", GOAL_SCENARIOS)
+def test_goal_orin_cli_admits_only_selected_unbound_case(fault, scenario):
+    args, cases = suite.parse_args(["--list-cases", "--case", fault, *GOAL_ORIN])
+    assert args.orin_profile == suite.ORIN_PROFILE
+    assert args.orin_emu_basis == "simulated_throttle_estimated_rates_not_assumed_sim_bound"
+    assert [(case.id, case.fault, case.assumed, case.assumed_bounds) for case in cases] == [
+        (fault, fault, False, None)]
+    assert Path(cases[0].schedule).name == f"x1-goal-{scenario}-faults-v1.json"
+
+
+@pytest.mark.parametrize("argv", [
+    ["--case", "target_lost", *GOAL_ORIN[1:]],
+    ["--case", "target_lost", "--goal-mode", "--cuda-device", "0"],
+    ["--case", "target_lost", *GOAL_ORIN[:-2]],
+    ["--case", "target_lost", *GOAL_ORIN, "--wire-v2"],
+    ["--case", "target_lost", *GOAL_ORIN, "--mission-first"],
+    ["--case", "target_lost", *GOAL_ORIN, "--retask-cpu-decision"],
+    ["--case", "target_lost", "--case", "no_fly", *GOAL_ORIN],
+    ["--case", "ramped-wind", *GOAL_ORIN],
+    ["--case", "ramped-wind", *GOAL_ORIN[1:]],
+    ["--case", "long-range-wind", *GOAL_ORIN],
+    ["--case", "corridor-dogleg", "--wire-v2", *GOAL_ORIN[1:]],
+    ["--case", suite.assumptions.RETASK_EVENT_CASE, "--wire-v2", *GOAL_ORIN],
+    ["--case", suite.assumptions.RETASK_EVENT_CASE, "--wire-v2", *GOAL_ORIN[1:]],
+    GOAL_ORIN,
+])
+def test_goal_orin_cli_rejects_unscoped_and_bound_modes(argv):
+    with pytest.raises(SystemExit) as exc:
+        suite.parse_args(["--list-cases", *argv])
+    assert exc.value.code == 2
+
+
+def test_empty_allowlist_retires_relaxed_admission(monkeypatch):
+    monkeypatch.setattr(orin, "UNBOUND_GOAL_CASES", {})
+    with pytest.raises(SystemExit) as exc:
+        suite.parse_args(["--list-cases", "--case", "target_lost", *GOAL_ORIN])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("fault,scenario", GOAL_SCENARIOS)
+@pytest.mark.parametrize("cap_status", ["pass", "over", "missing", "wrong_scope"])
+def test_goal_orin_worker_uses_goal_flags_and_fails_closed(profile, tmp_path, monkeypatch, fault, scenario, cap_status):
+    from scripts import run_x1_autonomy_demo as demo
+    from scripts.realworld import x1_site_evidence
+
+    args, cases = suite.parse_args(["--list-cases", "--case", fault, *GOAL_ORIN])
+    args.checkpoint = tmp_path / orin.CHECKPOINT_NAME
+    suiteroot = tmp_path / "run"
+    attempt = suiteroot / fault / "attempt-01"
+    attempt.mkdir(parents=True)
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text('{}')
+    args.site_inventory = inventory
+    spec = {"case": asdict(cases[0]), "slot": 6, "attempt_dir": str(attempt), "args": {
+        key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}}
+    spec = json.loads(json.dumps(spec))  # worker.json serializes tuple fields as lists
+    receipt = {"admission": "passed", "profile": {"sha256": profile.sha256},
+               "basis": "ASSUMED_SIM" if cap_status == "wrong_scope" else orin.UNBOUND_GOAL_BASIS,
+               "checkpoint": {"path": str(args.checkpoint)}, "memory_checks": [{"pid": 42}]}
+    suite.write_json(suiteroot / "orin-emu.json", receipt)
+    calls = []
+
+    def fake_demo(argv, *, shared_post, orin_emu, orin_emu_goal_case):
+        assert orin_emu == profile and orin_emu_goal_case == fault
+        assert argv[argv.index("--goal-scenario") + 1] == scenario
+        assert argv[argv.index("--inject-fault") + 1] == fault
+        assert "--goal-mode" in argv and "--assumed-sim-bounds" not in argv
+        assert "--decision-wire-v2" not in argv and "--retask-deferred-gpu" not in argv
+        if fault == "wind_step":
+            assert "--wind-airspeed-plugin" in argv
+        calls.append(argv)
+        output = Path(argv[argv.index("--output") + 1])
+        output.mkdir()
+        (output / "result.json").write_text('{}')
+        return 0
+
+    monkeypatch.setattr(demo, "main", fake_demo)
+    monkeypatch.setattr(x1_site_evidence, "write_bounds", lambda *_: None)
+    memory = {"pid": 42, "passed": cap_status == "pass", "error": cap_status}
+    monkeypatch.setattr(orin, "verify_gpu_memory", lambda pid: memory if pid == 42 else pytest.fail("wrong PID"))
+    if cap_status == "wrong_scope":
+        with pytest.raises(ValueError, match="admitted server and profile"):
+            suite.run_worker(spec)
+        assert not calls
+        return
+    if cap_status == "pass":
+        assert suite.run_worker(spec) == 0
+        assert len(calls) == 2 and "--decision-audit" in calls[-1]
+    else:
+        with pytest.raises(RuntimeError, match="failed after planner"):
+            suite.run_worker(spec)
+        assert len(calls) == 1 and "--plan-only" in calls[0]
+    after_planner = suite.read_json(attempt / "orin-emu-after-planner.json")
+    assert after_planner["passed"] is (cap_status == "pass")
+    assert after_planner["orin_emu_basis"] == orin.UNBOUND_GOAL_BASIS
+
+
+def test_goal_orin_bound_worker_cannot_use_unbound_receipt(tmp_path):
+    args, cases = suite.parse_args(["--list-cases", "--case", "target_lost", *GOAL_ORIN])
+    for bounds in (dict(assumed=True), dict(assumed_bounds="bounds.json")):
+        spec = {"case": {**asdict(cases[0]), **bounds}, "args": vars(args), "attempt_dir": str(tmp_path)}
+        with pytest.raises(ValueError, match="explicit unbound Orin admission"):
+            suite.run_worker(spec)
+
+
+def test_goal_orin_error_summary_keeps_label(tmp_path):
+    summary = suite.summarize(tmp_path, [], [], "over cap", orin_emu_basis=orin.UNBOUND_GOAL_BASIS)
+    assert summary["decision_device"] == orin.DEVICE and summary["error"] == "over cap"
+    assert suite.read_json(tmp_path / "summary.json")["orin_emu_basis"] == orin.UNBOUND_GOAL_BASIS
+    assert orin.UNBOUND_GOAL_BASIS in (tmp_path / "summary.md").read_text()
