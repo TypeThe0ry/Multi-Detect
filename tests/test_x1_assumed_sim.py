@@ -74,8 +74,9 @@ def test_production_import_and_cli_opt_in_are_confined_to_the_scenario_runner():
         "allow_assumed_sim": {"scripts/run_x1_autonomy_demo.py"},
         "--assumed-sim-bounds": {"scripts/run_x1_autonomy_demo.py"},
         "--enable-sitl-phase-cell": {"scripts/x1_phase_cell_collect.py"},
-        "x1_phase_cell_scenario": {"scripts/x1_phase_cell_collect.py", "scripts/x1_phase_cell_audit.py"},
-        "x1_phase_cell_collect": {"scripts/x1_phase_cell_audit.py"},
+        "x1_phase_cell_scenario": {"scripts/x1_phase_cell_collect.py", "scripts/x1_phase_cell_audit.py",
+                                   "scripts/x1_phase_cell_plans.py"},
+        "x1_phase_cell_collect": {"scripts/x1_phase_cell_audit.py", "scripts/x1_phase_cell_plans.py"},
     }
     references = {name: set() for name in expected}
     modules = ("generate_x1_assumed_sim_bounds", "x1_phase_cell_scenario", "x1_phase_cell_collect")

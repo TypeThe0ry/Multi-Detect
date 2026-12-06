@@ -40,15 +40,77 @@ def read_rows(path):
         return [json.loads(line) for line in stream]
 
 
-def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_receipt):
-    from multidetect.autonomy.mission_package import load_mission_package
+def _require(check_name, predicate, *args, **kwargs):
+    return predicate(*args, **kwargs)
+
+
+def check_static_geometry(scope, plan, site, survey, package, profile, template, *, check=_require):
+    """Run the collector's prelaunch sweep, with an optional offline check recorder."""
     from multidetect.autonomy.x1_mission import _terrain_bounds
     from multidetect.sim_teacher.x1_live_clearance import _clearance
+    from scripts import run_x1_autonomy_demo as demo
+    from scripts.x1_closed_loop_mc import _check_mc_budget, _check_sweep
+
+    home = scope['inherited_physical_inputs']['home_ne_amsl_m']
+    safety_policy = site.source['mission_compile_runtime']['safety_policy']
+
+    def check_box(box, north, east):
+        clearance = _clearance(box, survey['obstacle_coverage'], survey['obstacles'])
+        centre = demo.GeoPoint.from_mapping(safety_policy['geofence_center'])
+        fence = site.terrain.local_from_wgs84(centre.latitude_deg, centre.longitude_deg)
+        radius = max(hypot(n - fence[0], e - fence[1]) for n, e in zip(north, east, strict=True))
+        altitude = box[5] - home[2]
+        if (clearance is None or clearance <= 0 or radius >= safety_policy['geofence_radius_m']
+                or altitude > safety_policy['maximum_relative_altitude_m']):
+            raise ValueError(f'phase_cell_survey_veto: clearance={clearance}, '
+                             f'fence_radius={radius:g}, relative_altitude={altitude:g}')
+        return dict(box=box, clearance_m=clearance, fence_radius_m=radius, relative_altitude_m=altitude)
+
+    def check_terrain(box):
+        ceiling = _terrain_bounds(site.terrain, box[:4])[1] + template['dem_error_m']['value']
+        if ceiling >= box[4]:
+            raise ValueError(f'phase_cell_terrain_clearance_veto: terrain_upper={ceiling:g}, '
+                             f'tube_lower={box[4]:g}')
+        return box[4] - ceiling
+
+    stage = plan['staging']
+    # Keep the original geometric survey and pad checks. Include capture runout,
+    # return transit and terminal tracking padding in the independent sweep.
+    rtl = template['native']['return']['3']['value']['legs']
+    lateral_pad = rtl[0]['padding_ne_m']
+    vertical_pad = rtl[0]['padding_alt_m']
+    start = min(0, stage['limit_along_m'], stage['start_along_m'])
+    end = max(0, stage['limit_along_m'], stage['start_along_m'])
+    a, b = package.document['places']['poi:yard']
+    a, b = a / hypot(a, b), b / hypot(a, b)
+    height = plan['target']['height_m']
+    altitude = home[2] + height
+    radius = package.document['x1_planning']['max_distance_from_home_m']
+    for distance in (start, end):
+        if distance:
+            sweep = check(f'route_dem_{distance:g}_m', _check_sweep, package, site.terrain,
+                          home[:2], (a * distance, b * distance), radius, altitude)
+            if sweep is not None:
+                check(f'launch_budget_{distance:g}_m', _check_mc_budget, package, profile,
+                      height, sweep, long_return=True)
+    for label, lo, hi, zlo, zhi, pad in (
+        ('transit', start, end, altitude - vertical_pad, altitude + vertical_pad, lateral_pad),
+        ('pad', 0, 0, home[2] - scope['pad']['elevation_error_m'], altitude + vertical_pad, scope['pad']['radius_m']),
+    ):
+        north, east = zip(*((a * d + ne, b * d + ee) for d in (lo, hi)
+                            for ne in (-pad, pad) for ee in (-pad, pad)), strict=True)
+        box = (min(north), max(north), min(east), max(east), zlo, zhi)
+        check(f'{label}_obstacles_geofence', check_box, box, north, east)
+        if lo != hi:
+            check(f'{label}_terrain_clearance', check_terrain, box)
+
+
+def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_receipt):
+    from multidetect.autonomy.mission_package import load_mission_package
     from scripts import collect_sim_teacher_episodes as collector
     from scripts import run_x1_autonomy_demo as demo
     from scripts.realworld import long_range_flight as long_range
     from scripts.run_simulator_docker import resolve_px4_profile
-    from scripts.x1_closed_loop_mc import _check_mc_budget, _check_sweep
     from scripts.x1_phase_cell_scenario import MeasurementReadbacks, PhaseCellScenario
     from multidetect.sim_teacher.x1_scenario import load_schedule
 
@@ -85,46 +147,13 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
     if site.terrain.sample_local(*home[:2]).elevation_m != home[2]:
         raise ValueError('phase_cell_survey_home_mismatch')
     demo.verify_retask_home_survey(site.terrain, home[:2], template, survey)
-    stage = plan['staging']
-    # Keep the original geometric survey and pad checks. Include capture runout,
-    # return transit and terminal tracking padding in the independent sweep.
-    rtl = template['native']['return']['3']['value']['legs']
-    lateral_pad = rtl[0]['padding_ne_m']
-    vertical_pad = rtl[0]['padding_alt_m']
-    start = min(0, stage['limit_along_m'], stage['start_along_m'])
-    end = max(0, stage['limit_along_m'], stage['start_along_m'])
-    a, b = doc['places']['poi:yard']
-    a, b = a / hypot(a, b), b / hypot(a, b)
-    height = plan['target']['height_m']
-    altitude = home[2] + height
-    radius = doc['x1_planning']['max_distance_from_home_m']
-    safety_policy = site.source['mission_compile_runtime']['safety_policy']
-    for distance in (start, end):
-        if distance:
-            sweep = _check_sweep(package, site.terrain, home[:2], (a * distance, b * distance), radius, altitude)
-            _check_mc_budget(package, profile, height, sweep, long_return=True)
-    for lo, hi, zlo, zhi, pad in (
-        (start, end, altitude - vertical_pad, altitude + vertical_pad, lateral_pad),
-        (0, 0, home[2] - scope['pad']['elevation_error_m'], altitude + vertical_pad, scope['pad']['radius_m']),
-    ):
-        north, east = zip(*((a * d + ne, b * d + ee) for d in (lo, hi)
-                            for ne in (-pad, pad) for ee in (-pad, pad)), strict=True)
-        box = (min(north), max(north), min(east), max(east), zlo, zhi)
-        clearance = _clearance(box, survey['obstacle_coverage'], survey['obstacles'])
-        centre = demo.GeoPoint.from_mapping(safety_policy['geofence_center'])
-        fence = site.terrain.local_from_wgs84(centre.latitude_deg, centre.longitude_deg)
-        if (clearance is None or clearance <= 0
-                or any(hypot(n - fence[0], e - fence[1]) >= safety_policy['geofence_radius_m']
-                       for n, e in zip(north, east, strict=True))
-                or zhi - home[2] > safety_policy['maximum_relative_altitude_m']):
-            raise ValueError('phase_cell_survey_veto')
-        if lo != hi and _terrain_bounds(site.terrain, box[:4])[1] + template['dem_error_m']['value'] >= zlo:
-            raise ValueError('phase_cell_terrain_clearance_veto')
+    check_static_geometry(scope, plan, site, survey, package, profile, template)
     prearm = {**scope['parameters'], 'BAT1_CAPACITY': scope_api.pinned.SITL_BATTERY_CAPACITY_MAH,
               'SIM_BAT_DRAIN': template['battery']['value']['nominal_drain_s'],
               'SIM_BAT_MIN_PCT': template['battery']['value']['nominal_floor_pct']}
     mission = dict(airframe=demo.AIRFRAME, source=site.source, seed=pins['seed'], targets=[],
-                   geometry=SimpleNamespace(home=site.home, takeoff_altitude_m=height), terrain=site.terrain)
+                   geometry=SimpleNamespace(home=site.home, takeoff_altitude_m=plan['target']['height_m']),
+                   terrain=site.terrain)
     with long_range._preview_slot(args.slot):
         collector_plan = long_range.collection_plan(scenario_path, output / 'flight', args.slot, mission)
     collector_plan = replace(collector_plan, image=scope['image_id'], gpu_render=False, steps_per_episode=0,
