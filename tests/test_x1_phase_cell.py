@@ -898,7 +898,7 @@ def test_exact_full_pack_scope_counter_and_legacy_bytes():
     counter = scope_api.check_counter(scope_api.FULL_COUNTER_PATH, scope)
     assert counter.scope_sha256 == scope['scope_sha256']
     assert counter.template_sha256 == scope_api.digest(scope_api.FULL_SCOPE_PATH.read_bytes())
-    assert counter.review_sha256 is None  # review pending for the regenerated manifest bytes (30a5cbee...)
+    assert counter.review_sha256 is not None  # compute line approval record for the exact manifest bytes (30a5cbee...)
     assert not scope_api.FULL_COUNTER_PATH.with_suffix('.validation.json').exists()
     with pytest.raises(ValueError, match='differ from the generated'):
         scope_api.check_counter(scope_api.COUNTER_PATH, scope)

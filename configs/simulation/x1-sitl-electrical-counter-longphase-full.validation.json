@@ -1,0 +1,7 @@
+{
+  "schema": "x1.sitl-electrical-counter-review.v1",
+  "basis": "ASSUMED_SIM",
+  "scope": "SITL-only",
+  "bounds_sha256": "30a5cbee13c9d281d9fd89dc95a74356120156a8f024ab72a6b0e9a5d5810114",
+  "decision": "approved"
+}
