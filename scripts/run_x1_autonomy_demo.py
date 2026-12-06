@@ -1416,6 +1416,22 @@ def _native_outcome(mavlink, markers, positions, superseded, record):
                       inside_home_pad={"certified": True, "failed": False, "unknown": None}[state],
                       return_home=(state == "certified" and result["action"] == "return"
                                    and result["confirmed"] and result["landed_by_native"]))
+        if (scenario.get("mission_first_profile") == assumptions.MC_LONG_RETURN_PROFILE
+                and result["confirmed"] and result["landed_by_native"]
+                and certification["raw_logs"]["esc"]["path"]):
+            from scripts.x1_mc_native_energy import audit_native_energy
+
+            sent_ns = last.get("sent_monotonic_ns")
+            counter_meta = next((row for row in reversed(mavlink)
+                                 if row.get("message_type") == "scenario_sitl_electrical_counter"
+                                 and row.get("status") == "bound" and type(sent_ns) is int
+                                 and type(row.get("frame_received_us")) is int
+                                 and row["frame_received_us"] * 1000 <= sent_ns), None)
+            result["native_energy_audit"] = audit_native_energy(
+                certification, [row for row in mavlink if row.get("message_type") == "scenario_visible_truth_sample"],
+                action=result["action"], sent_ns=sent_ns, esc_log=certification["raw_logs"]["esc"],
+                counter_meta=counter_meta,
+            )
     return result
 
 

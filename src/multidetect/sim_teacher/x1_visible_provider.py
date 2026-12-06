@@ -23,7 +23,8 @@ from threading import Condition, Event, Lock, Thread
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
 from multidetect.autonomy.x1_sitl_policy import (
-    MC_BATTERY_FAULT_PCT, MC_RETURN_57_PROFILES, RETASK_EVENT_PROFILE_ID, RETASK_STILL_AIR_WIND_ESTIMATE_MPS, is_issued,
+    MC_BATTERY_FAULT_PCT, MC_LONG_RETURN_PROFILE, MC_RETURN_57_PROFILES,
+    RETASK_EVENT_PROFILE_ID, RETASK_STILL_AIR_WIND_ESTIMATE_MPS, is_issued,
 )
 from multidetect.autonomy.x1_visible_calibration import (
     BASIS,
@@ -396,13 +397,15 @@ def advances_frame_to_global(profile_id, mc_battery):
     return bool(mc_battery) or profile_id == RETASK_EVENT_PROFILE_ID
 
 
-def _log_esc_burst(end_us, before, after, samples):
+def _log_esc_burst(end_us, before, after, samples, *, process_boot_sha256=None):
     """Diagnostic only (X1_ESC_RAW_LOG=<path>): keep the raw ESC bursts for the counter review record."""
     path = os.environ.get("X1_ESC_RAW_LOG")
     if not path:
         return
     row = {"end_us": end_us, "vehicle_before": before, "vehicle_after": after,
            "samples": [[sample.hrt_us, list(sample.speed_rad_s)] for sample in samples]}
+    if process_boot_sha256 is not None:
+        row["process_boot_sha256"] = process_boot_sha256
     try:
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(row) + "\n")
@@ -476,6 +479,7 @@ class SitlVisibleProvider:
         self._truth_exception = self._truth_trace_error = None
         self._truth_sequence = self._truth_epoch = 0
         self._truth_container_id = None
+        self._truth_stream_cursor = None
         self.native = strict_json_loads(template_bytes, name="visible template")[
             "px4_native_parameters"
         ]["value"]
@@ -560,6 +564,7 @@ class SitlVisibleProvider:
                 else:
                     self._electrical_thread = Thread(
                         target=self._poll_electrical, args=(docker, identity.boot.split("/", 1)[0]),
+                        kwargs={"record_binding": self.cap.profile_id == MC_LONG_RETURN_PROFILE},
                         name="x1-sitl-electrical", daemon=True,
                     )
                     self._electrical_thread.start()
@@ -643,13 +648,13 @@ class SitlVisibleProvider:
             self.parameters = parameters
             self._uorb_ready.notify_all()
 
-    def _poll_electrical(self, docker, container_id):
+    def _poll_electrical(self, docker, container_id, *, record_binding=False):
         argv = [docker, "exec", "-i", container_id, "/bin/sh", "-c", _TRUTH_EXEC, "x1-electrical", _PX4,
                 "/bin/sh", "-c", _ESC_STREAM_EXEC, "x1-esc-stream", _PX4, _PX4 + "-listener"]
         try:
             with self._truth_stream(argv) as (_, lines):
                 try:
-                    self._run_electrical_stream(lines, container_id)
+                    self._run_electrical_stream(lines, container_id, record_binding=record_binding)
                 finally:
                     # Drop cached evidence before waiting for child cleanup.
                     with self.lock:
@@ -660,7 +665,7 @@ class SitlVisibleProvider:
             with self.lock:
                 self._electrical.invalidate()
 
-    def _run_electrical_stream(self, lines, container_id):
+    def _run_electrical_stream(self, lines, container_id, *, record_binding=False):
         boot = before = esc = None
         raw = bytearray()
         for line in lines:
@@ -691,11 +696,15 @@ class SitlVisibleProvider:
                     if samples and abs(after[0] - samples[-1].hrt_us) > MAX_AGE_US:
                         samples = ()
                 end_us = time.monotonic_ns() // 1000
+                process_boot = f"{container_id}/{boot.decode('ascii')}"
                 with self.lock:
                     if same_armed_epoch and not samples:
                         self._electrical.mark_gap()
-                    self._electrical.update(f"{container_id}/{boot.decode('ascii')}", after, samples, end_us)
-                if before is not None:
+                    self._electrical.update(process_boot, after, samples, end_us)
+                if record_binding:
+                    _log_esc_burst(end_us, before, after, samples,
+                                   process_boot_sha256=sha256(process_boot.encode()).hexdigest())
+                elif before is not None:
                     _log_esc_burst(end_us, before, after, samples)
                 before, esc = after, None
                 raw.clear()
@@ -752,7 +761,9 @@ class SitlVisibleProvider:
                         "frame_hrt_us": stamp.hrt_us, "parameter_sha256": stamp.parameter_sha256,
                         "generation": stamp.parameter_generation,
                         **({"soc_error_pct": evidence.soc_error_pct, "wire_lower_wh": evidence.wire_lower_wh,
-                            "counter": {**asdict(evidence.reading), "used_wh_upper": evidence.reading.used_wh_upper}}
+                            "counter": {**asdict(evidence.reading), "used_wh_upper": evidence.reading.used_wh_upper},
+                            **({"raw_voltage_v": raw.voltage_v, "raw_voltage_source_us": raw.source_us}
+                               if self.cap.profile_id == MC_LONG_RETURN_PROFILE else {})}
                            if evidence is not None else {}),
                     }
                     if diagnostics is not None:
@@ -979,12 +990,12 @@ class SitlVisibleProvider:
             # Trace failures cannot change samples, gates or flight execution.
             self._truth_trace_error = self._exception_details(exc)
 
-    def _record_truth_sample(self, row, received):
+    def _record_truth_sample(self, row, received, **binding):
         if self._truth_record is None:
             return
         try:
             self._truth_record({"message_type": "scenario_visible_truth_sample", "basis": "ASSUMED_SIM",
-                                "hrt_us": row["timestamp"], "received_us": received,
+                                "hrt_us": row["timestamp"], "received_us": received, **binding,
                                 **{key: row[key] for key in (
                                     "x", "y", "z", "vx", "vy", "vz", "ref_alt", "ref_lat", "ref_lon",
                                     "xy_reset_counter", "z_reset_counter", "vxy_reset_counter", "vz_reset_counter",
@@ -995,8 +1006,22 @@ class SitlVisibleProvider:
     def _poll_truth(self, docker, container_id):
         self._truth_started_us = time.monotonic_ns() // 1000
         self._trace_truth("started")
+        # Long missions have exhibited temporary idle streams before reaching
+        # the fault point. Keep the process and HRT fences across a reconnect.
+        if self.cap.profile_id == MC_LONG_RETURN_PROFILE:
+            self._truth_stream_cursor = [None, None]
         try:
-            self._run_truth_poll(docker, container_id)
+            while not self.stop.is_set():
+                try:
+                    self._run_truth_poll(docker, container_id)
+                    break
+                except TimeoutError as exc:
+                    if self._truth_stream_cursor is None:
+                        raise
+                    self._truth_exception = self._exception_details(exc)
+                    self._clear_truth("mc_truth_listener_unavailable")
+                    self._trace_truth("stream_idle", gap="mc_truth_listener_unavailable")
+                    self.stop.wait(0.25)
         except Exception as exc:
             self._truth_exception = self._exception_details(exc)
             self._clear_truth("mc_truth_invalid_fields" if str(exc) == "mc_truth_invalid_fields"
@@ -1055,8 +1080,9 @@ class SitlVisibleProvider:
         listener = (_PX4 + "-listener", TOPIC, "-i", "0", "-n", str(_TRUTH_WINDOW))
         argv = [docker, "exec", "-i", container_id, "/bin/sh", "-c", _TRUTH_STREAM_EXEC,
                 "x1-truth", _PX4, *listener]
-        boot = None
-        params = last_hrt = begin = None
+        cursor = self._truth_stream_cursor
+        boot, last_hrt = cursor if cursor is not None else (None, None)
+        params = begin = None
         raw = bytearray()
         number = 0
         measurements = []
@@ -1072,6 +1098,8 @@ class SitlVisibleProvider:
                     if begin is not None:
                         raise ValueError("mc_truth_invalid_fields")
                     boot = ready[1]
+                    if cursor is not None:
+                        cursor[0] = boot
                     with self.lock:
                         params = self.parameters
                         begin = time.monotonic_ns() // 1000
@@ -1107,12 +1135,16 @@ class SitlVisibleProvider:
                             new_publication = last_hrt is None or hrt[0] != last_hrt[0]
                             duplicate = hrt == last_hrt
                             last_hrt = hrt
+                            if cursor is not None:
+                                cursor[1] = hrt
                             if not duplicate:
                                 measurement = self._cache_truth(params, reading, received)
                                 if measurement is not None:
                                     measurements.append(measurement)
                             if self._truth_diagnostics and new_publication:
-                                self._record_truth_sample(reading.row, received)
+                                self._record_truth_sample(reading.row, received, **(
+                                    {"process_boot_sha256": sha256(container_id.encode() + b"/" + boot).hexdigest()}
+                                    if self.cap.profile_id == MC_LONG_RETURN_PROFILE else {}))
                     raw.clear()
                 elif done := _TRUTH_DONE.fullmatch(line):
                     if begin is None:
