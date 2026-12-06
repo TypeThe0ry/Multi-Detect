@@ -521,6 +521,9 @@ class PhaseCellScenario(CollectorScenario):
                 or (floor is not None and require_floor and pct != floor and not settled_disarm)):
             self.abort('battery_floor', stream_ages_ms=stream_ages)
         control = bool(ext.get('vtol_state') == 3 and ext.get('landed_state') == 2 and armed)
+        # Post-command only (allow_ground): the native descent reports landed_state 4 (LANDING) while still armed in the expected
+        # AUTO mode, so mode loss must stay detectable (control_ok feeds tick()'s native_mode_lost_while_airborne check).
+        landing_native = bool(allow_ground and armed and ext.get('vtol_state') == 3 and ext.get('landed_state') == 4)
         # After the native command (allow_ground) PX4 reports landed_state 4 (LANDING) while AUTO.LAND/RTL descends, then 1.
         if not control and not (allow_ground and ext.get('vtol_state') == 3 and ext.get('landed_state') in (1, 4)):
             self.abort('airborne_mc_unconfirmed', stream_ages_ms=stream_ages)
@@ -549,7 +552,7 @@ class PhaseCellScenario(CollectorScenario):
         fence_ok = (hypot(north - fence_ne[0], east - fence_ne[1]) <= safety['geofence_radius_m']
                     and altitude - origin_alt <= safety['maximum_relative_altitude_m'])
         frame = StageFrame(radius, altitude - origin_alt, along, cross, local['vx'] * a + local['vy'] * b,
-                           speed, px4_mode(hb['custom_mode']), control, corridor_ok, fence_ok, pct)
+                           speed, px4_mode(hb['custom_mode']), control or landing_native, corridor_ok, fence_ok, pct)
         limit = self.stage['limit_along_m']
         speed = self.stage['command_speed_mps']
         lo = min(self.stage['start_along_m'], limit, 0)

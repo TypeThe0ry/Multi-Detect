@@ -173,8 +173,8 @@ def test_full_scope_and_counter_pin_battery_sufficiency():
     assert pins.digest(pins.FULL_SCOPE_PATH.read_bytes()) == '55aeef07e885260e51a7db173c9eb58696636cced9a6b5a6e95f0601aff723d8'
     counter = pins.check_counter(pins.FULL_COUNTER_PATH, scope)
     assert counter.sha256 == '30a5cbee13c9d281d9fd89dc95a74356120156a8f024ab72a6b0e9a5d5810114'
-    assert counter.review_sha256 is None
-    assert not pins.FULL_COUNTER_PATH.with_suffix('.validation.json').exists()
+    assert counter.review_sha256 is not None  # compute line approval record for the exact manifest bytes
+    assert pins.FULL_COUNTER_PATH.with_suffix(".validation.json").exists()
     assert pins.digest(pins.FULL_SCHEDULE_PATH.read_bytes()) == '6bfb093ba742925d2b56a9ab0eb3fb976fd436ebf58c4e1b5b5fff691fd23625'
 
 
