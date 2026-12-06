@@ -358,9 +358,39 @@ ULOG_TOPICS = frozenset({'vehicle_local_position_groundtruth', 'position_setpoin
                          'trajectory_setpoint', 'vehicle_status', 'vehicle_local_position',
                          'vehicle_attitude', 'battery_status', 'vehicle_land_detected'})
 PHASE_EVIDENCE_TOPICS = ULOG_TOPICS - {'vehicle_attitude', 'battery_status', 'vehicle_land_detected'}
+ULOG_MARGIN_US = 2_000_000
 
 
-def _phase_annotations(root, result, mavlink_sha, ulog, boundaries):
+def _ulog_evidence_window(trace, truth, contact):
+    # The command marker is on the host clock. The last verified truth sample
+    # received before it gives a conservative lower bound in PX4 HRT.
+    before_send = next((row['hrt_us'] for row in reversed(truth)
+                        if row['received_us'] * 1000 < trace['native_send_ns']), None)
+    touchdown = contact['touchdown_sample']['hrt_us']
+    if before_send is None or not 0 < before_send < touchdown:
+        return None
+    settle_end = max(touchdown + TOUCHDOWN_SETTLE_S * 1_000_000,
+                     trace['settle']['end_boot_ms'] * 1000)
+    return before_send - ULOG_MARGIN_US, settle_end + ULOG_MARGIN_US
+
+
+def _ulog_dropouts(parsed, evidence_window):
+    diagnostics = []
+    accepted_warnings = set()
+    for dropout in parsed.dropouts:
+        before, after = dropout.before_hrt_us, dropout.after_hrt_us
+        outside = False
+        if evidence_window is not None and before is not None and after is not None and before <= after:
+            start, end = evidence_window
+            outside = after + dropout.duration_ms * 1000 < start or before > end
+        diagnostics.append(dict(byte_offset=dropout.byte_offset, bracket_hrt_us=[before, after],
+                                duration_ms=dropout.duration_ms, outside_evidence_window=outside))
+        if outside:
+            accepted_warnings.add(dropout.warning)
+    return diagnostics, [warning for warning in parsed.warnings if warning not in accepted_warnings]
+
+
+def _phase_annotations(root, result, mavlink_sha, ulog, boundaries, *, evidence_window):
     from scripts.analyze_px4_ulog import _parse_internal
 
     data = ulog.read_bytes()
@@ -369,8 +399,12 @@ def _phase_annotations(root, result, mavlink_sha, ulog, boundaries):
         raise ValueError('phase_cell_ulog_not_archived')
     parsed = _parse_internal(data, ulog)
     missing = ULOG_TOPICS - {name for name, topic in parsed.topics.items() if topic.rows}
-    if missing or parsed.warnings:
-        raise ValueError(f'phase_cell_ulog_evidence_incomplete: missing={sorted(missing)}, warnings={parsed.warnings}')
+    dropouts, warnings = _ulog_dropouts(parsed, evidence_window)
+    if missing or warnings:
+        raise ValueError(f'phase_cell_ulog_evidence_incomplete: missing={sorted(missing)}, warnings={warnings}')
+    diagnostics = dict(ulog_sha256=sha, ulog_evidence_window_hrt_us=evidence_window, ulog_dropouts=dropouts)
+    if boundaries is None:
+        return None, diagnostics
     times = {row['timestamp'] for name in PHASE_EVIDENCE_TOPICS for row in parsed.topics[name].rows
              if type(row.get('timestamp')) is int}
     if not isinstance(boundaries, dict):
@@ -385,7 +419,7 @@ def _phase_annotations(root, result, mavlink_sha, ulog, boundaries):
                 or not last < edge[0] < edge[1]):
             raise ValueError(f'phase_cell_annotation_needs_ulog_hrt_bracket:{label}')
         last = edge[1]
-    return dict(mavlink_sha256=mavlink_sha, ulog_sha256=sha, boundaries_hrt_us=boundaries)
+    return dict(mavlink_sha256=mavlink_sha, ulog_sha256=sha, boundaries_hrt_us=boundaries), diagnostics
 
 
 def record_phase_windows(attempt, *, observations, ulog):
@@ -393,29 +427,41 @@ def record_phase_windows(attempt, *, observations, ulog):
     trace, evidence = verify_attempt(attempt)
     if evidence is None or evidence[0]['action'] != 'return':
         raise ValueError('phase_cell_annotations_require_collected_rtl')
-    result = evidence[0]
-    windows = _phase_annotations(attempt.resolve(), result, trace['mavlink_sha256'], ulog, _load(observations))
+    result, _, truth, contact, _ = evidence
+    boundaries = _load(observations)
+    if boundaries is None:
+        raise ValueError('phase_cell_annotation_phase_set_invalid')
+    windows, _ = _phase_annotations(attempt.resolve(), result, trace['mavlink_sha256'], ulog, boundaries,
+                                    evidence_window=_ulog_evidence_window(trace, truth, contact))
     destination = attempt.resolve() / 'phase-windows.json'
     with destination.open('xb') as stream:
         stream.write(scope_api.manifest_bytes(windows))
     return destination
 
-def audit_attempt(attempt, *, phase_windows=None, ulog=None, esc_override=None):
+def audit_attempt(attempt, *, phase_windows=None, ulog=None, esc_override=None, phase_windows_unreviewed=False):
     trace, evidence = verify_attempt(attempt)
     if evidence is None:
         return trace
     result, _, truth, contact, counter = evidence
     root = attempt.resolve()
     boundaries = None
-    if phase_windows is not None:
+    if phase_windows is not None or ulog is not None:
         if result['action'] != 'return' or ulog is None:
             raise ValueError('only phase-cell RTL accepts bound ULog and HRT phase annotations')
-        windows = _load(phase_windows)
-        boundaries = windows['boundaries_hrt_us']
-        if windows != _phase_annotations(root, result, trace['mavlink_sha256'], ulog, boundaries):
-            raise ValueError('phase_cell_annotation_binding_mismatch')
-        trace.update(phase_annotation_sha256=scope_api.digest(phase_windows.read_bytes()),
-                     ulog_sha256=windows['ulog_sha256'])
+        windows = _load(phase_windows) if phase_windows is not None else None
+        if phase_windows is not None:
+            boundaries = windows['boundaries_hrt_us']
+            if boundaries is None:
+                raise ValueError('phase_cell_annotation_phase_set_invalid')
+        bound_windows, diagnostics = _phase_annotations(root, result, trace['mavlink_sha256'], ulog, boundaries,
+                                                        evidence_window=_ulog_evidence_window(trace, truth, contact))
+        trace.update(diagnostics)
+        if phase_windows is not None:
+            if windows != bound_windows:
+                raise ValueError('phase_cell_annotation_binding_mismatch')
+            trace['phase_annotation_sha256'] = scope_api.digest(phase_windows.read_bytes())
+    if phase_windows_unreviewed:
+        trace['phase_annotation_review'] = 'automatic, review pending'
     esc = result['raw_logs']['esc']
     esc_path = esc_override.resolve() if esc_override is not None else root / esc['path']
     energy = audit_native_energy(contact, truth, action=result['action'], sent_ns=trace['native_send_ns'],
@@ -423,7 +469,8 @@ def audit_attempt(attempt, *, phase_windows=None, ulog=None, esc_override=None):
                                  rtl_boundaries=boundaries)
     phase = energy.get('rtl_phases', {})
     # An unsigned counter can be replayed for diagnosis without granting coverage.
-    reason = (energy.get('reason') or ('counter_review_pending' if counter['review_sha256'] is None else None)
+    reason = (energy.get('reason') or ('phase_windows_review_pending' if phase_windows_unreviewed else None)
+              or ('counter_review_pending' if counter['review_sha256'] is None else None)
               or (phase.get('reason', 'rtl_phase_boundaries_missing')
                   if result['action'] == 'return' and phase.get('state') != 'observed_path_only' else None))
     if reason is not None:

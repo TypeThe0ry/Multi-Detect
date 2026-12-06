@@ -158,6 +158,8 @@ def _build_synthetic_ulog(
             raw.extend(record(b"O", struct.pack("<H", dropout_ms)))
         for index in range(len(topics)):
             raw.extend(record(b"D", struct.pack("<HQ", index, ts)))
+    if dropout_at_index == len(timestamps):
+        raw.extend(record(b"O", struct.pack("<H", dropout_ms)))
     return bytes(raw)
 
 
@@ -165,7 +167,7 @@ def _synthetic_rtl_archive(
     root: Path,
     *,
     include_ulog: bool = True,
-    ulog_dropout: bool = False,
+    ulog_dropout: str | None = None,
     land_control: bool = False,
 ) -> tuple[Path | None, list[int]]:
     """Build a verified synthetic phase-cell archive with a realistic RTL (or LAND) truth profile."""
@@ -277,10 +279,11 @@ def _synthetic_rtl_archive(
     ulog_path: Path | None = None
     if include_ulog:
         ulog_path = root / "flight/episodes/episode-0000-cpu/flight.ulg"
-        all_ts = [1_000_000, *truth_hrts, contact_hrt]
+        all_ts = [1_000_000, 2_000_000, *truth_hrts, contact_hrt]
+        dropout_index = {None: None, "outside": 1, "inside": all_ts.index(contact_hrt)}[ulog_dropout]
         ulog_bytes = _build_synthetic_ulog(
             all_ts,
-            dropout_at_index=1 if ulog_dropout else None,
+            dropout_at_index=dropout_index,
             dropout_ms=850,
         )
         ulog_path.write_bytes(ulog_bytes)
@@ -446,7 +449,7 @@ def test_annotator_schema_compatibility_determinism_and_review_sheet(tmp_path):
         pytest.skip("MULTIDETECT_RTF_WORLD_ROOT is not set")
     attempt = tmp_path / "attempt-rtl"
     attempt.mkdir()
-    ulog, _ = _synthetic_rtl_archive(attempt, include_ulog=True, ulog_dropout=False)
+    ulog, _ = _synthetic_rtl_archive(attempt, include_ulog=True)
     assert ulog is not None
 
     out1 = tmp_path / "out1"
@@ -516,7 +519,7 @@ def test_annotator_reports_ulog_dropout_blocker_without_relaxing_audit(tmp_path)
         pytest.skip("MULTIDETECT_RTF_WORLD_ROOT is not set")
     attempt = tmp_path / "attempt-dropout"
     attempt.mkdir()
-    ulog, _ = _synthetic_rtl_archive(attempt, include_ulog=True, ulog_dropout=True)
+    ulog, _ = _synthetic_rtl_archive(attempt, ulog_dropout="inside")
     assert ulog is not None
 
     proposal = annotator.annotate_attempt(attempt)
@@ -526,11 +529,67 @@ def test_annotator_reports_ulog_dropout_blocker_without_relaxing_audit(tmp_path)
     assert len(proposal["ulog_check"]["dropouts"]) == 1
     assert "phase_cell_ulog_evidence_incomplete" in proposal["ulog_check"]["audit_blocker"]
 
-    # Audit STILL rejects the dropout ULog fail-closed
     win_path = tmp_path / "proposed.json"
     win_path.write_bytes(scope_api.manifest_bytes(proposal["phase_windows"]))
     with pytest.raises(ValueError, match="phase_cell_ulog_evidence_incomplete"):
         audit.audit_attempt(attempt, phase_windows=win_path, ulog=ulog)
+
+
+def test_outside_dropout_is_listed_in_audit_and_unreviewed_replay(tmp_path, capsys):
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    ulog, _ = _synthetic_rtl_archive(attempt, ulog_dropout="outside")
+    proposal = annotator.annotate_attempt(attempt)
+    assert proposal["ulog_check"]["audit_ulog_ready"]
+    assert proposal["coverage"] == "unknown"
+    args = ["--phase-cell", str(attempt), "--ulog", str(ulog)]
+    x1_longphase_audit.main(args)
+    checked = json.loads(capsys.readouterr().out)["attempts"][0]
+    assert checked["coverage"] == "unknown"
+    dropout, = checked["ulog_dropouts"]
+    assert dropout == {
+        "byte_offset": dropout["byte_offset"],
+        "bracket_hrt_us": [1_000_000, 2_000_000],
+        "duration_ms": 850,
+        "outside_evidence_window": True,
+    }
+    assert checked["ulog_dropouts"] == proposal["ulog_check"]["dropouts"]
+    win_path = tmp_path / "proposed.json"
+    win_path.write_bytes(scope_api.manifest_bytes(proposal["phase_windows"]))
+    x1_longphase_audit.main([*args, "--phase-windows", str(win_path), "--phase-windows-unreviewed"])
+    replay = json.loads(capsys.readouterr().out)["attempts"][0]
+    assert replay["coverage"] == "unknown"
+    assert replay["reason"] == "phase_windows_review_pending"
+    assert replay["phase_annotation_review"] == "automatic, review pending"
+    assert replay["energy"]["rtl_phases"] == {"state": "observed_path_only"}
+    assert replay["ulog_dropouts"] == checked["ulog_dropouts"]
+
+
+@pytest.mark.parametrize(("timestamps", "dropout_index", "duration_ms"), [
+    ([11_000_000, 12_000_000], 1, 0),      # Inside.
+    ([9_000_000, 11_000_000], 1, 0),       # Bracket crosses the start.
+    ([8_000_000, 9_000_000], 1, 1001),     # Only the duration overlaps.
+    ([8_000_000, 9_000_000], 1, 1000),     # Duration touches the start.
+    ([20_000_000, 21_000_000], 1, 0),      # Touches the end.
+    ([1_000_000, 2_000_000], 0, 0),        # Missing predecessor.
+    ([1_000_000, 2_000_000], 2, 0),        # Missing successor.
+    ([2_000_000, 1_000_000], 1, 0),        # Neighbors are out of HRT order.
+])
+def test_unsafe_dropout_brackets_rejected(tmp_path, timestamps, dropout_index, duration_ms):
+    ulog = tmp_path / "flight.ulg"
+    ulog.write_bytes(_build_synthetic_ulog(timestamps, dropout_at_index=dropout_index, dropout_ms=duration_ms))
+    result = {"ulogs": [collect.artifact(ulog, tmp_path)]}
+    with pytest.raises(ValueError, match="phase_cell_ulog_evidence_incomplete.*dropout message"):
+        audit._phase_annotations(tmp_path, result, "unused", ulog, None, evidence_window=(10_000_000, 20_000_000))
+
+
+def test_non_dropout_warning_rejected_even_with_safe_dropout(tmp_path):
+    ulog = tmp_path / "flight.ulg"
+    data = _build_synthetic_ulog([21_000_000, 22_000_000], dropout_at_index=1)
+    ulog.write_bytes(data + struct.pack("<Hc", 2, b"O") + b"\0")  # Truncated record.
+    result = {"ulogs": [collect.artifact(ulog, tmp_path)]}
+    with pytest.raises(ValueError, match="phase_cell_ulog_evidence_incomplete.*truncated message"):
+        audit._phase_annotations(tmp_path, result, "unused", ulog, None, evidence_window=(10_000_000, 20_000_000))
 
 
 def test_annotator_handles_missing_ulog_without_inventing_sha(tmp_path):
