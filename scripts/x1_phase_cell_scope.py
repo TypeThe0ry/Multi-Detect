@@ -17,6 +17,15 @@ PROFILE = 'x1-mission-first-mc-battery-return-longphase-57-v1'
 CONFIG = ROOT / 'configs/simulation'
 SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-57.json'
 COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-57.json'
+FULL_SCENARIO = 'mc-return-longphase-full'
+FULL_PROFILE = 'x1-mc-return-longphase-full-v1'
+FULL_SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-full.json'
+FULL_COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-full.json'
+FULL_SCHEDULE_PATH = CONFIG / 'x1-phase-cell-longphase-full-faults.json'
+EMPTY_SCHEDULE = b'{\n  "schema": "x1.contingency.faults.v1",\n  "faults": []\n}\n'
+SCOPE_PATHS = {SCENARIO: SCOPE_PATH, FULL_SCENARIO: FULL_SCOPE_PATH}
+COUNTER_PATHS = {SCENARIO: COUNTER_PATH, FULL_SCENARIO: FULL_COUNTER_PATH}
+PROFILES = {SCENARIO: PROFILE, FULL_SCENARIO: FULL_PROFILE}
 AIRFRAME_PATH = ROOT / 'configs/airframes/delta_tailsitter_gimbal.json'
 REPORT_SHA = '717faee97ef9e6cb338171db97e40eb3c960288dfad3d43106542026c31e78d2'
 SOURCE_FILES = (
@@ -47,13 +56,14 @@ def digest(data):
     return sha256(data).hexdigest()
 
 
-def generate(*, mode, world, image, profile_path):
+def generate(*, mode, world, image, profile_path, scenario_id=SCENARIO):
+    profile_id = PROFILES[scenario_id]
     legacy = pinned.generate_mission_first_mc_battery(mode=mode, world=world, image=image,
                                                        profile_path=profile_path,
                                                        profile_id=pinned.MC_LONG_RETURN_PROFILE)
     battery = legacy['mc_battery']
     doc = dict(schema='x1.phase-cell-scope.v1', basis='ASSUMED_SIM', scope='SITL-only',
-               scenario_id=SCENARIO, profile_id=PROFILE, purpose='measurement-only',
+               scenario_id=scenario_id, profile_id=profile_id, purpose='measurement-only',
                source_report_sha256=REPORT_SHA, world=world, world_sha256=pinned.WORLD_SHA,
                image_id=pinned.IMAGE_ID, px4_commit=PX4_PIN, dem_sha256=pinned.DEM_SHA,
                airframe_profile_sha256=digest(profile_path.read_bytes()),
@@ -62,21 +72,39 @@ def generate(*, mode, world, image, profile_path):
                pad=legacy['landing_pad']['value'], fault_floor_pct=legacy['battery']['value']['fault_floor_pct'],
                approved_reserve_source=LEGACY.package_sha256,
                cells=cells(), land_controls=land_controls())
+    if scenario_id == FULL_SCENARIO:
+        physical = doc['inherited_physical_inputs']
+        del physical['at_ms'], physical['duration_ms']
+        physical['schedule_sha256'] = digest(EMPTY_SCHEDULE)
+        del doc['fault_floor_pct']
+        doc['initial_battery'] = dict(mode='nominal_full_pack',
+                                     staging_not_before_ms=battery['at_ms'],
+                                     nominal_drain_s=legacy['battery']['value']['nominal_drain_s'],
+                                     nominal_floor_pct=legacy['battery']['value']['nominal_floor_pct'])
     return {**doc, 'scope_sha256': canonical_sha256(doc)}
 
 
 def generate_counter(scope):
-    return manifest(template_sha256=digest(manifest_bytes(scope)), scope_sha256=scope['scope_sha256'],
-                    schedule_sha256=scope['inherited_physical_inputs']['schedule_sha256'],
-                    image_id=scope['image_id'], profile_id=PROFILE)
+    doc = manifest(template_sha256=digest(manifest_bytes(scope)), scope_sha256=scope['scope_sha256'],
+                   schedule_sha256=scope['inherited_physical_inputs']['schedule_sha256'],
+                   image_id=scope['image_id'], profile_id=scope['profile_id'])
+    if scope['scenario_id'] == FULL_SCENARIO:
+        doc['model']['soc_policy'] = 'verified_same_generation_nominal_simulator_voltage'
+    return doc
 
 
-def expected_scope():
-    return generate(mode='sim', world=pinned.WORLD, image=pinned.IMAGE, profile_path=AIRFRAME_PATH)
+def schedule_path(scope):
+    return FULL_SCHEDULE_PATH if scope['scenario_id'] == FULL_SCENARIO else ROOT / LEGACY.schedule
 
 
-def checked_scope(path=SCOPE_PATH):
-    scope = expected_scope()
+def expected_scope(scenario_id=SCENARIO):
+    return generate(mode='sim', world=pinned.WORLD, image=pinned.IMAGE, profile_path=AIRFRAME_PATH,
+                    scenario_id=scenario_id)
+
+
+def checked_scope(path=None, *, scenario_id=SCENARIO):
+    scope = expected_scope(scenario_id)
+    path = SCOPE_PATHS[scenario_id] if path is None else path
     if path.read_bytes() != manifest_bytes(scope):
         raise ValueError('phase_cell_scope_exact_bytes_mismatch')
     return scope
@@ -91,7 +119,7 @@ def plan_cell(plan, scope):
     if not isinstance(plan, dict) or set(plan) != {
         'schema', 'scenario_id', 'scope_sha256', 'cell_id', 'target', 'staging', 'evidence_sha256',
     } or (plan['schema'], plan['scenario_id'], plan['scope_sha256']) != (
-        'x1.phase-cell-plan.v1', SCENARIO, scope['scope_sha256'],
+        'x1.phase-cell-plan.v1', scope['scenario_id'], scope['scope_sha256'],
     ):
         raise ValueError('phase_cell_plan_scope_mismatch')
     cell = next((row for row in scope['cells'] + scope['land_controls'] if row['cell_id'] == plan['cell_id']), None)

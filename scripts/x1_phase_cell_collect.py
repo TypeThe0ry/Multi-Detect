@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from multidetect.autonomy.serialization import strict_json_loads
 from scripts import x1_phase_cell_scope as scope_api
-from scripts.x1_phase_cell_scope import AIRFRAME_PATH, COUNTER_PATH, ROOT, SCENARIO, SCOPE_PATH, manifest_bytes
+from scripts.x1_phase_cell_scope import AIRFRAME_PATH, ROOT, SCENARIO, manifest_bytes
 
 RESULT_SCHEMA = 'x1.phase-cell-result.v1'
 
@@ -40,15 +40,77 @@ def read_rows(path):
         return [json.loads(line) for line in stream]
 
 
-def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_receipt):
-    from multidetect.autonomy.mission_package import load_mission_package
+def _require(check_name, predicate, *args, **kwargs):
+    return predicate(*args, **kwargs)
+
+
+def check_static_geometry(scope, plan, site, survey, package, profile, template, *, check=_require):
+    """Run the collector's prelaunch sweep, with an optional offline check recorder."""
     from multidetect.autonomy.x1_mission import _terrain_bounds
     from multidetect.sim_teacher.x1_live_clearance import _clearance
+    from scripts import run_x1_autonomy_demo as demo
+    from scripts.x1_closed_loop_mc import _check_mc_budget, _check_sweep
+
+    home = scope['inherited_physical_inputs']['home_ne_amsl_m']
+    safety_policy = site.source['mission_compile_runtime']['safety_policy']
+
+    def check_box(box, north, east):
+        clearance = _clearance(box, survey['obstacle_coverage'], survey['obstacles'])
+        centre = demo.GeoPoint.from_mapping(safety_policy['geofence_center'])
+        fence = site.terrain.local_from_wgs84(centre.latitude_deg, centre.longitude_deg)
+        radius = max(hypot(n - fence[0], e - fence[1]) for n, e in zip(north, east, strict=True))
+        altitude = box[5] - home[2]
+        if (clearance is None or clearance <= 0 or radius >= safety_policy['geofence_radius_m']
+                or altitude > safety_policy['maximum_relative_altitude_m']):
+            raise ValueError(f'phase_cell_survey_veto: clearance={clearance}, '
+                             f'fence_radius={radius:g}, relative_altitude={altitude:g}')
+        return dict(box=box, clearance_m=clearance, fence_radius_m=radius, relative_altitude_m=altitude)
+
+    def check_terrain(box):
+        ceiling = _terrain_bounds(site.terrain, box[:4])[1] + template['dem_error_m']['value']
+        if ceiling >= box[4]:
+            raise ValueError(f'phase_cell_terrain_clearance_veto: terrain_upper={ceiling:g}, '
+                             f'tube_lower={box[4]:g}')
+        return box[4] - ceiling
+
+    stage = plan['staging']
+    # Keep the original geometric survey and pad checks. Include capture runout,
+    # return transit and terminal tracking padding in the independent sweep.
+    rtl = template['native']['return']['3']['value']['legs']
+    lateral_pad = rtl[0]['padding_ne_m']
+    vertical_pad = rtl[0]['padding_alt_m']
+    start = min(0, stage['limit_along_m'], stage['start_along_m'])
+    end = max(0, stage['limit_along_m'], stage['start_along_m'])
+    a, b = package.document['places']['poi:yard']
+    a, b = a / hypot(a, b), b / hypot(a, b)
+    height = plan['target']['height_m']
+    altitude = home[2] + height
+    radius = package.document['x1_planning']['max_distance_from_home_m']
+    for distance in (start, end):
+        if distance:
+            sweep = check(f'route_dem_{distance:g}_m', _check_sweep, package, site.terrain,
+                          home[:2], (a * distance, b * distance), radius, altitude)
+            if sweep is not None:
+                check(f'launch_budget_{distance:g}_m', _check_mc_budget, package, profile,
+                      height, sweep, long_return=True)
+    for label, lo, hi, zlo, zhi, pad in (
+        ('transit', start, end, altitude - vertical_pad, altitude + vertical_pad, lateral_pad),
+        ('pad', 0, 0, home[2] - scope['pad']['elevation_error_m'], altitude + vertical_pad, scope['pad']['radius_m']),
+    ):
+        north, east = zip(*((a * d + ne, b * d + ee) for d in (lo, hi)
+                            for ne in (-pad, pad) for ee in (-pad, pad)), strict=True)
+        box = (min(north), max(north), min(east), max(east), zlo, zhi)
+        check(f'{label}_obstacles_geofence', check_box, box, north, east)
+        if lo != hi:
+            check(f'{label}_terrain_clearance', check_terrain, box)
+
+
+def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_receipt):
+    from multidetect.autonomy.mission_package import load_mission_package
     from scripts import collect_sim_teacher_episodes as collector
     from scripts import run_x1_autonomy_demo as demo
     from scripts.realworld import long_range_flight as long_range
     from scripts.run_simulator_docker import resolve_px4_profile
-    from scripts.x1_closed_loop_mc import _check_mc_budget, _check_sweep
     from scripts.x1_phase_cell_scenario import MeasurementReadbacks, PhaseCellScenario
     from multidetect.sim_teacher.x1_scenario import load_schedule
 
@@ -62,7 +124,7 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
              'site.json': (long_range.sidecar_path(scenario_path), pins['site_profile_sha256']),
              'world.sdf': (site.world_sdf, scope['world_sha256']), 'dem.json': (site.dem_path, scope['dem_sha256']),
              'package.json': (ROOT / legacy.package, pins['package_sha256']),
-             'schedule.json': (ROOT / legacy.schedule, pins['schedule_sha256']),
+             'schedule.json': (scope_api.schedule_path(scope), pins['schedule_sha256']),
              'long57-template.json': (ROOT / legacy.template, pins['long57_template_sha256']),
              'airframe.json': (AIRFRAME_PATH, scope['airframe_profile_sha256'])}
     copies = {}
@@ -85,46 +147,13 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
     if site.terrain.sample_local(*home[:2]).elevation_m != home[2]:
         raise ValueError('phase_cell_survey_home_mismatch')
     demo.verify_retask_home_survey(site.terrain, home[:2], template, survey)
-    stage = plan['staging']
-    # Keep the original geometric survey and pad checks. Include capture runout,
-    # return transit and terminal tracking padding in the independent sweep.
-    rtl = template['native']['return']['3']['value']['legs']
-    lateral_pad = rtl[0]['padding_ne_m']
-    vertical_pad = rtl[0]['padding_alt_m']
-    start = min(0, stage['limit_along_m'], stage['start_along_m'])
-    end = max(0, stage['limit_along_m'], stage['start_along_m'])
-    a, b = doc['places']['poi:yard']
-    a, b = a / hypot(a, b), b / hypot(a, b)
-    height = plan['target']['height_m']
-    altitude = home[2] + height
-    radius = doc['x1_planning']['max_distance_from_home_m']
-    safety_policy = site.source['mission_compile_runtime']['safety_policy']
-    for distance in (start, end):
-        if distance:
-            sweep = _check_sweep(package, site.terrain, home[:2], (a * distance, b * distance), radius, altitude)
-            _check_mc_budget(package, profile, height, sweep, long_return=True)
-    for lo, hi, zlo, zhi, pad in (
-        (start, end, altitude - vertical_pad, altitude + vertical_pad, lateral_pad),
-        (0, 0, home[2] - scope['pad']['elevation_error_m'], altitude + vertical_pad, scope['pad']['radius_m']),
-    ):
-        north, east = zip(*((a * d + ne, b * d + ee) for d in (lo, hi)
-                            for ne in (-pad, pad) for ee in (-pad, pad)), strict=True)
-        box = (min(north), max(north), min(east), max(east), zlo, zhi)
-        clearance = _clearance(box, survey['obstacle_coverage'], survey['obstacles'])
-        centre = demo.GeoPoint.from_mapping(safety_policy['geofence_center'])
-        fence = site.terrain.local_from_wgs84(centre.latitude_deg, centre.longitude_deg)
-        if (clearance is None or clearance <= 0
-                or any(hypot(n - fence[0], e - fence[1]) >= safety_policy['geofence_radius_m']
-                       for n, e in zip(north, east, strict=True))
-                or zhi - home[2] > safety_policy['maximum_relative_altitude_m']):
-            raise ValueError('phase_cell_survey_veto')
-        if lo != hi and _terrain_bounds(site.terrain, box[:4])[1] + template['dem_error_m']['value'] >= zlo:
-            raise ValueError('phase_cell_terrain_clearance_veto')
+    check_static_geometry(scope, plan, site, survey, package, profile, template)
     prearm = {**scope['parameters'], 'BAT1_CAPACITY': scope_api.pinned.SITL_BATTERY_CAPACITY_MAH,
               'SIM_BAT_DRAIN': template['battery']['value']['nominal_drain_s'],
               'SIM_BAT_MIN_PCT': template['battery']['value']['nominal_floor_pct']}
     mission = dict(airframe=demo.AIRFRAME, source=site.source, seed=pins['seed'], targets=[],
-                   geometry=SimpleNamespace(home=site.home, takeoff_altitude_m=height), terrain=site.terrain)
+                   geometry=SimpleNamespace(home=site.home, takeoff_altitude_m=plan['target']['height_m']),
+                   terrain=site.terrain)
     with long_range._preview_slot(args.slot):
         collector_plan = long_range.collection_plan(scenario_path, output / 'flight', args.slot, mission)
     collector_plan = replace(collector_plan, image=scope['image_id'], gpu_render=False, steps_per_episode=0,
@@ -139,9 +168,11 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
     (output / 'inputs/source.json').write_bytes(manifest_bytes(source))
     provider = MeasurementReadbacks(scope, copies['long57-template.json'].read_bytes(),
                                    copies['airframe.json'].read_bytes(), counter, site.terrain, uuid4().hex)
+    faults = (() if scope['scenario_id'] == scope_api.FULL_SCENARIO
+              else load_schedule(copies['schedule.json'], ('battery_drop',)))
     scenario = PhaseCellScenario(scenario_id=args.scenario_id, opt_in=args.enable_sitl_phase_cell,
                                  scope=scope, plan=plan, cell=cell, provider=provider, site=site, package=package,
-                                 faults=load_schedule(copies['schedule.json'], ('battery_drop',)))
+                                 faults=faults)
     policy = demo.MissionPolicy((), -45, nominal_mc=True)
     return collector_plan, mission, policy, scenario
 
@@ -209,7 +240,7 @@ def finalize(output, scope, cell, landing, failure, *, requested_cell_id=None):
     failure = failure or (None if contact['state'] == 'certified' and set(raw) == {'esc', 'truth'} else contact['reason']
                           or 'raw_artifact_unavailable')
     phase_state = ('awaiting_reviewed_hrt_brackets' if len(ulogs) == 1 else 'single_ulog_unavailable')
-    result = dict(schema=RESULT_SCHEMA, basis='ASSUMED_SIM', scope='SITL-only', scenario_id=SCENARIO,
+    result = dict(schema=RESULT_SCHEMA, basis='ASSUMED_SIM', scope='SITL-only', scenario_id=scope['scenario_id'],
                   scope_sha256=scope['scope_sha256'], cell_id=cell['cell_id'] if cell else requested_cell_id,
                   retries=0, status='aborted' if failure else 'collected', reason=failure,
                   action=cell['action'] if cell else None, landing=landing, contact=contact,
@@ -238,14 +269,16 @@ def collect(args):
     output.mkdir(parents=True, exist_ok=False)
     (output / 'flight').mkdir()
     (output / 'inputs').mkdir()
-    scope, cell, landing, failure = scope_api.expected_scope(), None, None, None
+    if args.enable_sitl_phase_cell is not True or args.scenario_id not in scope_api.SCOPE_PATHS:
+        raise ValueError('phase_cell_explicit_scenario_opt_in_required')
+    scenario_id = args.scenario_id
+    scope, cell, landing, failure = scope_api.expected_scope(scenario_id), None, None, None
     try:
-        scope_path = archive_input(SCOPE_PATH, output, 'scope.json')
-        scope_api.checked_scope(scope_path)
-        if args.enable_sitl_phase_cell is not True or args.scenario_id != SCENARIO:
-            raise ValueError('phase_cell_explicit_scenario_opt_in_required')
-        counter_path = archive_input(args.counter, output, 'counter.json')
-        review = args.counter.with_suffix('.validation.json')
+        scope_path = archive_input(scope_api.SCOPE_PATHS[scenario_id], output, 'scope.json')
+        scope_api.checked_scope(scope_path, scenario_id=scenario_id)
+        source_counter = args.counter or scope_api.COUNTER_PATHS[scenario_id]
+        counter_path = archive_input(source_counter, output, 'counter.json')
+        review = source_counter.with_suffix('.validation.json')
         if review.is_file():
             archive_input(review, output, 'counter.validation.json')
         counter = scope_api.check_counter(counter_path, scope)
@@ -268,21 +301,21 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--list-cells', action='store_true')
     parser.add_argument('--enable-sitl-phase-cell', action='store_true')
-    parser.add_argument('--scenario-id')
+    parser.add_argument('--scenario-id', choices=scope_api.SCOPE_PATHS)
     parser.add_argument('--cell-id')
     for field in ('plan', 'review', 'evidence', 'output', 'world-root', 'site-bounds'):
         parser.add_argument(f'--{field}', type=Path)
-    parser.add_argument('--counter', type=Path, default=COUNTER_PATH)
+    parser.add_argument('--counter', type=Path)
     parser.add_argument('--slot', choices=range(8), type=int)
     args = parser.parse_args(argv)
     if args.list_cells:
         if args.enable_sitl_phase_cell:
             parser.error('--list-cells is offline')
-        scope = scope_api.checked_scope()
-        sys.stdout.buffer.write(manifest_bytes({'scenario_id': SCENARIO, 'scope_sha256': scope['scope_sha256'],
+        scope = scope_api.checked_scope(scenario_id=args.scenario_id or SCENARIO)
+        sys.stdout.buffer.write(manifest_bytes({'scenario_id': scope['scenario_id'], 'scope_sha256': scope['scope_sha256'],
                                                'cells': scope['cells'], 'land_controls': scope['land_controls']}))
         return 0
-    if not (args.enable_sitl_phase_cell and args.scenario_id == SCENARIO and args.slot is not None
+    if not (args.enable_sitl_phase_cell and args.scenario_id in scope_api.SCOPE_PATHS and args.slot is not None
             and all((args.cell_id, args.plan, args.review, args.evidence, args.output, args.world_root, args.site_bounds))):
         parser.error('requires --enable-sitl-phase-cell, exact --scenario-id, --cell-id, --plan, --review, '
                      '--evidence, --output, --world-root, --site-bounds and --slot')
