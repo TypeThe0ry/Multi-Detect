@@ -566,8 +566,9 @@ class PhaseCellScenario(CollectorScenario):
             self.abort('geofence', stream_ages_ms=stream_ages)
         return frame, state, now, point, (local, global_row)
 
-    def read_frame(self, *, require_floor=False, allow_ground=False):
-        return self._read_control_frame(require_floor=require_floor, allow_ground=allow_ground, abort_on_stale=True)
+    def read_frame(self, *, require_floor=False, allow_ground=False, abort_on_stale=True):
+        return self._read_control_frame(require_floor=require_floor, allow_ground=allow_ground,
+                                        abort_on_stale=abort_on_stale)
 
     def _read_staging_frame(self, *, abort_on_stale=True):
         result = self._read_control_frame(abort_on_stale=abort_on_stale)
@@ -979,7 +980,18 @@ class PhaseCellScenario(CollectorScenario):
             if callable(wait_fresh):
                 wait_fresh()
             t_start = time.monotonic_ns()
-            frame, state, now, point, _ = self.read_frame(require_floor=True)
+            if is_stationary and attempt < max_attempts:
+                # A slow stream (HEARTBEAT is 1 Hz with jitter: its age exceeds the 1500 ms bound ~5-10% of the time) is not
+                # an abort for a stationary cell BEFORE the point of no return: wait one stream period and re-take the frame.
+                result = self.read_frame(require_floor=True, abort_on_stale=False)
+                if result is None:
+                    self.mark('phase_cell_dispatch_retry', attempt=attempt, reason='stale_control_frame',
+                              **dict(self._last_stale_info or {}))
+                    time.sleep(STREAM_PERIOD_S)
+                    continue
+                frame, state, now, point, _ = result
+            else:
+                frame, state, now, point, _ = self.read_frame(require_floor=True)
             t_frame = time.monotonic_ns()
             stream_ages = self._current_stream_ages_ms(now, state)
             reason = stage_rejection(frame, self.stage, self.cell, target,
