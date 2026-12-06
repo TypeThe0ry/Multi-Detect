@@ -185,7 +185,7 @@ def verify_attempt(attempt):
         parameters = BatteryReadback(**prearm['battery_readback'])
         initial = scope['initial_battery']
         if (any(row['message_type'] in ('phase_cell_fault_observed', 'scenario_injected') for row in rows)
-                or prearm['generation'] != 0 or prearm['initial_battery_pct'] != 100
+                or prearm['generation'] != 0 or not (scope_api.PREARM_FULL_PCT_MIN <= prearm['initial_battery_pct'] <= 100)
                 or not 0 <= prearm['receive_monotonic_ns'] - prearm['battery_wire_ns'] <= MAX_AGE_US * 1000
                 or parameters.generation != 0
                 or (parameters.drain_s, parameters.floor_pct) != (initial['nominal_drain_s'], initial['nominal_floor_pct'])

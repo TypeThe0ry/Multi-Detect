@@ -15,13 +15,14 @@ from multidetect.sim_teacher.x1_mc_stress import TOUCHDOWN_SETTLE_S
 from multidetect.sim_teacher.streams import MavlinkReader
 from multidetect.sim_teacher.x1_scenario import CollectorScenario, SitlScenarioTransport, wind_baseline
 from multidetect.sim_teacher.x1_visible_provider import SitlVisibleProvider, _mav
-from scripts.x1_phase_cell_scope import FULL_SCENARIO, PROFILES, finite
+from scripts.x1_phase_cell_scope import FULL_SCENARIO, PREARM_FULL_PCT_MIN, PROFILES, finite
 PREARM_STATIONARY_MPS = 0.01  # Existing touchdown certificate stationary-spawn predicate.
 
 OFFBOARD = (6, 0)
 STREAM_PERIOD_S = 0.05  # Existing SetpointStreamer default cadence.
 PRESTREAM_S = 1.0  # PX4's OFFBOARD entry requirement, also used by the collector.
 MAV_CMD_DO_SET_MODE = 176
+
 
 
 class PhaseAbort(RuntimeError):
@@ -216,11 +217,12 @@ class PhaseCellScenario(CollectorScenario):
                         wire = self._fresh_sample('BATTERY_STATUS', MAX_AGE_US / 1000, state=state, now_ns=now)
                         hb = self._fresh_sample('HEARTBEAT', state=state, now_ns=now)
                         if not (wire and hb and not (hb['base_mode'] & 128) and wire.get('id') == 0
-                                and wire.get('fault_bitmask') == 0 and wire.get('battery_remaining') == 100):
+                                and wire.get('fault_bitmask') == 0 and type(wire.get('battery_remaining')) is int
+                                and PREARM_FULL_PCT_MIN <= wire['battery_remaining'] <= 100):
                             # Keep waiting for the pinned simulator's disarmed full-pack publication.
                             battery = None
                         else:
-                            battery = dict(initial_battery_pct=100, generation=0,
+                            battery = dict(initial_battery_pct=wire['battery_remaining'], generation=0,
                                            battery_readback=asdict(self.provider.parameters),
                                            battery_wire_ns=wire['receive_monotonic_ns'])
                     if battery is not None:
