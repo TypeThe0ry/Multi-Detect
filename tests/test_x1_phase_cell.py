@@ -1856,6 +1856,118 @@ def test_full_pack_staging_not_before_ms_enforced_by_scenario_and_audit(tmp_path
     assert result_early['reason'] == 'archive_verification_failed:phase_cell_nominal_full_pack_unproven'
 
 
+def _full_pack_moving_rtl_model(monkeypatch, *, start=63.56):
+    driver, rows, *_ = _stage_closed_loop_model(
+        monkeypatch, start_along_m=start, loiter_along_m=65.0, limit_along_m=136.78,
+        command_speed_mps=1, initial_height_err_m=0, z_sag_fn=lambda _: 0,
+        radius_tolerance_m=1.2, stage_deadline_s=20,
+    )
+    driver.full_pack = True
+    driver.scope = dict(initial_battery=dict(nominal_floor_pct=75, staging_not_before_ms=0),
+                        parameters=dict(MPC_ACC_HOR=3.0, MPC_ACC_HOR_MAX=5.0,
+                                        MPC_JERK_AUTO=4.0, MPC_XY_VEL_MAX=5.5))
+    driver.faults = ()
+    return driver, rows
+
+
+def test_full_pack_rtl_crosses_only_after_contiguous_settle(monkeypatch):
+    driver, rows = _full_pack_moving_rtl_model(monkeypatch)
+    now_ms = 0
+    modes, setpoints, dispatched = [], [], []
+
+    def sleep(s):
+        nonlocal now_ms
+        now_ms += round(s * 1000)
+
+    monkeypatch.setattr(scenario_api, 'time', SimpleNamespace(
+        monotonic=lambda: now_ms / 1000, monotonic_ns=lambda: now_ms * 1_000_000, sleep=sleep,
+    ))
+    driver.clock = lambda: now_ms
+    driver.route.mav.command_long_send = lambda *_: None
+    driver.stage_mode = lambda mode, *_args, **_kw: modes.append(mode)
+    driver.dispatch = lambda origin: dispatched.append(origin)
+    driver.send_setpoint = lambda _datum, _along, speed, **_kw: setpoints.append((now_ms, speed))
+    driver._handle_staging_stale = lambda **_kw: None
+    driver._update_staging_integral = lambda *_a, **_kw: None
+
+    def frame(**_kw):
+        if 2400 <= now_ms < 2450:
+            return None, None  # Break the prior dwell even though the next pose is fresh.
+        along = driver.stage['start_along_m'] if not driver.crossing else 64.7
+        va = 4.0 if now_ms < 1600 else 0.1  # A high-speed pass within the position window.
+        vc = 0.4 if 1600 <= now_ms < 1800 else 0.1
+        if 2450 <= now_ms < 2600:
+            along += 1.0  # Inside the signed position window, but too late to start the run-up.
+        pose_ms = 2700 if 2700 <= now_ms < 2950 else now_ms  # Repeated pose then a 250 ms gap.
+        return (StageFrame(along, 83, along, 0, va, va, scenario_api.OFFBOARD,
+                           True, True, True, 98, cross_velocity_mps=vc), {'local_boot_ms': pose_ms})
+
+    driver._read_staging_frame = frame
+    driver.start()
+    settled, = [r for r in rows if r['message_type'] == 'phase_cell_stage_settled']
+    assert (settled['first_boot_ms'], settled['boot_ms'], settled['dwell_ms']) == (2600, 3600, 1000)
+    assert next(t for t, speed in setpoints if speed) == 3600
+    assert modes == [scenario_api.OFFBOARD, scenario_api.AUTO_LOITER] and dispatched == [0]
+    trigger, = [r for r in rows if r['message_type'] == 'phase_cell_loiter_trigger']
+    assert trigger['lead_m'] == pytest.approx(0.4) and trigger['command_margin_mps'] == 0
+
+
+@pytest.mark.parametrize('along,cross,crossing,swept,ok', [
+    (18, 0.62, False, 10.0, True),  # Swept approach, archived worst case.
+    (18, 1.61, False, 10.0, False),
+    (18, 1.01, False, 1.0, False),  # Constrained by a smaller preflight sweep.
+    (18, 0.62, False, None, False),  # No authorization: signed threshold.
+    (63.56, 0.62, False, 10.0, False),  # Same reading at the start of the entry band.
+    (63, 0.62, True, 10.0, False),  # Starts early inside position window; still strict.
+])
+def test_rtl_transit_cross_track_only_before_entry(monkeypatch, along, cross, crossing, swept, ok):
+    driver, rows = _full_pack_moving_rtl_model(monkeypatch)
+    driver._swept_transit_cross_track_m, driver.crossing = swept, crossing
+    original = driver._fresh_sample
+    a, b = driver.direction
+
+    def sample(name, *_args, **_kw):
+        value = original(name, *_args, **_kw)
+        if name == 'GLOBAL_POSITION_INT':
+            return dict(value, lat=(a * along - b * cross) * 1e7, lon=(b * along + a * cross) * 1e7)
+        if name == 'BATTERY_STATUS':
+            return dict(value, battery_remaining=98)
+        return value
+
+    driver._fresh_sample = sample
+    if ok:
+        frame, *_ = driver._read_control_frame()
+        assert frame.cross_m == pytest.approx(cross)
+        assert stage_rejection(frame, driver.stage, driver.cell, driver.plan['target'], floor=None,
+                               pad_radius=15) == 'route_fence'  # The command gate never uses the transit allowance.
+    else:
+        with pytest.raises(PhaseAbort, match='^route_fence$'):
+            driver._read_control_frame()
+        assert rows[-1]['package_corridor_ok'] and not rows[-1]['beyond']
+
+
+def test_rtl_runup_rejects_before_any_staging_command(monkeypatch):
+    driver, rows = _full_pack_moving_rtl_model(monkeypatch, start=64.95)
+    writes = []
+    driver.route.mav.command_long_send = lambda *a: writes.append(a)
+    with pytest.raises(PhaseAbort, match='^staging_runup_infeasible$'):
+        driver.start()
+    assert not writes
+    screen, abort = rows
+    assert screen['reason'] == abort['runup']['reason'] == 'hard_acceleration_distance'
+    assert screen['runup_m'] == pytest.approx(0.05)
+    assert screen['hard_min_m'] == pytest.approx(0.1)
+    assert screen['nominal_min_m'] == pytest.approx(1 / 6)
+    assert screen['nominal_latest_start_m'] == pytest.approx(65 - 0.4 - 1 / 6)
+
+
+def test_rtl_settle_clock_discontinuity_resets_dwell():
+    settle = scenario_api.RtlStartSettle()
+    for ms in (0, 250, 500, 500, 500, 751, 1000, 100, 350, 600, 850):
+        assert not settle.update(ms, True)
+    assert settle.update(1100, True)
+
+
 def test_collector_stage_check_uses_plan_specific_radius_tolerance():
     scope = scope_api.checked_scope(scenario_id=scope_api.FULL_SCENARIO)
     pad_radius = scope['pad']['radius_m']

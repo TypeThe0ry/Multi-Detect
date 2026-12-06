@@ -47,7 +47,7 @@ def _require(check_name, predicate, *args, **kwargs):
 
 def check_static_geometry(scope, plan, site, survey, package, profile, template, *, check=_require):
     """Run the collector's prelaunch sweep, with an optional offline check recorder."""
-    from multidetect.autonomy.x1_mission import _terrain_bounds
+    from multidetect.autonomy.x1_mission import POSITION_MARGIN_M, _terrain_bounds
     from multidetect.sim_teacher.x1_live_clearance import _clearance
     from scripts import run_x1_autonomy_demo as demo
     from scripts.x1_closed_loop_mc import _check_mc_budget, _check_sweep
@@ -104,6 +104,11 @@ def check_static_geometry(scope, plan, site, survey, package, profile, template,
         check(f'{label}_obstacles_geofence', check_box, box, north, east)
         if lo != hi:
             check(f'{label}_terrain_clearance', check_terrain, box)
+    # Only the fail-closed live preflight can authorize widening. A diagnostic
+    # recorder can report failed sweeps without raising, so return no width to it.
+    if check is _require and tuple(home[:2]) == (0, 0) and 0 < stage['start_along_m'] <= end:
+        return min(lateral_pad, POSITION_MARGIN_M)
+    return None
 
 
 def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_receipt):
@@ -112,7 +117,7 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
     from scripts import run_x1_autonomy_demo as demo
     from scripts.realworld import long_range_flight as long_range
     from scripts.run_simulator_docker import resolve_px4_profile
-    from scripts.x1_phase_cell_scenario import MeasurementReadbacks, PhaseCellScenario
+    from scripts.x1_phase_cell_scenario import MeasurementReadbacks, PhaseCellScenario, rtl_runup_screen
     from multidetect.sim_teacher.x1_scenario import load_schedule
 
     legacy, pins = scope_api.LEGACY, scope['inherited_physical_inputs']
@@ -148,7 +153,11 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
     if site.terrain.sample_local(*home[:2]).elevation_m != home[2]:
         raise ValueError('phase_cell_survey_home_mismatch')
     demo.verify_retask_home_survey(site.terrain, home[:2], template, survey)
-    check_static_geometry(scope, plan, site, survey, package, profile, template)
+    swept_transit_cross_track_m = check_static_geometry(scope, plan, site, survey, package, profile, template)
+    if scope['scenario_id'] == scope_api.FULL_SCENARIO and cell['action'] == 'return' and plan['staging']['command_speed_mps'] > 0:
+        runup = rtl_runup_screen(plan['staging'], plan['target'], scope['parameters'])
+        if runup['reason'] is not None:
+            raise ValueError(f'staging_runup_infeasible:{plan["cell_id"]}:{json.dumps(runup, sort_keys=True)}')
     prearm = {**scope['parameters'], 'BAT1_CAPACITY': scope_api.pinned.SITL_BATTERY_CAPACITY_MAH,
               'SIM_BAT_DRAIN': template['battery']['value']['nominal_drain_s'],
               'SIM_BAT_MIN_PCT': template['battery']['value']['nominal_floor_pct']}
@@ -173,7 +182,7 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
               else load_schedule(copies['schedule.json'], ('battery_drop',)))
     scenario = PhaseCellScenario(scenario_id=args.scenario_id, opt_in=args.enable_sitl_phase_cell,
                                  scope=scope, plan=plan, cell=cell, provider=provider, site=site, package=package,
-                                 faults=faults)
+                                 faults=faults, swept_transit_cross_track_m=swept_transit_cross_track_m)
     policy = demo.MissionPolicy((), -45, nominal_mc=True)
     return collector_plan, mission, policy, scenario
 
