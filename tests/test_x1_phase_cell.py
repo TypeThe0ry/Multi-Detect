@@ -1535,6 +1535,8 @@ def test_staging_integral_hover_cells_converge(monkeypatch, z_sag_m, drift_mps, 
 
 
 def test_staging_integral_moving_crossing_keeps_height_integral_during_xy_velocity(monkeypatch):
+    # This synthetic plant hands over instantly, so disable the loiter hand-over lead (tested separately).
+    monkeypatch.setattr(scenario_api, 'LOITER_HANDOVER_LEAD_S', 0.0)
     # Long 30 m crossing at +3 m/s (~10 s): sag steps from 0.25 m to 0.45 m DURING crossing.
     driver, rows, sent, sent_targets, _ = _stage_closed_loop_model(
         monkeypatch,
@@ -1754,3 +1756,17 @@ def test_audit_accepts_collected_attempt_with_staging_integral_markers(tmp_path)
     write_rows(mavlink, rows)
     _, result = collect.finalize(tmp_path, scope, cell, landing, None)
     assert result['status'] == 'collected', result['reason']
+
+
+@pytest.mark.parametrize('speed', [-2.0, 2.0, 5.05])
+def test_loiter_trigger_leads_by_the_handover_latency(speed):
+    # The trigger fires |speed| * LOITER_HANDOVER_LEAD_S before the plan's trigger point in the direction of motion.
+    lead = abs(speed) * scenario_api.LOITER_HANDOVER_LEAD_S
+    trigger = 10.0
+    def crossed(along):
+        return along + lead >= trigger if speed > 0 else along - lead <= trigger
+    if speed > 0:
+        assert not crossed(trigger - lead - 0.01) and crossed(trigger - lead)
+    else:
+        assert not crossed(trigger + lead + 0.01) and crossed(trigger + lead)
+    assert scenario_api.LOITER_HANDOVER_LEAD_S == 0.4

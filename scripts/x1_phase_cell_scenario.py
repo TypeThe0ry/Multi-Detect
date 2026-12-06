@@ -60,6 +60,9 @@ STAGING_STALE_BUDGET_S = 3.0
 DISPATCH_MAX_ATTEMPTS = 5
 
 
+# Pinned hand-over lead (s) for the moving cells; measured AUTO.LOITER confirm latency 0.355 s in land-h83-moving (flight 20261206T152732Z).
+LOITER_HANDOVER_LEAD_S = 0.4
+
 class PhaseAbort(RuntimeError):
     pass
 
@@ -910,7 +913,11 @@ class PhaseCellScenario(CollectorScenario):
                         and abs(frame.height_m - target['height_m']) <= stage['height_tolerance_m'])
             if battery_ready and at_start and speed:
                 self.crossing = True
-            crossed = frame.along_m >= trigger if speed > 0 else frame.along_m <= trigger
+            # Lead the loiter trigger by the AUTO.LOITER hand-over latency so the vehicle is at the plan's trigger point at the
+            # command frame (observed PX4 mode confirm latency 0.36 s at 2 m/s moved the vehicle ~0.7 m past the trigger,
+            # beyond the 0.82 m radius tolerance, in land-h83-moving). The strict entry-state check at the write is unchanged.
+            lead = abs(speed) * LOITER_HANDOVER_LEAD_S
+            crossed = frame.along_m + lead >= trigger if speed > 0 else frame.along_m - lead <= trigger
             if battery_ready and ((self.crossing and crossed) or (not speed and at_start)):
                 self.stage_mode(AUTO_LOITER, frame.mode)
                 self.dispatch(origin)
