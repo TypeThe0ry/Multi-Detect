@@ -178,6 +178,29 @@ def select_cases(names, *, include_opt_in=False):
     return [case for case in CASES if include_opt_in or not case.opt_in]
 
 
+def goal_orin_cases():
+    return {fault: Case(fault, "fw", ("continue", "return"), 0, 0, 300, 900, fault,
+                        str(ROOT / f"configs/simulation/x1-goal-{scenario}-faults-v1.json"), opt_in=True)
+            for fault, scenario in orin.UNBOUND_GOAL_CASES.items()}
+
+
+def is_unbound_goal_orin(args, case):
+    return (
+        args.get("goal_mode") and args.get("decision_device") == orin.DEVICE
+        and type(args.get("cuda_device")) is int and args["cuda_device"] >= 0
+        and args.get("case") == [case["id"]]
+        and case["id"] in orin.UNBOUND_GOAL_CASES
+        and case.get("assumed") is False and case.get("assumed_bounds") is None
+        and case.get("fault") == case["id"]
+        and case.get("schedule") == goal_orin_cases()[case["id"]].schedule
+        and args.get("decision_session_wire_version", 1) == 1
+        and not any(args.get(name) for name in (
+            "wire_v2", "decision_wire_v2", "mission_first", "retask_variant", "retask_deferred_gpu",
+            "retask_cpu_decision", "retask_deferred", "fl17_cpu_decision",
+        ))
+    )
+
+
 def write_json(path, obj):
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(obj, ensure_ascii=True, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -245,6 +268,9 @@ class Server:
                 self.orin_receipt = {"basis": "ASSUMED_SIM", "decision_device": orin.DEVICE,
                                      "admission": "pending", "memory_checks": [],
                                      "cap_bytes": orin.CAP_BYTES, "argv": command}
+                if getattr(self.args, "orin_emu_basis", None) == orin.UNBOUND_GOAL_BASIS:
+                    self.orin_receipt["basis"] = orin.UNBOUND_GOAL_BASIS
+                    self.orin_receipt["orin_emu_basis"] = orin.UNBOUND_GOAL_BASIS
                 profile = orin.Profile.load(self.orin_profile)
                 self.orin_receipt.update(profile={"path": str(profile.path), "sha256": profile.sha256,
                                                   "prefill_tokens_per_s": profile.prefill_tokens_per_s,
@@ -315,13 +341,20 @@ def run_worker(spec):
     case, args = spec["case"], spec["args"]
     output = Path(spec["attempt_dir"])
     demo_options = {}
+    goal_orin = is_unbound_goal_orin(args, case)
+    if (case["id"] in orin.UNBOUND_GOAL_CASES or args.get("orin_emu_basis") == orin.UNBOUND_GOAL_BASIS) and not (
+            goal_orin and args.get("orin_profile") and args.get("orin_emu_basis") == orin.UNBOUND_GOAL_BASIS):
+        raise ValueError("goal scenario requires explicit unbound Orin admission")
     if args.get("orin_profile") is not None:
         profile = orin.Profile.load(args["orin_profile"])
         receipt = read_json(output.parent.parent / "orin-emu.json")
+        expected_basis = orin.UNBOUND_GOAL_BASIS if goal_orin else "ASSUMED_SIM"
         if (receipt["admission"] != "passed" or receipt["profile"]["sha256"] != profile.sha256
-                or receipt["checkpoint"]["path"] != args["checkpoint"]):
+                or receipt["checkpoint"]["path"] != args["checkpoint"] or receipt.get("basis") != expected_basis):
             raise ValueError("Orin worker inputs do not match the admitted server and profile")
         demo_options["orin_emu"] = profile
+        if goal_orin:
+            demo_options["orin_emu_goal_case"] = case["id"]
     wire_v2 = args.get('decision_wire_v2', False)
     mc_profile = assumptions.MC_BATTERY_CASE_PROFILES.get(case['id']) if wire_v2 else None
     mc_battery = mc_profile is not None
@@ -354,6 +387,8 @@ def run_worker(spec):
               "--decision-port", str(args["port"]), "--slot", str(spec["slot"]),
               "--decision-cadence-s", str(case["cadence_s"]), "--perception-tools",
               "--decision-tool-budget", str(case["tool_budget"]), "--generate-live-evidence"]
+    if goal_orin:
+        common += ["--goal-mode", "--goal-scenario", orin.UNBOUND_GOAL_CASES[case["id"]]]
     if retask_variant is not None:
         common += ["--retask-variant", retask_variant]
     if wire_v2 and (case['id'] not in WIRE_V2_CASES or not args.get('mission_first')
@@ -428,7 +463,10 @@ def run_worker(spec):
         return rc
     if demo_options:
         memory = orin.verify_gpu_memory(receipt["memory_checks"][0]["pid"])
-        write_json(output / "orin-emu-after-planner.json", {"stage": "after_planner", **memory})
+        write_json(output / "orin-emu-after-planner.json", {
+            "stage": "after_planner", **memory,
+            **({"orin_emu_basis": orin.UNBOUND_GOAL_BASIS} if goal_orin else {}),
+        })
         if not memory["passed"]:
             raise RuntimeError(f"Orin GPU memory check failed after planner: {memory['error']}")
     if args["plan_only"] and not (retask_event or case.get("assumed_bounds") == CORRIDOR_BOUNDS):
@@ -859,7 +897,7 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
     return record, all_failures
 
 
-def summarize(root, records, failures, error=None):
+def summarize(root, records, failures, error=None, *, orin_emu_basis=None):
     from scripts.x1_closed_loop_harvest import merge_metrics
 
     metrics = merge_metrics([attempt["metrics"] for row in records for attempt in row["attempts"]])
@@ -874,7 +912,9 @@ def summarize(root, records, failures, error=None):
     ]
     summary = {"cases": records, "counts": dict(Counter(r["status"] for r in records)),
                "metrics": metrics, "failure_rows": len(failures), "error": error}
-    if len(devices) == 1:
+    if orin_emu_basis is not None:
+        summary.update(decision_device=orin.DEVICE, orin_emu_basis=orin_emu_basis)
+    elif len(devices) == 1:
         summary["decision_device"] = devices[0]
     elif devices:
         summary["decision_device"] = "mixed"
@@ -902,6 +942,8 @@ def summarize(root, records, failures, error=None):
         for row in failures:
             handle.write(json.dumps(row, ensure_ascii=True, allow_nan=False) + "\n")
     markdown = ["# X1 闭环预验收", ""]
+    if orin_emu_basis is not None:
+        markdown.extend([f"`orin_emu_basis: {orin_emu_basis}`", ""])
     if error:
         markdown.extend([f"执行错误 `{error}`", ""])
     markdown += ["| 用例 | 状态 | 耗时 (s) | 上限 (s) | 未通过的检查 | 失败轮 |",
@@ -950,6 +992,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list-cases", action="store_true", help="print the case matrix without starting processes")
     parser.add_argument("--case", action="append", default=[], help="select a named case (repeatable)")
+    parser.add_argument("--goal-mode", action="store_true", help="use the goal-SITL observation layer")
     parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
                         help="select an opt-in fault schedule (01–08) for evidence-follow-event-v2")
     parser.add_argument("--mission-first", action="store_true",
@@ -1002,7 +1045,16 @@ def parse_args(argv=None):
     elif args.decision_wire_v2 and not (args.mission_first and args.decision_session_wire_version == 2):
         parser.error('--decision-wire-v2 requires --mission-first and --decision-session-wire-version 2')
     try:
-        if args.wire_v2:
+        if args.goal_mode:
+            goal_cases = goal_orin_cases()
+            if len(args.case) != 1 or args.case[0] not in goal_cases:
+                raise ValueError("--goal-mode requires one explicit case: target_lost, wind_step, or no_fly")
+            selected = [goal_cases[args.case[0]]]
+            if not is_unbound_goal_orin(vars(args), asdict(selected[0])):
+                raise ValueError("goal Orin cases require --decision-device orin-emu and --cuda-device without "
+                                 "retask, ASSUMED_SIM, or wire-v2 options")
+            args.orin_emu_basis = orin.UNBOUND_GOAL_BASIS
+        elif args.wire_v2:
             if set(args.case) - set(WIRE_V2_CASES):
                 raise ValueError('--wire-v2 requires an eligible SITL case')
             selected = select_cases(args.case or WIRE_V2_DEFAULT_CASES)
@@ -1040,7 +1092,7 @@ def parse_args(argv=None):
         parser.error("--retask-deferred-gpu requires --wire-v2, --decision-wire-v2, --cuda-device and only the "
                      "evidence-follow-event-v2 case (mutually exclusive with --retask-cpu-decision and --retask-deferred)")
     if args.decision_device == orin.DEVICE:
-        if (not (args.retask_deferred_gpu) or args.cuda_device is None
+        if not args.goal_mode and (not args.retask_deferred_gpu or args.cuda_device is None
                 or args.retask_cpu_decision or args.retask_deferred or args.fl17_cpu_decision
                 or (args.plan_only and args.retask_variant is not None)):
             parser.error("--decision-device orin-emu requires --retask-deferred-gpu, --cuda-device, "
@@ -1073,6 +1125,10 @@ def parse_args(argv=None):
                 parser.error("low-pad CPU preflight requires the pinned Iowa SDF in --world-root")
             return args, selected
     required = [args.checkpoint, args.llama_server, args.mission_package, args.world_root / f"{WORLD}.sdf"]
+    if args.goal_mode:
+        goal_runtime = ROOT / "src/multidetect/autonomy/goal_scenarios.py"
+        if not goal_runtime.is_file() or not Path(selected[0].schedule).is_file():
+            parser.error("goal Orin execution requires the goal-sitl runner and scenario schedules")
     required += [ROOT / case.mission_package for case in selected if case.mission_package]
     required += [ROOT / case.assumed_bounds for case in selected if case.assumed_bounds]
     if any(case.id == assumptions.RETASK_EVENT_CASE for case in selected):
@@ -1179,7 +1235,7 @@ def main(argv=None):
         error = "interrupted"
     except (OSError, ValueError, RuntimeError) as exc:
         error = f"{type(exc).__name__}: {exc}"
-    summarize(args.output, records, failures, error)
+    summarize(args.output, records, failures, error, orin_emu_basis=getattr(args, "orin_emu_basis", None))
     print(args.output / "summary.json")
     if error is not None:
         print(error, file=sys.stderr)
