@@ -1037,10 +1037,33 @@ def make_scenario(args, mission, steps, record):
         from multidetect.sim_teacher.x1_return_inside import ReturnInsideScenario
 
         scenario_type = ReturnInsideScenario
-    return scenario_type(faults, clearance=forward_clearance(steps, mission["terrain"]),
-                         make_decision=make_decision, terrain=mission["terrain"],
-                         motion_evidence=motion_evidence, cadence_steps=steps if cadence_s or mc_battery else (),
-                         perception_tick=perception_tick)
+    fence_options = {}
+    if any(f.kind == "no_fly" for f in (faults or ())):
+        dem = mission["terrain"]
+        home = mission["geometry"].home
+        fence_options = {"fence_steps": steps,
+                         "fence_home_ne": dem.local_from_wgs84(home.latitude_deg, home.longitude_deg)}
+    built = scenario_type(faults, clearance=forward_clearance(steps, mission["terrain"]),
+                          make_decision=make_decision, terrain=mission["terrain"],
+                          motion_evidence=motion_evidence, cadence_steps=steps if cadence_s or mc_battery else (),
+                          perception_tick=perception_tick, **fence_options)
+    if getattr(args, "goal_mode", False):
+        home = mission["geometry"].home
+        from multidetect.autonomy import goal_scenarios as gs
+
+        scenario_name = getattr(args, "goal_scenario", None)
+        home_ne = mission["terrain"].local_from_wgs84(home.latitude_deg, home.longitude_deg)
+        if getattr(args, "goal_decider", "scripted") == "compact":
+            from multidetect.sim_teacher.x1_goal_model import make_post_goal
+
+            built.attach_goal(compact_reply=make_post_goal(args.decision_port, orin_emu=getattr(args, "orin_emu", None),
+                                                           record=lambda row: built.record(row),
+                                                           context=lambda: (built.battery_pct(), built._goal_state.get("return_source"))),
+                              config=gs.COMPACT_CONFIGS[scenario_name], replan=gs.no_candidate, home_ne=home_ne)
+        else:
+            built.attach_goal(gs.DECIDERS.get(scenario_name), config=gs.CONFIGS.get(scenario_name) or None,
+                              replan=gs.no_candidate if scenario_name else None, home_ne=home_ne)
+    return built
 
 
 def _restore_env(name, previous):
@@ -1445,7 +1468,19 @@ def _native_outcome(mavlink, markers, positions, superseded, record):
                 action=result["action"], sent_ns=sent_ns, esc_log=certification["raw_logs"]["esc"],
                 counter_meta=counter_meta,
             )
+    summary = goal_summary_with_certification(mavlink, result.get("touchdown_certification"))
+    if summary is not None:
+        result["goal_summary"] = summary
     return result
+
+
+def goal_summary_with_certification(mavlink, certification):
+    """--goal-mode report: goal_complete rests on PX4's landing, certification is reported beside it."""
+    row = next((r for r in reversed(mavlink) if r.get("message_type") == "goal_summary"), None)
+    if row is None:
+        return None
+    state = (certification or {}).get("state")
+    return {**row, "touchdown_certified": {"certified": "certified", "failed": "false"}.get(state, "unknown")}
 
 
 def _mc_touchdown_datum(package, evidence):
@@ -1823,6 +1858,10 @@ def run(args, *, post, launch=fly):
                     record["flight"]["evidence_error"] = str(evidence_error)
             raise
         passed = finish_flight(episode, steps, record)
+        if getattr(args, "orin_emu_basis", None) is not None:
+            goal_summary = (record["flight"].get("native_handoff") or {}).get("goal_summary")
+            if goal_summary is not None:
+                goal_summary["orin_emu_basis"] = args.orin_emu_basis
         record["flight"]["status"] = "pass" if passed else "fail"
         return 0 if passed else 1
     except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
@@ -1897,6 +1936,12 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
     parser.add_argument("--perception-tools", action="store_true", help="opt in to Altair read-only decision tools")
     parser.add_argument("--target-cadence-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--nominal-mc", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--goal-mode", action="store_true",
+                        help="observe the flight through GoalHost; goal_complete only after confirmed landing")
+    parser.add_argument("--goal-scenario", choices=("weather", "occlusion", "nofly"),
+                        help="with --goal-mode: scenario decider for acceptance flights (default: return only)")
+    parser.add_argument("--goal-decider", choices=("scripted", "compact"), default="scripted",
+                        help="with --goal-scenario: scripted deciders (default) or one compact Altair wait/degrade turn per goal decision")
     parser.add_argument("--plan-only", "--dry-run", action="store_true")
     parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
                         help=argparse.SUPPRESS)
@@ -1931,6 +1976,10 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
             parser.error("--perception-tools requires --decision-port")
         if args.decision_cadence_s:
             parser.error("--decision-cadence-s requires --decision-port")
+    if args.goal_decider == "compact" and not args.goal_scenario:
+        parser.error("--goal-decider compact requires --goal-scenario")
+    if args.goal_scenario and not args.goal_mode:
+        parser.error("--goal-scenario requires --goal-mode")
     if args.inject_fault and args.contingency_scenario is None:
         parser.error("--inject-fault requires --contingency-scenario")
     if args.decision_port is not None and not (args.contingency_scenario or args.decision_cadence_s):

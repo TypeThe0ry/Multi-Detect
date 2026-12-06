@@ -412,6 +412,8 @@ def run_worker(spec):
               "--decision-tool-budget", str(case["tool_budget"]), "--generate-live-evidence"]
     if goal_orin:
         common += ["--goal-mode", "--goal-scenario", orin.UNBOUND_GOAL_CASES[case["id"]]]
+        if args.get("goal_decider"):
+            common += ["--goal-decider", args["goal_decider"]]
     if retask_variant is not None:
         common += ["--retask-variant", retask_variant]
     if wire_v2 and (case['id'] not in WIRE_V2_CASES or not args.get('mission_first')
@@ -430,6 +432,8 @@ def run_worker(spec):
         common += ["--decision-compact-output"]
     if args.get("decision_constrained_json"):
         common += ["--decision-constrained-json"]
+    if args.get("goal_mode") and not goal_orin:
+        common += ["--goal-mode"]
     if args.get("retask_cpu_decision"):
         if (case["id"] != assumptions.RETASK_EVENT_CASE or not wire_v2 or args.get("cuda_device") is not None
                 or args.get("fl17_cpu_decision") or args.get("retask_deferred_gpu")):
@@ -1030,6 +1034,8 @@ def parse_args(argv=None):
     parser.add_argument("--list-cases", action="store_true", help="print the case matrix without starting processes")
     parser.add_argument("--case", action="append", default=[], help="select a named case (repeatable)")
     parser.add_argument("--goal-mode", action="store_true", help="use the goal-SITL observation layer")
+    parser.add_argument("--goal-decider", choices=("scripted", "compact"),
+                        help="orin goal cases: scripted deciders, or one compact Altair wait/degrade turn per goal decision")
     parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
                         help="select an opt-in fault schedule (01–08) for evidence-follow-event-v2")
     parser.add_argument("--mission-first", action="store_true",
@@ -1088,7 +1094,7 @@ def parse_args(argv=None):
     elif args.decision_wire_v2 and not (args.mission_first and args.decision_session_wire_version == 2):
         parser.error('--decision-wire-v2 requires --mission-first and --decision-session-wire-version 2')
     try:
-        if args.goal_mode:
+        if args.goal_mode and args.decision_device == orin.DEVICE and set(args.case) & orin.UNBOUND_GOAL_CASES.keys():
             goal_cases = goal_orin_cases()
             if len(args.case) != 1 or args.case[0] not in goal_cases:
                 raise ValueError("--goal-mode requires one explicit case: target_lost, wind_step, or no_fly")
@@ -1140,7 +1146,9 @@ def parse_args(argv=None):
         parser.error("--retask-deferred-gpu requires --wire-v2, --decision-wire-v2, --cuda-device and only the "
                      "evidence-follow-event-v2 case (mutually exclusive with --retask-cpu-decision and --retask-deferred)")
     if args.decision_device == orin.DEVICE:
-        if not args.goal_mode and (not args.retask_deferred_gpu or args.cuda_device is None
+        if getattr(args, "orin_emu_basis", None) != orin.UNBOUND_GOAL_BASIS and (
+                not (args.goal_mode and all(case.assumed for case in selected)) and not args.retask_deferred_gpu
+                or args.cuda_device is None
                 or args.retask_cpu_decision or args.retask_deferred or args.fl17_cpu_decision
                 or (args.plan_only and args.retask_variant is not None)):
             parser.error("--decision-device orin-emu requires --retask-deferred-gpu, --cuda-device, "
@@ -1175,7 +1183,7 @@ def parse_args(argv=None):
                 parser.error("low-pad CPU preflight requires the pinned Iowa SDF in --world-root")
             return args, selected
     required = [args.checkpoint, args.llama_server, args.mission_package, args.world_root / f"{WORLD}.sdf"]
-    if args.goal_mode:
+    if getattr(args, "orin_emu_basis", None) == orin.UNBOUND_GOAL_BASIS:
         goal_runtime = ROOT / "src/multidetect/autonomy/goal_scenarios.py"
         if not goal_runtime.is_file() or not Path(selected[0].schedule).is_file():
             parser.error("goal Orin execution requires the goal-sitl runner and scenario schedules")

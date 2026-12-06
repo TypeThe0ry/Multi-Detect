@@ -427,6 +427,9 @@ class DecisionTick:
         self.recent_receipts = deque(maxlen=4)
         self.quiet_cadence_rejected_continue = Counter()
         self.last_admission = None
+        self.last_recovery = None
+        self.last_retask_observe_radius_m = None  # loiter_observe radius_m of the current retask menu, if any
+        self.reply_latencies_ms = []  # request-to-reply ms for every admitted reply (read by --goal-mode)
         self.installed_retask = None
 
     def _mark(self, kind, **fields):
@@ -856,6 +859,12 @@ class DecisionTick:
         for k in {'n', 'r'} & fragments.keys():
             fragments[k] = fragments[k][:1] + qualify(fragments[k][1:],
                 energy_reserve=q[0] if k == 'r' else 0, time_reserve=q[1] if k == 'r' else 0)
+        # Goal-mode reads the same numbers the model was shown: reserves q and the c/r demand rows (wh_lo, wh_hi, t_lo, t_hi, mask).
+        menu_plan = (request.get("retask_menu") or {}).get("plan") or {}
+        radii = [st["params"]["radius_m"] for st in menu_plan.get("steps", ())
+                 if st.get("skill") == "loiter_observe" and isinstance((st.get("params") or {}).get("radius_m"), (int, float))]
+        self.last_retask_observe_radius_m = radii[0] if radii else None
+        self.last_recovery = {"q": list(q), **{k: list(fragments[k]) for k in ('c', 'r') if k in fragments}}
         rendered = render_x1_request(task=self.backend.x1_task, base_request=request,
                                      wire=VisibleTicketFacts(**fragments))
         self.executor.bind_visible_request(rendered.user_content, replace(frame, event_id=request['event_id']))
@@ -1106,6 +1115,7 @@ class DecisionTick:
         suppressed = (not self._policy_configured and request.get("trigger") == "cadence" and admission.action == "continue"
                       and admission.status == "rejected" and admission.reason in QUIET_CADENCE_FLIGHT_STATE_REASONS)
         latency_ms = now - request["state"]["t_ms"]
+        self.reply_latencies_ms.append(latency_ms)
         if suppressed:
             self.quiet_cadence_rejected_continue[admission.reason] += 1
         else:
