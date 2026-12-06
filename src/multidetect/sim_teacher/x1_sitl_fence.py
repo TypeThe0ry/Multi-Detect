@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
 import time
 
 MAV_MISSION_TYPE_FENCE = 1
@@ -101,4 +103,22 @@ class SitlFenceMission:
     def clear(self):
         stamp = self._send("mission_clear_all_send")
         self._accepted(self._receive(stamp, "MISSION_ACK")[1])
+        if os.environ.get("X1_FENCE_DIAG") == "1":
+            self._diagnose_readback()
         self.verify()
+
+    def _diagnose_readback(self):
+        """Diagnostic only (X1_FENCE_DIAG=1): ask for the fence count several times after the clear ACK and
+        report each outcome on stderr.  Every raw reply is also in the episode MAVLink log.  Does not change
+        the verdict: clear() still runs the normal verify afterwards."""
+        for attempt in range(1, 6):
+            stamp = self._send("mission_request_list_send")
+            try:
+                _, row = self._receive(stamp, "MISSION_COUNT")
+                outcome = f"count={row.get('count')}"
+            except RuntimeError as exc:
+                outcome = str(exc)
+            finally:
+                self._send("mission_ack_send", MAV_MISSION_OPERATION_CANCELLED)
+            print(f"FENCE_DIAG attempt={attempt} t_ns={time.monotonic_ns()} {outcome}", file=sys.stderr, flush=True)
+            time.sleep(0.5)
