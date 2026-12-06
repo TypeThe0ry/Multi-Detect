@@ -25,7 +25,8 @@ OFFBOARD = (6, 0)
 STREAM_PERIOD_S = 0.05  # Existing SetpointStreamer default cadence.
 PRESTREAM_S = 1.0  # PX4's OFFBOARD entry requirement, also used by the collector.
 MAV_CMD_DO_SET_MODE = 176
-
+STAGING_DATUM_BOUND_M = 1.0  # Max horizontal translation norm and absolute vertical translation.
+STAGING_POSITION_SKEW_MS = 50  # One stream period, as in the plan tracking replay.
 
 
 class PhaseAbort(RuntimeError):
@@ -368,18 +369,44 @@ class PhaseCellScenario(CollectorScenario):
             self.abort('route_fence')
         if not fence_ok:
             self.abort('geofence')
-        return frame, state, now, point, home
+        return frame, state, now, point, (local, global_row)
 
-    def send_setpoint(self, home, along, speed):
+    def read_staging_frame(self):
+        frame, _, _, point, (local, global_row) = self.read_frame()
+        local_ms, global_ms = local.get('time_boot_ms'), global_row.get('time_boot_ms')
+        datum = dict(local_boot_ms=local_ms, global_boot_ms=global_ms, offset_bound_m=STAGING_DATUM_BOUND_M,
+                     max_position_skew_ms=STAGING_POSITION_SKEW_MS)
+        reason = None
+        if (type(local_ms) is not int or type(global_ms) is not int or min(local_ms, global_ms) < 0
+                or abs(local_ms - global_ms) > STAGING_POSITION_SKEW_MS):
+            reason = 'staging_datum_position_skew'
+        elif not all(finite(local.get(axis)) for axis in ('x', 'y', 'z')):
+            reason = 'staging_datum_local_position_invalid'
+        else:
+            # DEM-local N/E and AMSL minus the DEM pad elevation are the gate's
+            # positions. PX4's local NED controller uses a different origin.
+            datum.update(north_offset_m=point[0] - local['x'], east_offset_m=point[1] - local['y'],
+                         height_offset_m=frame.height_m + local['z'])
+            if (hypot(datum['north_offset_m'], datum['east_offset_m']) > STAGING_DATUM_BOUND_M
+                    or abs(datum['height_offset_m']) > STAGING_DATUM_BOUND_M):
+                reason = 'staging_datum_offset_exceeds_bound'
+        if reason:
+            self.mark('phase_cell_stage_datum_rejected', reason=reason, **datum)
+            self.abort(reason)
+        return frame, datum
+
+    def send_setpoint(self, datum, along, speed):
         # Always use PX4's local NED controller. For crossing, XY velocity and Z position are active.
         a, b = self.direction
         ignore_velocity = 8 | 16 | 32
         ignore_xy_position_and_vz = 1 | 2 | 32
         mask = (ignore_xy_position_and_vz if speed else ignore_velocity) | (64 | 128 | 256 | 2048)
+        position = (a * along - datum['north_offset_m'], b * along - datum['east_offset_m'],
+                    datum['height_offset_m'] - self.plan['target']['height_m'])
         self.route.mav.set_position_target_local_ned_send(
-            0, *self.target_peer, 1, mask, home['x'] + a * along, home['y'] + b * along,
-            home['z'] - self.plan['target']['height_m'], a * speed, b * speed, 0, 0, 0, 0, atan2(b, a), 0,
+            0, *self.target_peer, 1, mask, *position, a * speed, b * speed, 0, 0, 0, 0, atan2(b, a), 0,
         )
+        self.mark('phase_cell_stage_setpoint', position_ned_m=position, command_speed_mps=speed, **datum)
 
     def stage_mode(self, mode, previous, *, hold=None):
         sent = time.monotonic_ns()
@@ -391,7 +418,8 @@ class PhaseCellScenario(CollectorScenario):
         deadline = time.monotonic() + CONFIRM_TIMEOUT_S
         while time.monotonic() < deadline:
             if hold is not None:
-                self.send_setpoint(*hold)
+                _, datum = self.read_staging_frame()
+                self.send_setpoint(datum, *hold)
                 ack = self.native.wait_ack(MAV_CMD_DO_SET_MODE, STREAM_PERIOD_S, after_ns=sent) or ack
             ack_value = ack.get('result') if isinstance(ack, dict) else getattr(ack, 'result', None)
             frame, state, *_ = self.read_frame()
@@ -414,15 +442,16 @@ class PhaseCellScenario(CollectorScenario):
         stage, target = self.stage, self.plan['target']
         start, trigger, speed = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'command_speed_mps'))
         deadline = time.monotonic() + stage['stage_deadline_s']
-        frame, _, _, _, home = self.read_frame()
+        frame, datum = self.read_staging_frame()
         until = time.monotonic() + PRESTREAM_S
         while time.monotonic() < until:
-            self.send_setpoint(home, start, 0)
+            self.send_setpoint(datum, start, 0)
             time.sleep(STREAM_PERIOD_S)
-        self.stage_mode(OFFBOARD, frame.mode, hold=(home, start, 0))
+            frame, datum = self.read_staging_frame()
+        self.stage_mode(OFFBOARD, frame.mode, hold=(start, 0))
         fault_applied = fault_observed = False
         while time.monotonic() < deadline:
-            frame, state, _, _, home = self.read_frame()
+            frame, datum = self.read_staging_frame()
             if frame.mode != OFFBOARD:
                 self.abort('offboard_control_lost')
             clock = self.clock()
@@ -456,7 +485,7 @@ class PhaseCellScenario(CollectorScenario):
                 self.stage_mode(AUTO_LOITER, frame.mode)
                 self.dispatch(origin)
                 return
-            self.send_setpoint(home, start, speed if self.crossing else 0)
+            self.send_setpoint(datum, start, speed if self.crossing else 0)
             time.sleep(STREAM_PERIOD_S)
         self.abort('staging_deadline')
 

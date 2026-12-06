@@ -4,7 +4,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 import fcntl
 import json
-from math import ceil
+from math import ceil, hypot
 import os
 from pathlib import Path
 import sys
@@ -112,6 +112,148 @@ def test_post_loiter_gate(tmp_path, change, reason):
     plan, cell = put_plan(tmp_path, scope)
     assert stage_rejection(replace(GOOD_FRAME, **change), plan['staging'], cell, plan['target'],
                            floor=57, pad_radius=scope['pad']['radius_m']) == reason
+
+
+def _stage_hover_model(monkeypatch, *, height_offset=0.384, horizontal_offset=(-0.015, 0.09),
+                       position_skew_ms=0, command_height_error=0, initial_ne=(0.003, -0.014)):
+    """Synchronous one-pole position controller; no transport, GPU or wall-clock sleep."""
+    driver = object.__new__(PhaseCellScenario)
+    now = 0.0
+    pose = [*initial_ne, -82.976]
+    setpoint = pose[:]
+    mode = scenario_api.AUTO_LOITER
+    rows, native_writes = [], []
+
+    def sleep(period):
+        nonlocal now
+        now += period
+        if mode == scenario_api.OFFBOARD:
+            for axis, target in enumerate(setpoint):
+                pose[axis] += 0.2 * (target - pose[axis])
+
+    def set_mode(_system, _component, _cmd, _confirm, _base, main, sub, *_params):
+        nonlocal mode
+        mode = main, sub
+        if mode == scenario_api.AUTO_LOITER:
+            pose[2] -= command_height_error
+        sleep(0.001)
+
+    def set_position(_ms, _system, _component, _frame, _mask, x, y, z, *_rest):
+        setpoint[:] = x, y, z
+
+    def monotonic_ns():
+        return int(now * 1e9)
+
+    def sample(name, *_args, **_kwargs):
+        boot_ms = driver.clock()
+        n, e = (x + offset for x, offset in zip(pose, horizontal_offset))
+        table = dict(LOCAL_POSITION_NED=dict(x=pose[0], y=pose[1], z=pose[2], vx=0, vy=0, vz=0,
+                                            time_boot_ms=boot_ms, receive_monotonic_ns=monotonic_ns()),
+                     GLOBAL_POSITION_INT=dict(lat=n * 1e7, lon=e * 1e7,
+                                              alt=round((318.23 - pose[2] + height_offset) * 1000),
+                                              time_boot_ms=boot_ms + position_skew_ms),
+                     HOME_POSITION=dict(x=0.003, y=-0.014, z=0.024),
+                     HEARTBEAT=dict(base_mode=128, custom_mode=mode[0] << 16 | mode[1] << 24),
+                     EXTENDED_SYS_STATE=dict(vtol_state=3, landed_state=2),
+                     BATTERY_STATUS=dict(id=0, fault_bitmask=0, battery_remaining=57))
+        return table.get(name)
+
+    monkeypatch.setattr(scenario_api, 'time', SimpleNamespace(monotonic=lambda: now,
+                                                             monotonic_ns=monotonic_ns, sleep=sleep))
+    driver.clock = lambda: 10_000 + int(now * 1000)
+    driver.reader = SimpleNamespace(raise_if_failed=lambda: None, latest_control_state=lambda: SimpleNamespace(
+        received_monotonic_ns={'HEARTBEAT': monotonic_ns()}))
+    driver._fresh_sample = sample
+    driver.check = lambda: None
+    driver.direction = (0.8, 0.6)
+    driver.target_peer = (1, 1)
+    driver.record = rows.append
+    driver.route = SimpleNamespace(mav=SimpleNamespace(command_long_send=set_mode,
+                                                      set_position_target_local_ned_send=set_position))
+    driver.connection = SimpleNamespace(mav=SimpleNamespace(command_long_send=lambda *args: native_writes.append(args)))
+    driver.route_gate = SimpleNamespace(owner='native', claim=lambda owner: setattr(driver.route_gate, 'owner', owner))
+    driver.dispatched = driver.crossing = driver.full_pack = False
+    driver.abort_reason = None
+    driver.scope = dict(fault_floor_pct=57, pad=dict(radius_m=15))
+    driver.stage = dict(start_along_m=0, loiter_along_m=0, limit_along_m=0, command_speed_mps=0,
+                        height_tolerance_m=0.16, radius_tolerance_m=0.82, cross_track_m=0.48,
+                        speed_tolerance_mps=1.11, stage_deadline_s=72)
+    driver.plan = dict(target=dict(height_m=83, radius_m=0, entry_speed_mps=0), staging=driver.stage)
+    driver.cell = dict(action='land-now', height_m=[83], radius_m=[0], entry_speed_mps=[0])
+    driver.faults = [SimpleNamespace(at_ms=0, end_ms=100_000)]
+    driver.start_fault = lambda _origin: None
+    driver.provider = SimpleNamespace(_home=lambda *_: True, home=(0, 0, 318.23), generation=1,
+                                      parameters=SimpleNamespace(generation=1, parameter_sha256='synthetic'))
+    driver.package = SimpleNamespace(document={'x1_planning': dict(max_distance_from_home_m=1250, corridor={
+        f'{axis}_{end}_m': value for axis in ('north', 'east') for end, value in (('min', -10), ('max', 10))})})
+    driver.site = SimpleNamespace(terrain=SimpleNamespace(local_from_wgs84=lambda lat, lon: (lat, lon)),
+                                  source={'mission_compile_runtime': {'safety_policy': dict(
+                                      geofence_center=dict(latitude_deg=0, longitude_deg=0), geofence_radius_m=250,
+                                      maximum_relative_altitude_m=145)}})
+
+    def at_command(_origin):
+        driver.dispatch_frame_ns = monotonic_ns()
+        driver.send_native(1, 1, 176, 0, 1, 4, 6, 0, 0, 0, 0)
+
+    driver.native = SimpleNamespace(wait_ack=lambda *_args, **_kwargs: {'result': 0})
+    driver.dispatch = at_command  # Keep the real write-time gate; omit unrelated reserve evidence here.
+    return driver, rows, native_writes
+
+
+def test_staging_converges_in_gate_datum(monkeypatch):
+    driver, rows, sent = _stage_hover_model(monkeypatch)
+    original_stage = dict(driver.stage)
+    driver.start()
+    assert len(sent) == 1
+    assert driver.stage == original_stage
+    writes = [row for row in rows if row['message_type'] == 'phase_cell_stage_setpoint']
+    assert writes and all(abs(row['height_offset_m'] - 0.384) <= 0.0005 for row in writes)
+    assert writes[-1]['position_ned_m'] == pytest.approx((0.015, -0.09, -82.616), abs=0.0005)
+    assert len({row['local_boot_ms'] for row in writes}) > 1
+    assert writes[-1]['offset_bound_m'] == 1
+    loiter = next(row for row in rows if row.get('mode') == list(scenario_api.AUTO_LOITER))['frame']
+    assert abs(loiter['height_m'] - 83) <= 0.16
+    assert hypot(loiter['along_m'], loiter['cross_m']) == pytest.approx(loiter['radius_m'])
+    assert loiter['radius_m'] < 0.06
+
+
+@pytest.mark.parametrize(('kwargs', 'reason'), [
+    ({'height_offset': 1.01}, 'staging_datum_offset_exceeds_bound'),
+    ({'height_offset': -1.01}, 'staging_datum_offset_exceeds_bound'),
+    ({'horizontal_offset': (0.7, 0.8), 'initial_ne': (-0.7, -0.8)}, 'staging_datum_offset_exceeds_bound'),
+    ({'position_skew_ms': 51}, 'staging_datum_position_skew'),
+])
+def test_staging_rejects_unbounded_correction(monkeypatch, kwargs, reason):
+    driver, rows, sent = _stage_hover_model(monkeypatch, **kwargs)
+    with pytest.raises(PhaseAbort, match=reason):
+        driver.start()
+    assert not sent
+    assert [row['message_type'] for row in rows] == [
+        'scenario_clock_started', 'phase_cell_stage_datum_rejected', 'phase_cell_abort',
+    ]
+    assert rows[-2]['reason'] == rows[-1]['reason'] == reason
+
+
+def test_staging_correction_does_not_relax_native_entry_gate(monkeypatch):
+    driver, rows, sent = _stage_hover_model(monkeypatch, command_height_error=0.34)
+    with pytest.raises(PhaseAbort, match='height_m_miss'):
+        driver.start()
+    assert any(row['message_type'] == 'phase_cell_stage_setpoint' for row in rows)
+    assert not sent and not driver.dispatched
+
+
+@pytest.mark.parametrize('speed', [-2, 5])
+def test_staging_crossing_uses_signed_velocity_and_corrected_z(monkeypatch, speed):
+    driver, rows, _ = _stage_hover_model(monkeypatch)
+    _, datum = driver.read_staging_frame()
+    sends = []
+    driver.route.mav.set_position_target_local_ned_send = lambda *args: sends.append(args)
+    driver.send_setpoint(datum, 0, speed)
+    (_, _, _, coordinate_frame, mask, _, _, z, vx, vy, vz, *_) = sends[0]
+    assert coordinate_frame == 1
+    assert mask & 63 == (1 | 2 | 32)  # Ignore XY position and VZ, not Z or XY velocity.
+    assert (z, vx, vy, vz) == pytest.approx((-82.616, speed * 0.8, speed * 0.6, 0))
+    assert rows[-1]['command_speed_mps'] == speed
 
 
 def test_reserves_are_independent_and_shadow_only_debits(tmp_path):
