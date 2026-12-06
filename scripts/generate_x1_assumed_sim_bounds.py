@@ -734,6 +734,8 @@ def mission_first_policy_section(raw, *, profile_id=MISSION_FIRST_PROFILE_ID):
 
 
 def main():
+    from scripts import x1_phase_cell_scope as phase_cell
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", required=True)
     parser.add_argument("--world", required=True)
@@ -741,6 +743,7 @@ def main():
     parser.add_argument("--profile", type=Path, default=Path("configs/airframes/delta_tailsitter_gimbal.json"))
     parser.add_argument("--variant", default="iowa",
                         choices=("iowa", "longrange", "corridor", "mission-first", "mission-first-mc-battery",
+                                 phase_cell.PROFILE,
                                  RETASK_EVENT_PROFILE_ID,
                                  *(key for key in MC_BATTERY_SCOPES if key != MC_BATTERY_PROFILE_ID)))
     parser.add_argument("--retask-variant", choices=RETASK_EVENT_VARIANTS, metavar="NN")
@@ -758,7 +761,13 @@ def main():
                     or args.mc_phase_safety_factor is not None):
                 raise ValueError("--retask-variant requires the evidence-follow-event-v2 bounds generator")
             options["retask_variant"] = args.retask_variant
-        if args.electrical_counter_bounds:
+        if args.variant == phase_cell.PROFILE:
+            if args.mc_phase_safety_factor is not None:
+                raise ValueError("phase-cell collection requires the pinned phase settings")
+            document = phase_cell.generate(**options)
+            if args.electrical_counter_bounds:
+                document = phase_cell.generate_counter(document)
+        elif args.electrical_counter_bounds:
             if args.mc_phase_safety_factor is not None:
                 raise ValueError("electrical counter companion requires the pinned phase settings")
             document = generate_electrical_counter_bounds(**options, profile_id=args.variant)
