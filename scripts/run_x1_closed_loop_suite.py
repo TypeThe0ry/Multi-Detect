@@ -26,6 +26,7 @@ from multidetect.autonomy.x1_sitl_policy import MC_RETURN_57_CASES  # noqa: E402
 from scripts import generate_x1_assumed_sim_bounds as assumptions  # noqa: E402
 from scripts import x1_propulsion_lowpad as lowpad  # noqa: E402
 from multidetect.sim_teacher import x1_orin_emu as orin  # noqa: E402
+from multidetect.sim_teacher.x1_scenario import deferred_open_timing  # noqa: E402
 
 SITE = "rw_farm_iowa_w6km"
 WORLD = f"{SITE}__clear_noon"
@@ -229,6 +230,21 @@ def terminate_owned(process, grace_s=CLEANUP_S):
     return process.wait()
 
 
+def orin_run_fields(profile, *, retask_deferred_gpu):
+    return {**profile.provenance(), "open_timing": (
+        deferred_open_timing(retask_deferred_gpu=True, decision_device=orin.DEVICE)
+        if retask_deferred_gpu else None)}
+
+
+def orin_receipt_fields(root):
+    path = root / "orin-emu.json"
+    if not path.exists():
+        return {}
+    receipt = read_json(path)
+    return {key: receipt[key] for key in ("orin_profile_sha256", "prefill_charge",
+                                        "prefix_cache_assumption", "open_timing") if key in receipt}
+
+
 class Server:
     def __init__(self, args, root):
         self.args = args
@@ -271,8 +287,11 @@ class Server:
                 if getattr(self.args, "orin_emu_basis", None) == orin.UNBOUND_GOAL_BASIS:
                     self.orin_receipt["basis"] = orin.UNBOUND_GOAL_BASIS
                     self.orin_receipt["orin_emu_basis"] = orin.UNBOUND_GOAL_BASIS
-                profile = orin.Profile.load(self.orin_profile)
+                profile = orin.Profile.load(self.orin_profile, prefill_charge=getattr(self.args, "prefill_charge", None))
+                self.orin_receipt.update(orin_run_fields(
+                    profile, retask_deferred_gpu=getattr(self.args, "retask_deferred_gpu", False)))
                 self.orin_receipt.update(profile={"path": str(profile.path), "sha256": profile.sha256,
+                                                  "source_sha256": profile.source_sha256,
                                                   "prefill_tokens_per_s": profile.prefill_tokens_per_s,
                                                   "decode_tokens_per_s": profile.decode_tokens_per_s},
                                          checkpoint=orin.gguf_identity(self.args.checkpoint, orin.CHECKPOINT_NAME),
@@ -346,11 +365,13 @@ def run_worker(spec):
             goal_orin and args.get("orin_profile") and args.get("orin_emu_basis") == orin.UNBOUND_GOAL_BASIS):
         raise ValueError("goal scenario requires explicit unbound Orin admission")
     if args.get("orin_profile") is not None:
-        profile = orin.Profile.load(args["orin_profile"])
+        profile = orin.Profile.load(args["orin_profile"], prefill_charge=args.get("prefill_charge"))
+        orin_fields = orin_run_fields(profile, retask_deferred_gpu=args.get("retask_deferred_gpu", False))
         receipt = read_json(output.parent.parent / "orin-emu.json")
         expected_basis = orin.UNBOUND_GOAL_BASIS if goal_orin else "ASSUMED_SIM"
         if (receipt["admission"] != "passed" or receipt["profile"]["sha256"] != profile.sha256
-                or receipt["checkpoint"]["path"] != args["checkpoint"] or receipt.get("basis") != expected_basis):
+                or receipt["checkpoint"]["path"] != args["checkpoint"] or receipt.get("basis") != expected_basis
+                or any(receipt.get(key) != value for key, value in orin_fields.items())):
             raise ValueError("Orin worker inputs do not match the admitted server and profile")
         demo_options["orin_emu"] = profile
         if goal_orin:
@@ -359,6 +380,8 @@ def run_worker(spec):
     mc_profile = assumptions.MC_BATTERY_CASE_PROFILES.get(case['id']) if wire_v2 else None
     mc_battery = mc_profile is not None
     retask_event = case["id"] == assumptions.RETASK_EVENT_CASE
+    if args.get("decision_host_prefetch") and (not retask_event or not wire_v2 or args.get("plan_only")):
+        raise ValueError("--decision-host-prefetch requires live evidence-follow-event-v2 wire-v2 SITL")
     retask_variant = args.get("retask_variant")
     if retask_variant is not None and not retask_event:
         raise ValueError("--retask-variant requires evidence-follow-event-v2")
@@ -389,6 +412,8 @@ def run_worker(spec):
               "--decision-tool-budget", str(case["tool_budget"]), "--generate-live-evidence"]
     if goal_orin:
         common += ["--goal-mode", "--goal-scenario", orin.UNBOUND_GOAL_CASES[case["id"]]]
+        if args.get("goal_decider"):
+            common += ["--goal-decider", args["goal_decider"]]
     if retask_variant is not None:
         common += ["--retask-variant", retask_variant]
     if wire_v2 and (case['id'] not in WIRE_V2_CASES or not args.get('mission_first')
@@ -403,17 +428,28 @@ def run_worker(spec):
         if case['id'] not in MC_RETURN_57_CASES or not wire_v2 or args.get("cuda_device") is not None:
             raise ValueError("FL17 CPU decision budget requires a scoped 57% return CPU wire-v2 case")
         common += ["--fl17-cpu-decision"]
+    if args.get("decision_compact_output"):
+        common += ["--decision-compact-output"]
     if args.get("decision_constrained_json"):
         common += ["--decision-constrained-json"]
     if args.get("goal_mode") and not goal_orin:
         common += ["--goal-mode"]
     if args.get("retask_cpu_decision"):
         if (case["id"] != assumptions.RETASK_EVENT_CASE or not wire_v2 or args.get("cuda_device") is not None
-                or args.get("fl17_cpu_decision")):
+                or args.get("fl17_cpu_decision") or args.get("retask_deferred_gpu")):
             raise ValueError("retask CPU decision budget requires the CPU evidence-follow-event-v2 wire-v2 case")
         common += ["--retask-cpu-decision"]
         if args.get("retask_deferred"):
             common += ["--retask-deferred"]
+    elif args.get("retask_deferred"):
+        raise ValueError("--retask-deferred requires --retask-cpu-decision")
+    if args.get("retask_deferred_gpu"):
+        cuda = args.get("cuda_device")
+        if (case["id"] != assumptions.RETASK_EVENT_CASE or not wire_v2
+                or type(cuda) is not int or cuda < 0
+                or args.get("retask_cpu_decision") or args.get("retask_deferred") or args.get("fl17_cpu_decision")):
+            raise ValueError("retask deferred GPU mode requires the GPU evidence-follow-event-v2 wire-v2 case")
+        common += ["--retask-deferred-gpu"]
     if case.get("assumed_bounds") and not case["assumed"]:
         raise ValueError("custom ASSUMED_SIM bounds require an assumed SITL case")
     if case["assumed"]:
@@ -457,7 +493,7 @@ def run_worker(spec):
     if demo_options:
         memory = orin.verify_gpu_memory(receipt["memory_checks"][0]["pid"])
         write_json(output / "orin-emu-after-planner.json", {
-            "stage": "after_planner", **memory,
+            "stage": "after_planner", **memory, **orin_fields,
             **({"orin_emu_basis": orin.UNBOUND_GOAL_BASIS} if goal_orin else {}),
         })
         if not memory["passed"]:
@@ -482,6 +518,8 @@ def run_worker(spec):
     bounds = output / "iowa.site-bounds.json"
     x1_site_evidence.write_bounds(bounds, preflight, read_json(Path(args["site_inventory"])))
     common += ["--live-evidence-bounds", str(bounds)]
+    if args.get("decision_host_prefetch"):
+        common += ["--decision-host-prefetch"]
     return demo.main([*common, "--decision-audit", str(output / "decisions.jsonl"),
                       "--output", str(output / "flight")], shared_post=post, **demo_options)
 
@@ -546,7 +584,8 @@ def check_flight(case, result, trace, *, cadence_race_non_model=False):
         if row.get("kind") != "turn_result" or not isinstance(row.get("model_output"), str):
             continue
         try:
-            payload = json.loads(row["model_output"])
+            payload = (row.get("expanded_decision") if row.get("output_format") == "compact"
+                       else json.loads(row["model_output"]))
         except ValueError:
             continue
         if isinstance(payload, dict) and isinstance(payload.get("action"), str):
@@ -694,6 +733,11 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
     start = time.monotonic()
     budget = min(args.case_budget_s, case.budget_s) if args.case_budget_s is not None else case.budget_s
     deadline = start + budget
+    case_device = getattr(args, "decision_device", None) or (
+        "gpu" if getattr(args, "retask_deferred_gpu", False) or getattr(args, "cuda_device", None) is not None
+        else "cpu"
+    )
+    orin_fields = orin_receipt_fields(root) if case_device == orin.DEVICE else {}
     attempts, all_failures = [], []
     result, checks, scores, metrics = {}, {}, {}, {}
     status = "budget_exceeded"
@@ -709,7 +753,8 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
         spec_path = attempt / "worker.json"
         write_json(spec_path, {"attempt_dir": str(attempt), "case": asdict(case), "slot": slot,
                                "args": {key: str(value) if isinstance(value, Path) else value
-                                        for key, value in vars(args).items()}})
+                                        for key, value in vars(args).items()
+                                        if key != "decision_host_prefetch" or value}})
         argv = command_factory(spec_path)
         timed_out = False
         with (attempt / "runner.log").open("wb") as log:
@@ -828,7 +873,23 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
             wire_report.update(basis='ASSUMED_SIM', retask_chain=chain,
                                positive_evidence='confirmed' if rc == 0 and all(checks.values()) else 'HOLD',
                                failed_checks=sorted(key for key, value in checks.items() if not value))
+        decision_device = case_device
+        turn_latencies = [
+            row["latency_ms"] for row in trace
+            if isinstance(row, dict) and row.get("kind") == "turn_result"
+            and type(row.get("latency_ms")) in (int, float)
+            and math.isfinite(row["latency_ms"]) and row["latency_ms"] >= 0
+        ]
+        model_latency_ms = {
+            "turns": turn_latencies,
+            "count": len(turn_latencies),
+            "total_ms": round(sum(turn_latencies), 3) if turn_latencies else None,
+            "max_ms": round(max(turn_latencies), 3) if turn_latencies else None,
+        }
         if wire_report is not None:
+            wire_report["decision_device"] = decision_device
+            wire_report["model_latency_ms"] = model_latency_ms
+            wire_report.update(orin_fields)
             write_json(attempt / 'wire-v2-report.json', wire_report)
         if timed_out:
             status = "budget_exceeded"
@@ -844,8 +905,9 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
             status = "pass" if rc == 0 and all(checks.values()) else "fail"
         attempts.append({"attempt": index, "slot": slot, "pid": proc.pid, "argv": argv, "exit_status": rc,
                          "timed_out": timed_out, "audit_errors": trace_errors, "metrics": metrics,
+                         "decision_device": decision_device, "model_latency_ms": model_latency_ms,
                          "runner_result": next((str(p) for p in paths if p.exists()), None),
-                         "worker_error": artifacts.get("worker-error.json")})
+                         "worker_error": artifacts.get("worker-error.json"), **orin_fields})
         if wire_report is not None:
             attempts[-1]['wire_v2'] = wire_report
         if event_errors:
@@ -863,8 +925,10 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
                 break
             time.sleep(args.retry_interval_s)
     record = {"case": asdict(case), "status": status, "hard_budget_s": budget,
-              "elapsed_s": round(time.monotonic() - start, 3), "attempts": attempts, "checks": checks,
-              "observed": scores, "metrics": metrics, "failure_rows": len(all_failures), "flight_result": result}
+              "elapsed_s": round(time.monotonic() - start, 3), "decision_device": case_device,
+              "attempts": attempts, "checks": checks,
+              "observed": scores, "metrics": metrics, "failure_rows": len(all_failures), "flight_result": result,
+              **orin_fields}
     write_json(path / "result.json", record)
     return record, all_failures
 
@@ -873,10 +937,33 @@ def summarize(root, records, failures, error=None, *, orin_emu_basis=None):
     from scripts.x1_closed_loop_harvest import merge_metrics
 
     metrics = merge_metrics([attempt["metrics"] for row in records for attempt in row["attempts"]])
+    devices = sorted({
+        device for row in records
+        for device in (row.get("decision_device"), *(attempt.get("decision_device") for attempt in row["attempts"]))
+        if device in ("cpu", "gpu")
+    })
+    turn_latencies = [
+        value for row in records for attempt in row["attempts"]
+        for value in (attempt.get("model_latency_ms") or {}).get("turns", ())
+    ]
     summary = {"cases": records, "counts": dict(Counter(r["status"] for r in records)),
                "metrics": metrics, "failure_rows": len(failures), "error": error}
+    orin_fields = orin_receipt_fields(root)
     if orin_emu_basis is not None:
-        summary.update(decision_device=orin.DEVICE, orin_emu_basis=orin_emu_basis)
+        summary["orin_emu_basis"] = orin_emu_basis
+    if orin_emu_basis is not None or orin_fields:
+        summary.update(decision_device=orin.DEVICE, **orin_fields)
+    elif len(devices) == 1:
+        summary["decision_device"] = devices[0]
+    elif devices:
+        summary["decision_device"] = "mixed"
+    if turn_latencies:
+        summary["model_latency_ms"] = {
+            "count": len(turn_latencies),
+            "total_ms": round(sum(turn_latencies), 3),
+            "max_ms": round(max(turn_latencies), 3),
+            "turns": turn_latencies,
+        }
     policy_reports = [{"case_id": row["case"]["id"], "attempt": attempt["attempt"],
                        **attempt["metrics"]["policy_audit"],
                        "observed_effects": attempt.get("policy_observed_effects")}
@@ -896,6 +983,8 @@ def summarize(root, records, failures, error=None, *, orin_emu_basis=None):
     markdown = ["# X1 闭环预验收", ""]
     if orin_emu_basis is not None:
         markdown.extend([f"`orin_emu_basis: {orin_emu_basis}`", ""])
+    if orin_fields:
+        markdown.extend([*(f"`{key}: {value}`" for key, value in orin_fields.items()), ""])
     if error:
         markdown.extend([f"执行错误 `{error}`", ""])
     markdown += ["| 用例 | 状态 | 耗时 (s) | 上限 (s) | 未通过的检查 | 失败轮 |",
@@ -944,10 +1033,11 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list-cases", action="store_true", help="print the case matrix without starting processes")
     parser.add_argument("--case", action="append", default=[], help="select a named case (repeatable)")
+    parser.add_argument("--goal-mode", action="store_true", help="use the goal-SITL observation layer")
+    parser.add_argument("--goal-decider", choices=("scripted", "compact"),
+                        help="orin goal cases: scripted deciders, or one compact Altair wait/degrade turn per goal decision")
     parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
                         help="select an opt-in fault schedule (01–08) for evidence-follow-event-v2")
-    parser.add_argument("--goal-mode", action="store_true",
-                        help="run the demo with the GoalHost observation layer (goal_summary in the collection log)")
     parser.add_argument("--mission-first", action="store_true",
                         help="use the mission-first SITL template on corridor-dogleg only")
     parser.add_argument("--checkpoint", type=lambda path: Path(path).resolve())
@@ -973,16 +1063,25 @@ def parse_args(argv=None):
                         help="opt in to the bounded long-57 ASSUMED_SIM CPU decision budget")
     parser.add_argument("--retask-cpu-decision", action="store_true",
                         help="opt in to the bounded evidence-follow-event-v2 ASSUMED_SIM CPU decision budget")
+    parser.add_argument("--decision-compact-output", action="store_true", default=argparse.SUPPRESS,
+                        help="Use the compact X1 model output profile (SITL).")
     parser.add_argument("--decision-constrained-json", action="store_true",
                         help="SITL decode option: constrain each model turn with a llama.cpp JSON schema (default off)")
     parser.add_argument("--retask-deferred", action="store_true",
                         help="SITL-only: open the retask ticket at the start of the last FW leg (needs --retask-cpu-decision)")
+    parser.add_argument("--retask-deferred-gpu", action="store_true",
+                        help="SITL-only: open the retask ticket at the start of the last FW leg with GPU model decision "
+                             "(needs --cuda-device, --wire-v2, and evidence-follow-event-v2)")
     parser.add_argument("--decision-device", choices=(orin.DEVICE,),
                         help="SITL-only Orin GPU memory and model timing emulation")
     parser.add_argument("--orin-profile", type=lambda path: Path(path).resolve(),
                         help="replace the default Orin throughput profile with a calibrated JSON file")
+    parser.add_argument("--prefill-charge", choices=orin.PREFILL_CHARGES,
+                        help="Orin-only override: computed prompt tokens (default profile) or full prompt")
     parser.add_argument("--output", type=lambda path: Path(path).resolve())
     parser.add_argument("--plan-only", action="store_true", help="run the real planner and plan-only validation")
+    parser.add_argument("--decision-host-prefetch", action="store_true",
+                        help="SITL-only: fetch both scoped retask readings before the model turn")
     parser.add_argument('--wire-v2', action='store_true',
                         help='use SITL v2 for an eligible MC case or corridor-dogleg')
     parser.add_argument('--decision-wire-v2', action='store_true', help='opt in to SITL recovery wire')
@@ -1017,6 +1116,11 @@ def parse_args(argv=None):
                                     include_opt_in=args.list_cases)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.decision_host_prefetch and (
+        not args.wire_v2 or args.goal_mode or args.plan_only or len(selected) != 1
+        or selected[0].id != assumptions.RETASK_EVENT_CASE
+    ):
+        parser.error("--decision-host-prefetch requires live --wire-v2 --case evidence-follow-event-v2")
     if args.retask_variant is not None:
         if len(selected) != 1 or selected[0].id != assumptions.RETASK_EVENT_CASE:
             parser.error("--retask-variant requires only --case evidence-follow-event-v2")
@@ -1034,20 +1138,30 @@ def parse_args(argv=None):
         parser.error("--retask-cpu-decision requires --wire-v2, CPU and only the evidence-follow-event-v2 case")
     if args.retask_deferred and not args.retask_cpu_decision:
         parser.error("--retask-deferred requires --retask-cpu-decision")
+    if args.retask_deferred_gpu and (
+        not args.wire_v2 or not args.decision_wire_v2 or args.cuda_device is None
+        or args.retask_cpu_decision or args.retask_deferred or args.fl17_cpu_decision
+        or len(selected) != 1 or selected[0].id != assumptions.RETASK_EVENT_CASE
+    ):
+        parser.error("--retask-deferred-gpu requires --wire-v2, --decision-wire-v2, --cuda-device and only the "
+                     "evidence-follow-event-v2 case (mutually exclusive with --retask-cpu-decision and --retask-deferred)")
     if args.decision_device == orin.DEVICE:
         if getattr(args, "orin_emu_basis", None) != orin.UNBOUND_GOAL_BASIS and (
-                not (args.goal_mode and all(case.assumed for case in selected)) or args.cuda_device is None
+                not (args.goal_mode and all(case.assumed for case in selected)) and not args.retask_deferred_gpu
+                or args.cuda_device is None
                 or args.retask_cpu_decision or args.retask_deferred or args.fl17_cpu_decision
                 or (args.plan_only and args.retask_variant is not None)):
-            parser.error("--decision-device orin-emu requires --goal-mode and only ASSUMED_SIM cases, --cuda-device, "
+            parser.error("--decision-device orin-emu requires --retask-deferred-gpu, --cuda-device, "
                          "and a live model (excludes CPU decision and recorded plan modes)")
         args.orin_profile = args.orin_profile or ORIN_PROFILE
         try:
-            orin.Profile.load(args.orin_profile)
+            args.prefill_charge = orin.Profile.load(args.orin_profile, prefill_charge=args.prefill_charge).prefill_charge
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
     elif args.orin_profile is not None:
         parser.error("--orin-profile requires --decision-device orin-emu")
+    elif args.prefill_charge is not None:
+        parser.error("--prefill-charge requires --decision-device orin-emu")
     args.llama_server = args.llama_server or (ORIN_LLAMA if args.orin_profile is not None else LLAMA)
     args.slots = tuple(args.slot or (7, 6, 5))
     if len(set(args.slots)) != len(args.slots):

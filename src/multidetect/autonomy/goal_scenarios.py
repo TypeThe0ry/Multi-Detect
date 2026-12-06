@@ -14,6 +14,9 @@ from multidetect.autonomy.goal_session import (
 
 WAIT_S = 15.0
 SCENARIOS = ("weather", "occlusion", "nofly")
+# blocker_detail for a no-fly zone that covers the task target (exact wording to be confirmed with the FL18 line)
+NO_FLY_TARGET_INSIDE = "目标位于禁飞区内"
+NO_FLY_OBSERVED = "no_fly_observed"
 
 
 def weather(obs: GoalObservation, session: GoalSession) -> GoalDecision:
@@ -38,6 +41,11 @@ def nofly(obs: GoalObservation, session: GoalSession) -> GoalDecision:
 
 DECIDERS = {"weather": weather, "occlusion": occlusion, "nofly": nofly}
 CONFIGS = {"weather": {"max_waits": 2, "max_wait_s": 30.0}, "occlusion": {}, "nofly": {}}
+# Model-driven goal turns (compact wait/degrade replies): the session budgets are what bound the model.
+# nofly has no wait/degrade budget, so any reply is overridden into a RETURN by the session.
+COMPACT_CONFIGS = {"weather": {"max_waits": 2, "max_wait_s": 30.0},
+                   "occlusion": {"max_waits": 1, "max_degrades": 1, "max_wait_s": 30.0},
+                   "nofly": {"max_waits": 0, "max_degrades": 0, "max_wait_s": 30.0}}
 BLOCKERS = {"weather": Blocker.WEATHER, "occlusion": Blocker.OCCLUDED, "nofly": Blocker.NO_FLY}
 
 

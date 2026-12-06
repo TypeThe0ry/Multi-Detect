@@ -66,23 +66,42 @@ def test_vehicle_and_generic_package_loader_refuse_assumed_package():
 
 def test_production_import_and_cli_opt_in_are_confined_to_the_scenario_runner():
     # Scan project-owned Python entry points, including the vehicle code under src.
-    references = {"generate_x1_assumed_sim_bounds": set(), "allow_assumed_sim": set(), "--assumed-sim-bounds": set()}
+    expected = {
+        "generate_x1_assumed_sim_bounds": {
+            "scripts/run_x1_autonomy_demo.py", "scripts/run_x1_closed_loop_suite.py",
+            "scripts/x1_propulsion_lowpad.py", "scripts/x1_phase_cell_scope.py",
+        },
+        "allow_assumed_sim": {"scripts/run_x1_autonomy_demo.py"},
+        "--assumed-sim-bounds": {"scripts/run_x1_autonomy_demo.py"},
+        "--enable-sitl-phase-cell": {"scripts/x1_phase_cell_collect.py"},
+        "x1_phase_cell_scenario": {"scripts/x1_phase_cell_collect.py", "scripts/x1_phase_cell_audit.py",
+                                   "scripts/x1_phase_cell_plans.py"},
+        "x1_phase_cell_collect": {"scripts/x1_phase_cell_audit.py", "scripts/x1_phase_cell_plans.py"},
+        "mc-return-longphase-full": {"scripts/x1_phase_cell_scope.py"},
+        "x1-mc-return-longphase-full-v1": {"scripts/x1_phase_cell_scope.py"},
+    }
+    references = {name: set() for name in expected}
+    modules = ("generate_x1_assumed_sim_bounds", "x1_phase_cell_scenario", "x1_phase_cell_collect")
     for directory in ("scripts", "src", "deploy"):
         for path in (demo.ROOT / directory).rglob("*.py"):
             source = path.read_text(encoding="utf-8")
             if not any(word in source for word in references):
                 continue
+            relative = path.relative_to(demo.ROOT).as_posix()
             for node in ast.walk(ast.parse(source)):
-                if isinstance(node, (ast.Import, ast.ImportFrom)) and (
-                    any(alias.name.endswith("generate_x1_assumed_sim_bounds") for alias in node.names)
-                    or (getattr(node, "module", None) or "").endswith("generate_x1_assumed_sim_bounds")
-                ):
-                    references["generate_x1_assumed_sim_bounds"].add(path)
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    for module in modules:
+                        if (any(alias.name.endswith(module) for alias in node.names)
+                                or (getattr(node, "module", None) or "").endswith(module)):
+                            references[module].add(relative)
                 if isinstance(node, ast.keyword) and node.arg == "allow_assumed_sim":
-                    references["allow_assumed_sim"].add(path)
-                if isinstance(node, ast.Constant) and node.value == "--assumed-sim-bounds":
-                    references["--assumed-sim-bounds"].add(path)
-    assert all(paths == {demo.ROOT / "scripts/run_x1_autonomy_demo.py"} for paths in references.values())
+                    references[node.arg].add(relative)
+                if isinstance(node, ast.Constant) and node.value in (
+                    "--assumed-sim-bounds", "--enable-sitl-phase-cell", "mc-return-longphase-full",
+                    "x1-mc-return-longphase-full-v1",
+                ):
+                    references[node.value].add(relative)
+    assert references == expected
 
 
 @pytest.fixture

@@ -29,6 +29,7 @@ def test_suite_to_real_goal_demo_and_turn_audit(fault, scenario, timeout, tmp_pa
     suite.write_json(root / 'orin-emu.json', {
         'admission': 'passed', 'basis': orin.UNBOUND_GOAL_BASIS, 'profile': {'sha256': profile.sha256},
         'memory_checks': [{'pid': 42}], 'checkpoint': {'path': str(args.checkpoint)},
+        **suite.orin_run_fields(profile, retask_deferred_gpu=False),
     })
     spec = {'case': asdict(selected[0]), 'slot': 6, 'attempt_dir': str(attempt), 'args': {
         key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}}
@@ -100,7 +101,7 @@ def test_suite_to_real_goal_demo_and_turn_audit(fault, scenario, timeout, tmp_pa
     assert (rows[-1]['backend_error'] is not None) is timeout
     if not timeout:
         assert rows[-1]['n_prompt_tokens'] == 4 and rows[-1]['n_decode_tokens'] == 2
-        assert rows[-1]['prefill_ms'] == pytest.approx(100) and rows[-1]['decode_ms'] == pytest.approx(90.375)
+        assert rows[-1]['prefill_ms'] == pytest.approx(4 / 120 * 1000) and rows[-1]['decode_ms'] == pytest.approx(90.375)
 
 
 @pytest.mark.parametrize('case', ['ramped-wind', 'long-range-wind', 'corridor-dogleg', suite.assumptions.RETASK_EVENT_CASE])
