@@ -27,6 +27,25 @@ PRESTREAM_S = 1.0  # PX4's OFFBOARD entry requirement, also used by the collecto
 MAV_CMD_DO_SET_MODE = 176
 STAGING_DATUM_BOUND_M = 1.0  # Max horizontal translation norm and absolute vertical translation.
 STAGING_POSITION_SKEW_MS = 50  # One stream period, as in the plan tracking replay.
+# Existing per-stream freshness bounds (unchanged): 500 ms for fast pose/battery streams,
+# 3000 ms for HOME_POSITION, and 1500 ms (CollectorScenario._fresh_sample default) for
+# HEARTBEAT / EXTENDED_SYS_STATE.
+CONTROL_STREAM_BOUNDS_MS = (
+    ('LOCAL_POSITION_NED', MAX_AGE_US / 1000),
+    ('GLOBAL_POSITION_INT', MAX_AGE_US / 1000),
+    ('HOME_POSITION', 3000),
+    ('HEARTBEAT', 1500),
+    ('EXTENDED_SYS_STATE', 1500),
+    ('BATTERY_STATUS', MAX_AGE_US / 1000),
+)
+# Observed staging inter-arrival periods at ~0.81x SITL RTF (land-h83-hover archive):
+# LOCAL_POSITION_NED / GLOBAL_POSITION_INT ~23 ms median (40.6 Hz), BATTERY_STATUS /
+# EXTENDED_SYS_STATE ~117 ms median (8.1 Hz), HEARTBEAT ~1189 ms median / 1614 ms max
+# (0.82 Hz; 114 ms overrun past the 1500 ms bound), HOME_POSITION ~2417 ms median /
+# 2725 ms max (0.41 Hz vs 3000 ms bound). A 3.0 s consecutive stale budget (matching
+# ACK_TIMEOUT_S) rides through transient RTF dips or 1-2 missed slow-stream packets
+# during staging while still failing closed promptly on a real telemetry stall.
+STAGING_STALE_BUDGET_S = 3.0
 
 
 class PhaseAbort(RuntimeError):
@@ -166,6 +185,10 @@ class PhaseCellScenario(CollectorScenario):
         self.dispatch_origin_ms = None
         self.crossing = False
         self._closed = False
+        self._last_stream_ages_ms = None
+        self._last_stream_ages_ns = None
+        self._last_stale_info = None
+        self._staging_stale_since = None
 
     def bind(self, docker, container, world, reader, connection, record, episode_id, *, clock):
         self.reader, self.clock, self.record = reader, clock, record
@@ -186,10 +209,91 @@ class PhaseCellScenario(CollectorScenario):
     def mark(self, kind, **fields):
         self.record(dict(message_type=kind, receive_monotonic_ns=time.monotonic_ns(), **fields))
 
-    def abort(self, reason):
+    def _stream_ages_ms(self, state, now_ns, samples=None):
+        received_map = getattr(state, 'received_monotonic_ns', None) or {}
+        ages = {}
+        for name, _ in CONTROL_STREAM_BOUNDS_MS:
+            received = received_map.get(name)
+            if received is None and samples is not None:
+                sample = samples.get(name)
+                if isinstance(sample, dict):
+                    received = sample.get('receive_monotonic_ns')
+            ages[name] = round((now_ns - received) / 1e6, 3) if type(received) is int else None
+        return ages
+
+    def _current_stream_ages_ms(self, now_ns=None, state=None):
+        if state is not None and now_ns is not None:
+            if (getattr(self, '_last_stream_ages_ns', None) == now_ns
+                    and getattr(self, '_last_stream_ages_ms', None) is not None):
+                return dict(self._last_stream_ages_ms)
+            return self._stream_ages_ms(state, now_ns)
+        cached = getattr(self, '_last_stream_ages_ms', None)
+        if cached is not None and (now_ns is None or getattr(self, '_last_stream_ages_ns', None) == now_ns):
+            return dict(cached)
+        reader = getattr(self, 'reader', None)
+        if reader is not None:
+            try:
+                live_state = reader.latest_control_state()
+                return self._stream_ages_ms(live_state, time.monotonic_ns() if now_ns is None else now_ns)
+            except Exception:
+                pass
+        return {name: None for name, _ in CONTROL_STREAM_BOUNDS_MS}
+
+    def _stale_details(self, stale_streams, stream_ages):
+        primary = stale_streams[0]
+        bounds = dict(CONTROL_STREAM_BOUNDS_MS)
+        return dict(
+            stale_stream=primary,
+            stale_streams=list(stale_streams),
+            stale_age_ms=stream_ages[primary],
+            stale_bound_ms=bounds[primary],
+            stream_ages_ms=dict(stream_ages),
+            stream_bounds_ms=bounds,
+        )
+
+    def _handle_staging_stale(self, *, phase, deadline):
+        stale = dict(self._last_stale_info)
+        now_s = time.monotonic()
+        since = getattr(self, '_staging_stale_since', None)
+        if since is None:
+            since = now_s
+            self._staging_stale_since = since
+        duration_s = round(max(0.0, now_s - since), 6)
+        details = dict(
+            **stale,
+            phase=phase,
+            stale_duration_s=duration_s,
+            stale_budget_s=STAGING_STALE_BUDGET_S,
+        )
+        self.mark('phase_cell_stage_stale', **details)
+        if duration_s >= STAGING_STALE_BUDGET_S or now_s >= deadline:
+            self.abort(
+                f"stale_control_frame:{stale['stale_stream']}",
+                **details,
+                staging_deadline_reached=now_s >= deadline,
+            )
+        return details
+
+    def _abort_if_stale_at_deadline(self, *, phase):
+        since = getattr(self, '_staging_stale_since', None)
+        stale_info = getattr(self, '_last_stale_info', None)
+        if since is not None and stale_info:
+            stale = dict(stale_info)
+            self.abort(
+                f"stale_control_frame:{stale['stale_stream']}",
+                **stale,
+                phase=phase,
+                stale_duration_s=round(max(0.0, time.monotonic() - since), 6),
+                stale_budget_s=STAGING_STALE_BUDGET_S,
+                staging_deadline_reached=True,
+            )
+
+    def abort(self, reason, **fields):
         self.abort_reason = reason
         self.route_gate.claim('phase_cell_abort')
-        self.mark('phase_cell_abort', reason=reason, dispatched=self.dispatched)
+        if 'stream_ages_ms' not in fields:
+            fields['stream_ages_ms'] = self._current_stream_ages_ms()
+        self.mark('phase_cell_abort', reason=reason, dispatched=self.dispatched, **fields)
         raise PhaseAbort(reason)
 
     def prepare(self):
@@ -259,25 +363,27 @@ class PhaseCellScenario(CollectorScenario):
             time.sleep(min(STREAM_PERIOD_S, remaining))
 
     def send_native(self, *args):
-        # This sits directly at the one native transport write.
+        # This sits directly at the one native transport write: strictly single-shot fail-closed.
         frame, state, now, point, _ = self.read_frame(require_floor=True)
+        stream_ages = self._current_stream_ages_ms(now, state)
         if self.route_gate.owner != 'native' or self.dispatched or self.dispatch_frame_ns is None:
-            self.abort('route_ownership_unavailable')
+            self.abort('route_ownership_unavailable', stream_ages_ms=stream_ages)
         if not 0 <= now - self.dispatch_frame_ns <= MAX_AGE_US * 1000:
-            self.abort('entry_proof_stale_at_dispatch')
+            self.abort('entry_proof_stale_at_dispatch', stream_ages_ms=stream_ages)
         snapshot = self.provider.parameters
         generation = 0 if self.full_pack else 1
         if frame.mode != AUTO_LOITER or snapshot is None or snapshot.generation != generation:
-            self.abort('entry_mode_or_fault_generation_changed')
+            self.abort('entry_mode_or_fault_generation_changed', stream_ages_ms=stream_ages)
         reason = stage_rejection(frame, self.stage, self.cell, self.plan['target'],
                                  floor=self.scope.get('fault_floor_pct'), pad_radius=self.scope['pad']['radius_m'])
         if reason:
-            self.abort(reason)
+            self.abort(reason, stream_ages_ms=stream_ages)
         if self.full_pack:
             evidence, reason = self.provider.evidence(state, now, point)
             if evidence is None:
-                self.mark('phase_cell_precommand_reserve', frame_id=str(now), allowed=False, reason=reason)
-                self.abort(reason or 'reserve_inputs_unverified')
+                self.mark('phase_cell_precommand_reserve', frame_id=str(now), allowed=False, reason=reason,
+                          stream_ages_ms=stream_ages)
+                self.abort(reason or 'reserve_inputs_unverified', stream_ages_ms=stream_ages)
             stamp, path, truth, raw, battery, reading = evidence
             frame = replace(frame, speed_upper_mps=path.ground_speed_upper_mps)
             reason = stage_rejection(frame, self.stage, self.cell, self.plan['target'],
@@ -299,13 +405,15 @@ class PhaseCellScenario(CollectorScenario):
             self.mark('phase_cell_precommand_reserve', frame_id=stamp.frame_id, frame=asdict(frame),
                       frame_hrt_us=stamp.hrt_us, parameter_sha256=stamp.parameter_sha256, generation=stamp.fault_generation,
                       battery=asdict(raw), battery_wh=battery.b, counter=asdict(reading), elapsed_s=elapsed_s,
-                      allowed=reason is None, reason=reason)
+                      allowed=reason is None, reason=reason, stream_ages_ms=stream_ages)
             if reason:
-                self.abort(reason)
+                self.abort(reason, stream_ages_ms=stream_ages)
         self.dispatched = True
+        self.mark('phase_cell_native_write', frame_id=str(now), stream_ages_ms=stream_ages,
+                  stream_bounds_ms=dict(CONTROL_STREAM_BOUNDS_MS))
         self.connection.mav.command_long_send(*args)
 
-    def read_frame(self, *, require_floor=False, allow_ground=False):
+    def _read_control_frame(self, *, require_floor=False, allow_ground=False, abort_on_stale=True):
         self.check()
         self.reader.raise_if_failed()
         state, now = self.reader.latest_control_state(), time.monotonic_ns()
@@ -316,12 +424,30 @@ class PhaseCellScenario(CollectorScenario):
         hb = self._fresh_sample('HEARTBEAT', **args)
         ext = self._fresh_sample('EXTENDED_SYS_STATE', **args)
         wire = self._fresh_sample('BATTERY_STATUS', MAX_AGE_US / 1000, **args)
-        if not all((local, global_row, home, hb, ext, wire)):
-            self.abort('stale_control_frame')
+        samples = {
+            'LOCAL_POSITION_NED': local,
+            'GLOBAL_POSITION_INT': global_row,
+            'HOME_POSITION': home,
+            'HEARTBEAT': hb,
+            'EXTENDED_SYS_STATE': ext,
+            'BATTERY_STATUS': wire,
+        }
+        stream_ages = self._stream_ages_ms(state, now, samples)
+        self._last_stream_ages_ms = stream_ages
+        self._last_stream_ages_ns = now
+        stale = [name for name, _ in CONTROL_STREAM_BOUNDS_MS if samples[name] is None]
+        if stale:
+            details = self._stale_details(stale, stream_ages)
+            self._last_stale_info = details
+            if abort_on_stale:
+                self.abort(f"stale_control_frame:{details['stale_stream']}", **details)
+            return None
+        self._staging_stale_since = None
+        self._last_stale_info = None
         if not self.provider._home(home, global_row):
-            self.abort('same_home_datum_unverified')
+            self.abort('same_home_datum_unverified', stream_ages_ms=stream_ages)
         if wire.get('id') != 0 or wire.get('fault_bitmask') != 0:
-            self.abort('battery_veto')
+            self.abort('battery_veto', stream_ages_ms=stream_ages)
         pct = wire.get('battery_remaining')
         floor = self.scope.get('fault_floor_pct')
         minimum = self.scope['initial_battery']['nominal_floor_pct'] if self.full_pack else floor
@@ -329,15 +455,15 @@ class PhaseCellScenario(CollectorScenario):
         settled_disarm = allow_ground and ext.get('landed_state') == 1 and not armed
         if (type(pct) is not int or not minimum <= pct <= 100
                 or (floor is not None and require_floor and pct != floor and not settled_disarm)):
-            self.abort('battery_floor')
+            self.abort('battery_floor', stream_ages_ms=stream_ages)
         control = bool(ext.get('vtol_state') == 3 and ext.get('landed_state') == 2 and armed)
         if not control and not (allow_ground and ext.get('vtol_state') == 3 and ext.get('landed_state') == 1):
-            self.abort('airborne_mc_unconfirmed')
+            self.abort('airborne_mc_unconfirmed', stream_ages_ms=stream_ages)
         point = (*self.site.terrain.local_from_wgs84(global_row['lat'] / 1e7, global_row['lon'] / 1e7),
                  global_row['alt'] / 1000)
         north, east, altitude = point
         if not all(map(finite, point)) or not all(finite(local.get(k)) for k in ('vx', 'vy', 'vz')):
-            self.abort('nonfinite_position_or_velocity')
+            self.abort('nonfinite_position_or_velocity', stream_ages_ms=stream_ages)
         origin_alt = self.provider.home[2]
         a, b = self.direction
         along, cross = north * a + east * b, -north * b + east * a
@@ -366,13 +492,20 @@ class PhaseCellScenario(CollectorScenario):
         beyond = (along < lo - self.stage['radius_tolerance_m'] or along > hi + self.stage['radius_tolerance_m']
                   or (self.crossing and not self.dispatched and (along > limit if speed > 0 else along < limit)))
         if not corridor_ok or not finite(cross) or abs(cross) > self.stage['cross_track_m'] or beyond:
-            self.abort('route_fence')
+            self.abort('route_fence', stream_ages_ms=stream_ages)
         if not fence_ok:
-            self.abort('geofence')
+            self.abort('geofence', stream_ages_ms=stream_ages)
         return frame, state, now, point, (local, global_row)
 
-    def read_staging_frame(self):
-        frame, _, _, point, (local, global_row) = self.read_frame()
+    def read_frame(self, *, require_floor=False, allow_ground=False):
+        return self._read_control_frame(require_floor=require_floor, allow_ground=allow_ground, abort_on_stale=True)
+
+    def _read_staging_frame(self, *, abort_on_stale=True):
+        result = self._read_control_frame(abort_on_stale=abort_on_stale)
+        if result is None:
+            return None, None
+        frame, _, now, point, (local, global_row) = result
+        stream_ages = self._current_stream_ages_ms(now)
         local_ms, global_ms = local.get('time_boot_ms'), global_row.get('time_boot_ms')
         datum = dict(local_boot_ms=local_ms, global_boot_ms=global_ms, offset_bound_m=STAGING_DATUM_BOUND_M,
                      max_position_skew_ms=STAGING_POSITION_SKEW_MS)
@@ -391,11 +524,14 @@ class PhaseCellScenario(CollectorScenario):
                     or abs(datum['height_offset_m']) > STAGING_DATUM_BOUND_M):
                 reason = 'staging_datum_offset_exceeds_bound'
         if reason:
-            self.mark('phase_cell_stage_datum_rejected', reason=reason, **datum)
-            self.abort(reason)
+            self.mark('phase_cell_stage_datum_rejected', reason=reason, stream_ages_ms=stream_ages, **datum)
+            self.abort(reason, stream_ages_ms=stream_ages)
         return frame, datum
 
-    def send_setpoint(self, datum, along, speed):
+    def read_staging_frame(self):
+        return self._read_staging_frame(abort_on_stale=True)
+
+    def send_setpoint(self, datum, along, speed, *, stream_ages_ms=None, stale_hold=False):
         # Always use PX4's local NED controller. For crossing, XY velocity and Z position are active.
         a, b = self.direction
         ignore_velocity = 8 | 16 | 32
@@ -406,32 +542,54 @@ class PhaseCellScenario(CollectorScenario):
         self.route.mav.set_position_target_local_ned_send(
             0, *self.target_peer, 1, mask, *position, a * speed, b * speed, 0, 0, 0, 0, atan2(b, a), 0,
         )
-        self.mark('phase_cell_stage_setpoint', position_ned_m=position, command_speed_mps=speed, **datum)
+        ages = self._current_stream_ages_ms() if stream_ages_ms is None else stream_ages_ms
+        extra = {'stale_hold': True} if stale_hold else {}
+        self.mark('phase_cell_stage_setpoint', position_ned_m=position, command_speed_mps=speed,
+                  stream_ages_ms=ages, **datum, **extra)
 
-    def stage_mode(self, mode, previous, *, hold=None):
+    def stage_mode(self, mode, previous, *, hold=None, datum=None):
         sent = time.monotonic_ns()
         self.route.mav.command_long_send(*self.target_peer, MAV_CMD_DO_SET_MODE, 0, 1, *mode, 0, 0, 0, 0)
         ack = None
         if hold is None:
             ack = self.native.wait_ack(MAV_CMD_DO_SET_MODE, ACK_TIMEOUT_S, after_ns=sent)
-        self.mark('phase_cell_stage_mode_send', requested=list(mode), before=previous, sent_ns=sent)
+        self.mark('phase_cell_stage_mode_send', requested=list(mode), before=previous, sent_ns=sent,
+                  stream_ages_ms=self._current_stream_ages_ms())
         deadline = time.monotonic() + CONFIRM_TIMEOUT_S
         while time.monotonic() < deadline:
             if hold is not None:
-                _, datum = self.read_staging_frame()
+                next_frame, next_datum = self._read_staging_frame(abort_on_stale=False)
+                if next_frame is None:
+                    self._handle_staging_stale(phase='stage_mode_hold', deadline=deadline)
+                    if datum is not None:
+                        self.send_setpoint(datum, *hold, stale_hold=True)
+                    ack = self.native.wait_ack(MAV_CMD_DO_SET_MODE, STREAM_PERIOD_S, after_ns=sent) or ack
+                    ack_value = ack.get('result') if isinstance(ack, dict) else getattr(ack, 'result', None)
+                    if ack_value not in (None, 0):
+                        self.abort('staging_mode_ack_denied')
+                    continue
+                datum = next_datum
                 self.send_setpoint(datum, *hold)
                 ack = self.native.wait_ack(MAV_CMD_DO_SET_MODE, STREAM_PERIOD_S, after_ns=sent) or ack
             ack_value = ack.get('result') if isinstance(ack, dict) else getattr(ack, 'result', None)
-            frame, state, *_ = self.read_frame()
-            hb_stamp = state.received_monotonic_ns['HEARTBEAT']
             if ack_value not in (None, 0):
                 self.abort('staging_mode_ack_denied')
+            result = self._read_control_frame(abort_on_stale=False)
+            if result is None:
+                self._handle_staging_stale(phase='stage_mode_confirm', deadline=deadline)
+                if hold is None:
+                    time.sleep(STREAM_PERIOD_S)
+                continue
+            frame, state, now, *_ = result
+            hb_stamp = state.received_monotonic_ns['HEARTBEAT']
             if ack_value == 0 and hb_stamp > sent and frame.mode == mode:
                 self.mark('phase_cell_stage_mode_confirmed', mode=list(mode), ack_result=0,
-                          heartbeat_ns=hb_stamp, frame=asdict(frame))
+                          heartbeat_ns=hb_stamp, frame=asdict(frame),
+                          stream_ages_ms=self._current_stream_ages_ms(now))
                 return
             if hold is None:
                 time.sleep(STREAM_PERIOD_S)
+        self._abort_if_stale_at_deadline(phase='stage_mode')
         self.abort('staging_mode_unconfirmed')
 
     def start(self):
@@ -442,16 +600,33 @@ class PhaseCellScenario(CollectorScenario):
         stage, target = self.stage, self.plan['target']
         start, trigger, speed = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'command_speed_mps'))
         deadline = time.monotonic() + stage['stage_deadline_s']
-        frame, datum = self.read_staging_frame()
+        self._staging_stale_since = None
+        self._last_stale_info = None
+        while True:
+            frame, datum = self._read_staging_frame(abort_on_stale=False)
+            if frame is not None:
+                break
+            self._handle_staging_stale(phase='prestream_init', deadline=deadline)
+            time.sleep(STREAM_PERIOD_S)
         until = time.monotonic() + PRESTREAM_S
         while time.monotonic() < until:
-            self.send_setpoint(datum, start, 0)
+            self.send_setpoint(datum, start, 0, stale_hold=getattr(self, '_staging_stale_since', None) is not None)
             time.sleep(STREAM_PERIOD_S)
-            frame, datum = self.read_staging_frame()
-        self.stage_mode(OFFBOARD, frame.mode, hold=(start, 0))
+            next_frame, next_datum = self._read_staging_frame(abort_on_stale=False)
+            if next_frame is None:
+                self._handle_staging_stale(phase='prestream', deadline=deadline)
+            else:
+                frame, datum = next_frame, next_datum
+        self.stage_mode(OFFBOARD, frame.mode, hold=(start, 0), datum=datum)
         fault_applied = fault_observed = False
         while time.monotonic() < deadline:
-            frame, datum = self.read_staging_frame()
+            next_frame, next_datum = self._read_staging_frame(abort_on_stale=False)
+            if next_frame is None:
+                self._handle_staging_stale(phase='staging', deadline=deadline)
+                self.send_setpoint(datum, start, speed if self.crossing else 0, stale_hold=True)
+                time.sleep(STREAM_PERIOD_S)
+                continue
+            frame, datum = next_frame, next_datum
             if frame.mode != OFFBOARD:
                 self.abort('offboard_control_lost')
             clock = self.clock()
@@ -487,6 +662,7 @@ class PhaseCellScenario(CollectorScenario):
                 return
             self.send_setpoint(datum, start, speed if self.crossing else 0)
             time.sleep(STREAM_PERIOD_S)
+        self._abort_if_stale_at_deadline(phase='staging')
         self.abort('staging_deadline')
 
     def start_fault(self, origin):
@@ -498,6 +674,7 @@ class PhaseCellScenario(CollectorScenario):
     def dispatch(self, origin):
         floor = self.scope.get('fault_floor_pct')
         frame, state, now, point, _ = self.read_frame(require_floor=True)
+        stream_ages = self._current_stream_ages_ms(now, state)
         reason = stage_rejection(frame, self.stage, self.cell, self.plan['target'],
                                  floor=floor, pad_radius=self.scope['pad']['radius_m'])
         evidence, gap = self.provider.evidence(state, now, point)
@@ -538,18 +715,18 @@ class PhaseCellScenario(CollectorScenario):
         self.mark('phase_cell_decision', frame=asdict(frame), frame_id=str(now), cell_id=self.cell['cell_id'],
                   allowed=reason is None, reason=reason, action=self.cell['action'], origin_boot_ms=origin,
                   elapsed_s=elapsed_s, battery_lower_wh=battery.b[0] if battery else None,
-                  counter_used_wh=reading.used_wh_upper if reading else None)
+                  counter_used_wh=reading.used_wh_upper if reading else None, stream_ages_ms=stream_ages)
         if reason:
-            self.abort(reason)
+            self.abort(reason, stream_ages_ms=stream_ages)
         if self.dispatched or self.route_gate.owner is not None or not self.native.claim():
-            self.abort('route_ownership_unavailable')
+            self.abort('route_ownership_unavailable', stream_ages_ms=stream_ages)
         self.mark('collector_route_superseded', owner=self.route_gate.owner, step_index=0, phase='phase_cell')
         if time.monotonic_ns() - now > MAX_AGE_US * 1000:
-            self.abort('entry_proof_stale_at_dispatch')
+            self.abort('entry_proof_stale_at_dispatch', stream_ages_ms=stream_ages)
         self.dispatch_frame_ns, self.dispatch_origin_ms = now, origin
         receipt = self.native.rtl() if self.cell['action'] == 'return' else self.native.land()
         if receipt.ack_result != 0:
-            self.abort('native_ack_not_accepted')
+            self.abort('native_ack_not_accepted', stream_ages_ms=stream_ages)
 
     def tick(self, *_args, **_kwargs):
         if not self.dispatched:

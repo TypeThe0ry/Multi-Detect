@@ -195,7 +195,8 @@ def _stage_hover_model(monkeypatch, *, height_offset=0.384, horizontal_offset=(-
         driver.dispatch_frame_ns = monotonic_ns()
         driver.send_native(1, 1, 176, 0, 1, 4, 6, 0, 0, 0, 0)
 
-    driver.native = SimpleNamespace(wait_ack=lambda *_args, **_kwargs: {'result': 0})
+    # A blocking ack wait consumes its timeout on the fake clock, like the real transport does.
+    driver.native = SimpleNamespace(wait_ack=lambda _command, timeout=0, **_kwargs: (sleep(timeout), {'result': 0})[1])
     driver.dispatch = at_command  # Keep the real write-time gate; omit unrelated reserve evidence here.
     return driver, rows, native_writes
 
@@ -254,6 +255,210 @@ def test_staging_crossing_uses_signed_velocity_and_corrected_z(monkeypatch, spee
     assert mask & 63 == (1 | 2 | 32)  # Ignore XY position and VZ, not Z or XY velocity.
     assert (z, vx, vy, vz) == pytest.approx((-82.616, speed * 0.8, speed * 0.6, 0))
     assert rows[-1]['command_speed_mps'] == speed
+
+
+def _stage_hover_with_stream_ages(monkeypatch, *, age_ms_at, stage_deadline_s=72):
+    """Wrap _stage_hover_model with per-stream receive timestamps and real bound checks."""
+    driver, rows, sent = _stage_hover_model(monkeypatch)
+    driver.stage['stage_deadline_s'] = stage_deadline_s
+    base_sample = driver._fresh_sample
+    bounds = dict(scenario_api.CONTROL_STREAM_BOUNDS_MS)
+    call_count = {'send_native': 0}
+
+    def state_now():
+        now_ns = scenario_api.time.monotonic_ns()
+        now_s = scenario_api.time.monotonic()
+        received = {}
+        for name in bounds:
+            age_ms = age_ms_at(name, now_s, call_count['send_native'])
+            if age_ms is not None:
+                received[name] = now_ns - int(round(age_ms * 1_000_000))
+        return SimpleNamespace(received_monotonic_ns=received)
+
+    def fresh_sample(name, max_age_ms=1500, *, state=None, now_ns=None):
+        if state is None:
+            state = state_now()
+        if now_ns is None:
+            now_ns = scenario_api.time.monotonic_ns()
+        received = state.received_monotonic_ns.get(name)
+        if received is None or not 0 <= now_ns - received <= max_age_ms * 1_000_000:
+            return None
+        row = base_sample(name)
+        if row is None:
+            return None
+        return {**row, 'receive_monotonic_ns': received}
+
+    driver.reader = SimpleNamespace(raise_if_failed=lambda: None, latest_control_state=state_now)
+    driver._fresh_sample = fresh_sample
+    orig_dispatch = driver.dispatch
+
+    def tracked_dispatch(origin):
+        call_count['send_native'] += 1
+        return orig_dispatch(origin)
+
+    driver.dispatch = tracked_dispatch
+    return driver, rows, sent
+
+
+def test_staging_survives_transient_stale_stream_and_records_ages(monkeypatch):
+    def age_ms_at(name, now_s, _in_native):
+        # Transient 0.25 s HEARTBEAT overrun (1550 ms vs 1500 ms bound) mid-staging.
+        if name == 'HEARTBEAT' and 1.2 <= now_s < 1.45:
+            return 1550.0
+        return {'LOCAL_POSITION_NED': 20.0, 'GLOBAL_POSITION_INT': 22.0, 'HOME_POSITION': 400.0,
+                'HEARTBEAT': 300.0, 'EXTENDED_SYS_STATE': 110.0, 'BATTERY_STATUS': 105.0}[name]
+
+    driver, rows, sent = _stage_hover_with_stream_ages(monkeypatch, age_ms_at=age_ms_at)
+    driver.start()
+    assert len(sent) == 1
+    expected_streams = {name for name, _ in scenario_api.CONTROL_STREAM_BOUNDS_MS}
+    stale_rows = [row for row in rows if row['message_type'] == 'phase_cell_stage_stale']
+    assert len(stale_rows) >= 4
+    assert all(row['stale_stream'] == 'HEARTBEAT' and row['stale_bound_ms'] == 1500
+               and row['stale_age_ms'] == pytest.approx(1550.0, abs=0.1)
+               and row['stale_budget_s'] == scenario_api.STAGING_STALE_BUDGET_S
+               and set(row['stream_ages_ms']) == expected_streams for row in stale_rows)
+    setpoints = [row for row in rows if row['message_type'] == 'phase_cell_stage_setpoint']
+    held = [row for row in setpoints if row.get('stale_hold')]
+    # Setpoints keep streaming while an OFFBOARD-phase read is stale (the confirm phase of the AUTO.LOITER hand-over
+    # needs none), so every held setpoint matches a stale mark but not every stale mark needs a setpoint.
+    assert held and len(held) <= len(stale_rows)
+    assert all(set(row['stream_ages_ms']) == expected_streams for row in setpoints)
+    for kind in ('phase_cell_stage_mode_send', 'phase_cell_stage_mode_confirmed', 'phase_cell_native_write'):
+        marked = [row for row in rows if row['message_type'] == kind]
+        assert marked and all(set(row['stream_ages_ms']) == expected_streams for row in marked)
+    write, = (row for row in rows if row['message_type'] == 'phase_cell_native_write')
+    for name, bound in scenario_api.CONTROL_STREAM_BOUNDS_MS:
+        assert 0 <= write['stream_ages_ms'][name] <= bound
+
+
+@pytest.mark.parametrize(('stream', 'stale_age_ms', 'bound_ms'), [
+    ('HEARTBEAT', 1650.0, 1500),
+    ('BATTERY_STATUS', 550.0, 500.0),
+])
+def test_staging_aborts_when_staleness_exceeds_budget(monkeypatch, stream, stale_age_ms, bound_ms):
+    def age_ms_at(name, now_s, _in_native):
+        if name == stream and now_s >= 1.2:
+            return stale_age_ms
+        return 25.0
+
+    driver, rows, sent = _stage_hover_with_stream_ages(monkeypatch, age_ms_at=age_ms_at)
+    with pytest.raises(PhaseAbort, match=f'^stale_control_frame:{stream}$'):
+        driver.start()
+    assert not sent and not driver.dispatched
+    abort, = (row for row in rows if row['message_type'] == 'phase_cell_abort')
+    assert abort['reason'] == f'stale_control_frame:{stream}'
+    assert abort['stale_stream'] == stream
+    assert abort['stale_age_ms'] == pytest.approx(stale_age_ms, abs=0.1)
+    assert abort['stale_bound_ms'] == bound_ms
+    assert abort['stale_duration_s'] >= scenario_api.STAGING_STALE_BUDGET_S
+    assert abort['stale_budget_s'] == scenario_api.STAGING_STALE_BUDGET_S
+    assert set(abort['stream_ages_ms']) == {name for name, _ in scenario_api.CONTROL_STREAM_BOUNDS_MS}
+    assert any(row['message_type'] == 'phase_cell_stage_stale' for row in rows)
+
+
+def test_staging_aborts_with_stale_stream_at_staging_deadline(monkeypatch):
+    def age_ms_at(name, now_s, _in_native):
+        # Go stale 0.4 s before the 2.0 s staging deadline (below STAGING_STALE_BUDGET_S).
+        if name == 'HOME_POSITION' and now_s >= 1.6:
+            return 3200.0
+        return 25.0
+
+    driver, rows, sent = _stage_hover_with_stream_ages(monkeypatch, age_ms_at=age_ms_at, stage_deadline_s=2.0)
+    # Prevent early convergence so the loop reaches the staging deadline while stale.
+    driver.stage['height_tolerance_m'] = 1e-6
+    with pytest.raises(PhaseAbort, match=r'^stale_control_frame:HOME_POSITION$'):
+        driver.start()
+    assert not sent and not driver.dispatched
+    abort, = (row for row in rows if row['message_type'] == 'phase_cell_abort')
+    assert abort['stale_stream'] == 'HOME_POSITION'
+    assert abort['stale_age_ms'] == pytest.approx(3200.0, abs=0.1)
+    assert abort['stale_bound_ms'] == 3000
+    assert abort['staging_deadline_reached'] is True
+    assert abort['stale_duration_s'] < scenario_api.STAGING_STALE_BUDGET_S
+
+
+@pytest.mark.parametrize(('stream', 'stale_age_ms', 'bound_ms'), [
+    ('BATTERY_STATUS', 501.0, 500.0),
+    ('HEARTBEAT', 1501.0, 1500),
+    ('HOME_POSITION', 3001.0, 3000),
+])
+def test_native_command_frame_remains_strict_single_shot_fail_closed(monkeypatch, stream, stale_age_ms, bound_ms):
+    def age_ms_at(name, _now_s, in_native):
+        if in_native and name == stream:
+            return stale_age_ms
+        return 20.0
+
+    driver, rows, sent = _stage_hover_with_stream_ages(monkeypatch, age_ms_at=age_ms_at)
+    with pytest.raises(PhaseAbort, match=f'^stale_control_frame:{stream}$'):
+        driver.start()
+    assert not sent and not driver.dispatched
+    # No transient retry occurred at the native command write.
+    assert not any(row['message_type'] == 'phase_cell_stage_stale' for row in rows)
+    assert not any(row['message_type'] == 'phase_cell_native_write' for row in rows)
+    abort, = (row for row in rows if row['message_type'] == 'phase_cell_abort')
+    assert abort['stale_stream'] == stream
+    assert abort['stale_age_ms'] == pytest.approx(stale_age_ms, abs=0.1)
+    assert abort['stale_bound_ms'] == bound_ms
+    assert set(abort['stream_ages_ms']) == {name for name, _ in scenario_api.CONTROL_STREAM_BOUNDS_MS}
+
+
+def test_staging_survives_transient_stale_during_loiter_confirmation(monkeypatch):
+    loiter_checks = {'n': 0}
+    base_driver, rows, sent = _stage_hover_with_stream_ages(
+        monkeypatch,
+        age_ms_at=lambda name, _now_s, _in_native: (
+            1560.0 if name == 'HEARTBEAT' and 1 <= loiter_checks['n'] <= 3 else 20.0
+        ),
+    )
+    orig_stage_mode = base_driver.stage_mode
+
+    def wrapped_stage_mode(mode, previous, *, hold=None, datum=None):
+        if mode == scenario_api.AUTO_LOITER:
+            orig_read = base_driver._read_control_frame
+
+            def counted_read(**kw):
+                loiter_checks['n'] += 1
+                return orig_read(**kw)
+
+            monkeypatch.setattr(base_driver, '_read_control_frame', counted_read)
+        return orig_stage_mode(mode, previous, hold=hold, datum=datum)
+
+    monkeypatch.setattr(base_driver, 'stage_mode', wrapped_stage_mode)
+    base_driver.start()
+    assert len(sent) == 1
+    stale_loiter = [row for row in rows if row['message_type'] == 'phase_cell_stage_stale'
+                    and row['phase'] == 'stage_mode_confirm']
+    assert len(stale_loiter) == 3
+    assert all(row['stale_stream'] == 'HEARTBEAT' for row in stale_loiter)
+
+
+def test_dispatch_final_entry_check_remains_strict_single_shot_fail_closed(monkeypatch):
+    driver, rows, sent = _stage_hover_with_stream_ages(
+        monkeypatch,
+        age_ms_at=lambda name, _now_s, _in_native: 510.0 if name == 'LOCAL_POSITION_NED' else 20.0,
+    )
+    driver.route_gate = SimpleNamespace(owner=None, claim=lambda owner: setattr(driver.route_gate, 'owner', owner))
+    driver.dispatch = PhaseCellScenario.dispatch.__get__(driver, PhaseCellScenario)
+    with pytest.raises(PhaseAbort, match=r'^stale_control_frame:LOCAL_POSITION_NED$'):
+        driver.dispatch(10_000)
+    assert not sent and not driver.dispatched
+    assert not any(row['message_type'] == 'phase_cell_stage_stale' for row in rows)
+    abort, = (row for row in rows if row['message_type'] == 'phase_cell_abort')
+    assert abort['stale_stream'] == 'LOCAL_POSITION_NED'
+    assert abort['stale_age_ms'] == pytest.approx(510.0, abs=0.1)
+    assert abort['stale_bound_ms'] == 500.0
+
+
+def test_control_stream_bounds_unchanged():
+    assert dict(scenario_api.CONTROL_STREAM_BOUNDS_MS) == {
+        'LOCAL_POSITION_NED': 500.0,
+        'GLOBAL_POSITION_INT': 500.0,
+        'HOME_POSITION': 3000,
+        'HEARTBEAT': 1500,
+        'EXTENDED_SYS_STATE': 1500,
+        'BATTERY_STATUS': 500.0,
+    }
 
 
 def test_reserves_are_independent_and_shadow_only_debits(tmp_path):
