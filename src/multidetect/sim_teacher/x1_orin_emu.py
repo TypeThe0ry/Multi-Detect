@@ -169,7 +169,8 @@ def pace_plan(usage, timings, profile):
                 or (phase == "decode" and count != evaluated)
                 or (phase == "prefill" and count == 0)):
             raise ValueError(f"invalid llama-server {phase} count or timing")
-        charged = evaluated if phase == "prefill" and profile.prefill_charge == "computed" else count
+        # llama.cpp always evaluates at least one prompt token; a reported 0 is not trusted as a full cache hit.
+        charged = evaluated if phase == "prefill" and profile.prefill_charge == "computed" and evaluated >= 1 else count
         phases[phase] = (count, evaluated, charged, ms / 1000, max(0.0, charged / rate - ms / 1000))
     return phases
 

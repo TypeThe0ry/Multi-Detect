@@ -80,10 +80,11 @@ def test_no_delay_when_upstream_is_slower(profile, charge):
 
 @pytest.mark.parametrize("evaluated", [0, 20])
 def test_computed_zero_or_cache_miss_does_not_infer_a_cache_hit(profile, evaluated):
-    # Deliberately inconsistent cached_tokens detail: the bill uses prompt_n, never this estimate.
+    # A reported prompt_n of 0 is not trusted: llama.cpp always evaluates >= 1 token, so bill the full prompt.
     prefill = orin.pace_plan(USAGE, {**TIMINGS, "prompt_n": evaluated}, profile)["prefill"]
-    assert prefill[:3] == (20, evaluated, evaluated)
-    assert prefill[-1] == pytest.approx(max(0, evaluated / profile.prefill_tokens_per_s - .01))
+    charged = evaluated if evaluated >= 1 else 20
+    assert prefill[:3] == (20, evaluated, charged)
+    assert prefill[-1] == pytest.approx(max(0, charged / profile.prefill_tokens_per_s - .01))
 
 
 @pytest.mark.parametrize("usage,timing", [(None, TIMINGS), (USAGE, None),
