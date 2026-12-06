@@ -231,3 +231,23 @@ def test_goal_margin_stays_none_without_remaining_energy_or_profile(monkeypatch)
     sc._goal_step(SimpleNamespace(remaining_energy_wh=None, remaining_time_s=None))
     obs = [r for r in rows if r["message_type"] == "goal_obs"][-1]
     assert obs["energy_margin_wh"] is None and obs["return_energy_source"] is None
+
+
+def test_goal_summary_reports_decision_latency_and_preemption(monkeypatch):
+    from types import SimpleNamespace
+
+    sc, rows, t, frame = _goal_scenario(monkeypatch)
+    sc.decision.reply_latencies_ms = [650.0, 9000.0]
+    sc.decision.future = SimpleNamespace(done=lambda: False)  # a reply still pending when the fallback fires
+    sc._goal_step(frame)
+    t[0] = 9.0
+    sc._goal_step(frame)
+    sc.native.l = {"landed_state": 1}
+    sc._goal_step(frame)
+    summary = [r for r in rows if r["message_type"] == "goal_summary"][0]
+    d = summary["decision_latency"]
+    assert d["count"] == 2 and d["max_ms"] == 9000.0 and d["replies_slower_than_grace"] == 1
+    assert d["preempted_pending_decision"] is True and d["fallback_preempted_count"] == 1
+    assert d["fallback_grace_s"] == 8.0
+    fb = [r for r in rows if r["message_type"] == "goal_fallback_return"][0]
+    assert fb["decision_pending_at_fallback"] is True

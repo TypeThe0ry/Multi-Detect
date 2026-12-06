@@ -1407,6 +1407,17 @@ class CollectorScenario:
             result["time_margin_s"] = remaining_t - return_t - reserve_t
         return result
 
+    def _goal_decision_latency(self, goal):
+        """Request-to-reply ms of every executor decision, and whether the fallback beat a pending one."""
+        latencies = [float(x) for x in getattr(self.decision, "reply_latencies_ms", ())]
+        ordered = sorted(latencies)
+        return {"count": len(latencies), "ms": latencies, "max_ms": ordered[-1] if ordered else None,
+                "median_ms": ordered[len(ordered) // 2] if ordered else None,
+                "fallback_grace_s": GOAL_RETURN_GRACE_S,
+                "preempted_pending_decision": bool(goal.get("preempted_pending", False)),
+                "fallback_preempted_count": 1 if goal["fallback"] == "sent" and goal.get("preempted_pending") else 0,
+                "replies_slower_than_grace": sum(1 for x in latencies if x > GOAL_RETURN_GRACE_S * 1000)}
+
     def _goal_executor_verdict(self):
         admitted = getattr(self.decision, "last_admission", None)
         if admitted is None:
@@ -1435,9 +1446,12 @@ class CollectorScenario:
             admission = admitted[0]
             verdict = {"status": getattr(admission, "status", None), "action": getattr(admission, "action", None),
                        "reason": getattr(admission, "reason", None)}
+        future = getattr(self.decision, "future", None)
+        goal["preempted_pending"] = bool(future is not None and not future.done())
         goal["fallback"] = "unavailable" if native is None else "sent"
         row = {"message_type": "goal_fallback_return", "grace_s": GOAL_RETURN_GRACE_S,
                "executor_verdict": verdict, "native_available": native is not None,
+               "decision_pending_at_fallback": goal["preempted_pending"],
                "receive_monotonic_ns": time.monotonic_ns()}
         if native is not None:
             try:
@@ -1528,6 +1542,7 @@ class CollectorScenario:
             self.record({"message_type": "goal_summary", "status": goal["port"].finished,
                          "phase": session.phase.value, "decisions": session.decisions,
                          "fallback": goal["fallback"],
+                         "decision_latency": self._goal_decision_latency(goal),
                          "elapsed_s": time.monotonic() - goal["started"], "log": list(session.log),
                          "last_move": decision.move.value, "receive_monotonic_ns": time.monotonic_ns()})
 

@@ -345,6 +345,7 @@ class DecisionTick:
         self.quiet_cadence_rejected_continue = Counter()
         self.last_admission = None
         self.last_recovery = None
+        self.reply_latencies_ms = []  # request-to-reply ms for every admitted reply (read by --goal-mode)
         self.installed_retask = None
 
     def _mark(self, kind, **fields):
@@ -922,6 +923,7 @@ class DecisionTick:
         suppressed = (not self._policy_configured and request.get("trigger") == "cadence" and admission.action == "continue"
                       and admission.status == "rejected" and admission.reason in QUIET_CADENCE_FLIGHT_STATE_REASONS)
         latency_ms = now - request["state"]["t_ms"]
+        self.reply_latencies_ms.append(latency_ms)
         if suppressed:
             self.quiet_cadence_rejected_continue[admission.reason] += 1
         else:
