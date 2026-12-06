@@ -1,4 +1,4 @@
-"""SITL-only goal-layer model turn: one compact wait/degrade reply from Altair per goal decision.
+"""SITL-only goal-layer model turn: one compact reply from Altair per goal decision.
 
 ``make_post_goal`` returns the ``post_goal(obs, session, *, system_prompt, response_schema)``
 callback that ``CollectorScenario.attach_goal(compact_reply=...)`` expects.  The reply is the raw

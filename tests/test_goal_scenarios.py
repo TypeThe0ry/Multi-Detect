@@ -136,11 +136,38 @@ def test_compact_weather_model_waits_then_budget_forces_return(monkeypatch):
     assert seen[0]["response_format"]["json_schema"]["schema"]
 
 
-def test_compact_bad_reply_returns_instead_of_stranding(monkeypatch):
-    sc, rows, t, seen = _compact_scenario(monkeypatch, "occlusion", "target_lost", ['{"a":"fly"}'])
+@pytest.mark.parametrize(("kind", "phase"), [
+    ("continue", GoalPhase.ACTIVE), ("return", GoalPhase.RETURNING),
+])
+def test_compact_bare_reply_reaches_goal_session(monkeypatch, kind, phase):
+    raw = f' {{"a":"{kind}"}} '
+    sc, rows, _, seen = _compact_scenario(monkeypatch, "occlusion", "target_lost", [raw])
+    sc.goal["host"].replan = lambda *_: pytest.fail("bare goal action must not replan")
     sc._goal_step(SimpleNamespace(remaining_energy_wh=None))
-    assert sc.goal["session"].phase is GoalPhase.RETURNING
-    assert any(r.get("compact_rejection") for r in rows)
+    session = sc.goal["session"]
+    assert session.phase is phase
+    assert session.log[-1] == {"move": kind, "reason": "compact goal reply", "forced": False, "phase": phase.value}
+    assert session.waits == session.degrades == 0
+    assert len(seen) == 1
+    assert [row for row in rows if row["message_type"] == "goal_compact_turn"] == [{
+        "message_type": "goal_compact_turn", "output_format": "compact",
+        "model_output": raw, "goal_action": {"kind": kind, "params": {}},
+    }]
+    assert bool(sc.goal["port"].returns) is (phase is GoalPhase.RETURNING)
+
+
+@pytest.mark.parametrize("raw", ['{"a":"retask","p":"menu"}', '{"t":"look"}', '{"a":"fly"}'])
+def test_compact_bad_reply_returns_instead_of_stranding(monkeypatch, raw):
+    sc, rows, _, _ = _compact_scenario(monkeypatch, "occlusion", "target_lost", [raw])
+    sc.goal["host"].replan = lambda *_: pytest.fail("rejected goal reply must not replan")
+    sc._goal_step(SimpleNamespace(remaining_energy_wh=None))
+    session = sc.goal["session"]
+    assert session.phase is GoalPhase.RETURNING
+    assert session.log[-1]["reason"] == "compact goal reply unusable: compact_goal_action_not_allowed"
+    assert [row for row in rows if row["message_type"] == "goal_compact_turn"] == [{
+        "message_type": "goal_compact_turn", "output_format": "compact",
+        "model_output": raw, "compact_rejection": "compact_goal_action_not_allowed",
+    }]
 
 
 def test_compact_nofly_has_no_wait_budget_so_any_reply_becomes_return(monkeypatch):

@@ -1551,7 +1551,7 @@ class CollectorScenario:
         self.record(row)
 
     def _compact_goal_decider(self, compact_reply, config):
-        """Decider that asks the model for one compact wait/degrade reply; a bad or failed reply returns."""
+        """Decider that asks the model for one compact goal reply; a bad or failed reply returns."""
         from multidetect.autonomy.goal_session import GoalDecision, GoalMove
         from multidetect.autonomy.x1_compact_turn import CompactTurnError, compact_json_schema, decode_compact_goal_turn
         from multidetect.autonomy.x1_goal_action import GoalActionLimits, compact_goal_prompt
