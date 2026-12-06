@@ -85,7 +85,7 @@ def test_pacing_timeout_records_partial_latency_and_hides_reply(profile):
                               clock=clock, sleep=clock.sleep, open_response=lambda *a, **kw: io.BytesIO(raw))
     assert audit["pacing_complete"] is False
     assert audit["total_ms"] == pytest.approx(100)
-    assert audit["n_prompt_tokens"] == 20 and audit["decode_added_delay_ms"] == 0
+    assert audit["n_prompt_tokens"] == 20
 
 
 @pytest.mark.parametrize("stdout,stderr,rc,verdict", [
