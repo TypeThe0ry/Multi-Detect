@@ -380,6 +380,8 @@ def run_worker(spec):
     mc_profile = assumptions.MC_BATTERY_CASE_PROFILES.get(case['id']) if wire_v2 else None
     mc_battery = mc_profile is not None
     retask_event = case["id"] == assumptions.RETASK_EVENT_CASE
+    if args.get("decision_host_prefetch") and (not retask_event or not wire_v2 or args.get("plan_only")):
+        raise ValueError("--decision-host-prefetch requires live evidence-follow-event-v2 wire-v2 SITL")
     retask_variant = args.get("retask_variant")
     if retask_variant is not None and not retask_event:
         raise ValueError("--retask-variant requires evidence-follow-event-v2")
@@ -512,6 +514,8 @@ def run_worker(spec):
     bounds = output / "iowa.site-bounds.json"
     x1_site_evidence.write_bounds(bounds, preflight, read_json(Path(args["site_inventory"])))
     common += ["--live-evidence-bounds", str(bounds)]
+    if args.get("decision_host_prefetch"):
+        common += ["--decision-host-prefetch"]
     return demo.main([*common, "--decision-audit", str(output / "decisions.jsonl"),
                       "--output", str(output / "flight")], shared_post=post, **demo_options)
 
@@ -745,7 +749,8 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
         spec_path = attempt / "worker.json"
         write_json(spec_path, {"attempt_dir": str(attempt), "case": asdict(case), "slot": slot,
                                "args": {key: str(value) if isinstance(value, Path) else value
-                                        for key, value in vars(args).items()}})
+                                        for key, value in vars(args).items()
+                                        if key != "decision_host_prefetch" or value}})
         argv = command_factory(spec_path)
         timed_out = False
         with (attempt / "runner.log").open("wb") as log:
@@ -1069,6 +1074,8 @@ def parse_args(argv=None):
                         help="Orin-only override: computed prompt tokens (default profile) or full prompt")
     parser.add_argument("--output", type=lambda path: Path(path).resolve())
     parser.add_argument("--plan-only", action="store_true", help="run the real planner and plan-only validation")
+    parser.add_argument("--decision-host-prefetch", action="store_true",
+                        help="SITL-only: fetch both scoped retask readings before the model turn")
     parser.add_argument('--wire-v2', action='store_true',
                         help='use SITL v2 for an eligible MC case or corridor-dogleg')
     parser.add_argument('--decision-wire-v2', action='store_true', help='opt in to SITL recovery wire')
@@ -1103,6 +1110,11 @@ def parse_args(argv=None):
                                     include_opt_in=args.list_cases)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.decision_host_prefetch and (
+        not args.wire_v2 or args.goal_mode or args.plan_only or len(selected) != 1
+        or selected[0].id != assumptions.RETASK_EVENT_CASE
+    ):
+        parser.error("--decision-host-prefetch requires live --wire-v2 --case evidence-follow-event-v2")
     if args.retask_variant is not None:
         if len(selected) != 1 or selected[0].id != assumptions.RETASK_EVENT_CASE:
             parser.error("--retask-variant requires only --case evidence-follow-event-v2")

@@ -13,6 +13,7 @@ if __name__ == '__main__':
     sys.path[:0] = [str(ROOT), str(ROOT / 'src')]
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
+from multidetect.autonomy.x1_perception_tools import RETASK_PREFETCH_TOOLS, TOOL_SCHEMA
 from multidetect.autonomy.x1_request_wire import parse_x1_request
 from multidetect.autonomy.x1_visible_evidence import project_v2, visible_selection_audit
 from scripts.build_x1_flight_loop_sft import policy
@@ -51,12 +52,66 @@ def ticket_key(request):
             request['state']['revision'], request['remaining_plan_sha256']]
 
 
+def _verify_host_prefetch(entries, frozen, terminal):
+    (host_at, host), = entries['host_prefetch']
+    (sent_at, sent), = entries['host_model_sent']
+    (result_at, result), = entries['host_model_result']
+    perception = terminal['perception']
+    if not (host_at < sent_at < result_at and host['host_prefetch'] is True and host['model_called'] is False
+            and 'body_json' not in host and 'model_output' not in host
+            and 'r' in frozen.get('recovery', {}) and 'retask_menu' in frozen
+            and host['request_sha256'] == canonical_sha256(frozen)
+            and host['perception_sha256'] == canonical_sha256(perception)
+            and canonical_sha256(sent['request']) == canonical_sha256(terminal)
+            and type(result['call_index']) is int and result['call_index'] == len(RETASK_PREFETCH_TOOLS)
+            and perception['schema'] == TOOL_SCHEMA and perception['state_sha256'] == canonical_sha256(frozen['state'])
+            and type(perception['call_index']) is int and perception['call_index'] == len(RETASK_PREFETCH_TOOLS)
+            and type(perception['calls_remaining']) is int and perception['calls_remaining'] == 0
+            and perception['tools'] == []):
+        raise ValueError('host prefetch does not bind the terminal model turn')
+
+    rendered = host['rendered_ms']
+    if type(rendered) is not int or not frozen['state']['t_ms'] <= rendered < frozen['deadline_ms']:
+        raise ValueError('host prefetch render timestamp outside ticket')
+    previous = frozen['state']['t_ms']
+    for i, (tool, read, row) in enumerate(zip(RETASK_PREFETCH_TOOLS, host['reads'], perception['results'], strict=True)):
+        start, end, captured = read['started_ms'], read['completed_ms'], read['captured_ms']
+        age = row['age_ms']
+        if not (type(read['call_index']) is int and read['call_index'] == i and read['tool'] == row['tool'] == tool
+                and row['schema'] == TOOL_SCHEMA and type(start) is int and type(end) is int
+                and previous <= start <= end <= rendered and read['result_sha256'] == canonical_sha256(row)
+                and ((captured is None and age is None and row['ok'] is False)
+                     or (type(captured) is int and 0 <= captured <= end
+                         and type(age) is int and age == rendered - captured))
+                and (row['ok'] is False or (row['ok'] is True and row['error'] is None
+                     and isinstance(row['data'], dict) and 0 <= age <= 1000
+                     and (row['source'] != 'fault' or row['data']['captured_ms'] == captured)))):
+            raise ValueError('host prefetch reading mismatch')
+        previous = end
+
+    receipt, = entries['receipt']
+    # A window can close before the reply reaches admission. Any reply that reached
+    # admission carries the digest in the same receipt copied to the durable sink.
+    if ('host_prefetch' in receipt or 'host_prefetch_sha256' in receipt
+            or receipt.get('status') != 'rejected' or 'wire' in receipt):
+        if receipt.get('host_prefetch') is not True or receipt.get('host_prefetch_sha256') != canonical_sha256(host):
+            raise ValueError('host prefetch receipt fingerprint mismatch')
+        if not (result_at < entries['host_receipt_position'][0] and result.get('backend_error') is None
+                and isinstance(result.get('model_output'), str)):
+            raise ValueError('host prefetch receipt does not follow a model result')
+        # Existing evidence-follow verification also checks these against the separately
+        # recorded finding. Here bind the receipt's readings to the exact prompt bytes.
+        injected = [row for row in perception['results'] if row['ok'] and row['source'] == 'fault']
+        if canonical_sha256(receipt.get('injected_tool_results', [])) != canonical_sha256(injected):
+            raise ValueError('host prefetch receipt tool results mismatch')
+
+
 def parity_report(trace):
     tickets = defaultdict(lambda: defaultdict(list))
     errors = []
-    for row in trace:
+    for position, row in enumerate(trace):
         kind = row.get('kind')
-        if kind not in {'turn_sent', 'wire_v2_source', 'receipt'}:
+        if kind not in {'turn_sent', 'turn_result', 'host_prefetch', 'wire_v2_source', 'receipt'}:
             continue
         if kind == 'turn_sent':
             try:
@@ -66,25 +121,39 @@ def parity_report(trace):
                 index = row['call_index']
                 if (request['request_id'] != row['request_id'] or type(index) is not int or index < 0):
                     raise ValueError('outbound identity mismatch')
-                row = (index, request)
                 request_id = request['request_id']
+                tickets[request_id]['host_model_sent'].append((position, row))
+                row = (index, request)
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
                 errors.append(f'{row.get("request_id")}: {exc}')
                 continue
         else:
             request_id = row.get('request_id')
+            if kind in {'host_prefetch', 'turn_result'}:
+                if not isinstance(request_id, str) or not request_id:
+                    if kind == 'host_prefetch':
+                        errors.append('host prefetch missing request identity')
+                    continue
+                tickets[request_id]['host_prefetch' if kind == 'host_prefetch' else 'host_model_result'].append(
+                    (position, row))
+                continue
+            if kind == 'receipt':
+                tickets[request_id]['host_receipt_position'].append(position)
         tickets[request_id][kind].append(row)
 
     rows = []
     for request_id, entries in tickets.items():
         turns = entries['turn_sent']
+        host = bool(entries['host_prefetch'])
         if not turns:
+            if host or any('host_prefetch_sha256' in receipt for receipt in entries['receipt']):
+                errors.append(f'{request_id}: host prefetch missing outbound model turn')
             continue
         base = terminal = None
         comparison = {'request_id': request_id, 'status': 'unverified'}
         try:
             turns.sort(key=lambda turn: turn[0])
-            if [index for index, _ in turns] != list(range(len(turns))):
+            if [index for index, _ in turns] != ([len(RETASK_PREFETCH_TOOLS)] if host else list(range(len(turns)))):
                 raise ValueError('duplicate or missing outbound turns')
             base, terminal = turns[0][1], turns[-1][1]
             comparison.update(ticket=ticket_key(base), builder=builder_key(terminal))
@@ -94,6 +163,12 @@ def parity_report(trace):
             frozen = {k: v for k, v in base.items() if k != 'perception'}
             if source['request_sha256'] != canonical_sha256(frozen):
                 raise ValueError('source fingerprint mismatch')
+            if host:
+                _verify_host_prefetch(entries, frozen, terminal)
+                comparison['host_prefetch'] = True
+            elif any('host_prefetch' in receipt or 'host_prefetch_sha256' in receipt
+                     for receipt in entries['receipt']):
+                raise ValueError('receipt missing host prefetch transcript')
             executor = source['effective']
             comparison.update(frame_id=source['frame_id'], executor=executor, source_reason=source['reason'])
             if (comparison['builder'] != gate['key'] or gate['key'] != executor

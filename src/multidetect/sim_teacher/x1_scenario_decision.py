@@ -1032,6 +1032,9 @@ class DecisionTick:
         self.last_admission = admission, proof, now, wire
         cadence_continue = request.get("trigger") == "cadence" and admission.action == "continue"
         trace = {}
+        prefetch_sha = getattr(reply, "host_prefetch_sha256", None)
+        if prefetch_sha is not None:
+            trace.update(host_prefetch=True, host_prefetch_sha256=prefetch_sha)
         if self.executor.fl17_cpu_decision and admission.action == "return" and proof is not None:
             trace["executor_energy"] = {"available_energy_wh": proof.available_energy_wh,
                                         "required_energy_wh": proof.required_energy_wh}
