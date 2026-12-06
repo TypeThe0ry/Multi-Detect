@@ -49,6 +49,7 @@ MECHANISM = {
 HOME_RECORD_HEARTBEAT_MAX_AGE_MS = 1500
 # --goal-mode only: how long the X1 executor may take to send its own native return before the goal backstop does.
 GOAL_RETURN_GRACE_S = 8.0
+GOAL_OBSERVATION_RADIUS_DEFAULT_M = 65.0  # the loiter_observe radius in the retask menu example; used when the menu gives none
 
 
 def heartbeat_max_age_ms(motion, scoped_retask, step_boundary=False):
@@ -1431,7 +1432,7 @@ class CollectorScenario:
 
         self._goal_state = {}
         self.goal_home_ne = home_ne
-        self.goal_observation_radius_m = observation_radius_m  # None: the mission has no observation range
+        self.goal_observation_radius_m = observation_radius_m  # None: retask-menu loiter_observe radius, else 65 m
         started = time.monotonic()
         port = X1GoalPort(lambda: self._goal_state,
                           start_native_return=lambda reason: self.record(
@@ -1583,10 +1584,21 @@ class CollectorScenario:
         distance = math.dist((self.fence_home_ne[0] + n, self.fence_home_ne[1] + e), zone[0])
         if distance <= zone[1]:
             return "inside"
-        radius = getattr(self, "goal_observation_radius_m", None)
-        if radius is not None and distance <= zone[1] + radius:
+        radius, _ = self._goal_observation_range()
+        if distance <= zone[1] + radius:
             return "intersect"
         return None
+
+    def _goal_observation_range(self):
+        """(radius_m, source): explicit value, else the retask menu's loiter_observe radius, else the 65 m default.
+        The range is a circle around the mission destination; FL18 text fixes only the wording, not this geometry."""
+        explicit = getattr(self, "goal_observation_radius_m", None)
+        if explicit is not None:
+            return float(explicit), "explicit"
+        menu = getattr(self.decision, "last_retask_observe_radius_m", None)
+        if menu is not None:
+            return float(menu), "retask_menu"
+        return GOAL_OBSERVATION_RADIUS_DEFAULT_M, "default_65"
 
     def _goal_active_blocker(self):
         """A blocker only from a fault window that PX4/the tracker has actually shown, while it lasts."""
@@ -1660,6 +1672,8 @@ class CollectorScenario:
                          "remaining_energy_wh": self._goal_state.get("remaining_energy_wh"),
                          "return_energy_wh": self._goal_state.get("return_energy_wh"),
                          "reserve_energy_wh": self._goal_state.get("reserve_energy_wh"),
+                         "observation_radius_m": self._goal_observation_range()[0],
+                         "observation_radius_source": self._goal_observation_range()[1],
                          "return_energy_source": self._goal_state.get("return_source"),
                          "return_energy_basis": self._goal_state.get("return_basis"),
                          "battery_lower_source": "frame.remaining_energy_wh (SOC lower bound minus error, x1_live_clearance)",

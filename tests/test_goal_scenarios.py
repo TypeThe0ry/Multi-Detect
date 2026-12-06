@@ -166,9 +166,16 @@ def test_nofly_detail_names_a_target_inside_the_zone(monkeypatch):
     assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVATION_INTERSECT)
     sc.fence_centre_ne = ((600.0, 20.0), 35.0)
     assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVED)
-    sc.goal_observation_radius_m = None
+    sc.goal_observation_radius_m = None  # default 65 m applies; 60 m from the destination is inside zone + range
     sc.fence_centre_ne = ((370.0, 20.0), 35.0)
-    assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVED)  # no observation range in the mission
+    assert sc._goal_observation_range() == (65.0, "default_65")
+    assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVATION_INTERSECT)
+    sc.decision = NS(last_retask_observe_radius_m=20.0)
+    # the retask menu gives its own radius: 60 m > 35 + 20
+    assert sc._goal_observation_range() == (20.0, "retask_menu")
+    assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVED)
+    sc.goal_observation_radius_m = 80.0
+    assert sc._goal_observation_range() == (80.0, "explicit")
     sc.fence_centre_ne = None
     assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVED)
 
