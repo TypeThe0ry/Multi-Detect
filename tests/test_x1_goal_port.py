@@ -154,3 +154,14 @@ def test_goal_backstop_off_without_goal_mode_or_low_energy_event(monkeypatch):
     plain = CollectorScenario((), clearance=None)
     plain._goal_step(frame)  # goal is None: no-op
     assert plain.goal is None
+
+
+def test_goal_summary_reports_touchdown_certification_beside_goal_complete():
+    from scripts.run_x1_autonomy_demo import goal_summary_with_certification as merge
+
+    rows = [{"message_type": "x"}, {"message_type": "goal_summary", "status": "goal_complete"}]
+    assert merge(rows, {"state": "unknown"})["touchdown_certified"] == "unknown"
+    assert merge(rows, {"state": "certified"})["touchdown_certified"] == "certified"
+    assert merge(rows, {"state": "failed"})["touchdown_certified"] == "false"
+    assert merge(rows, None)["status"] == "goal_complete"
+    assert merge([{"message_type": "x"}], {"state": "certified"}) is None

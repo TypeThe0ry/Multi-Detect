@@ -1413,7 +1413,19 @@ def _native_outcome(mavlink, markers, positions, superseded, record):
                       inside_home_pad={"certified": True, "failed": False, "unknown": None}[state],
                       return_home=(state == "certified" and result["action"] == "return"
                                    and result["confirmed"] and result["landed_by_native"]))
+    summary = goal_summary_with_certification(mavlink, result.get("touchdown_certification"))
+    if summary is not None:
+        result["goal_summary"] = summary
     return result
+
+
+def goal_summary_with_certification(mavlink, certification):
+    """--goal-mode report: goal_complete rests on PX4's landing, certification is reported beside it."""
+    row = next((r for r in reversed(mavlink) if r.get("message_type") == "goal_summary"), None)
+    if row is None:
+        return None
+    state = (certification or {}).get("state")
+    return {**row, "touchdown_certified": {"certified": "certified", "failed": "false"}.get(state, "unknown")}
 
 
 def _mc_touchdown_datum(package, evidence):
