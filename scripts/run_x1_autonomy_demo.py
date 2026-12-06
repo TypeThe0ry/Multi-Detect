@@ -919,7 +919,8 @@ def make_scenario(args, mission, steps, record):
                                    **({"retask_cpu_decision": True, "decision_device": "cpu"} if retask_cpu_decision else {}),
                                    **({"retask_deferred": True} if retask_deferred else {}),
                                    **({"retask_deferred_gpu": True} if retask_deferred_gpu else {}),
-                                   **({"constrained_json": True} if getattr(args, "decision_constrained_json", False) else {}))
+                                   **({"constrained_json": True} if getattr(args, "decision_constrained_json", False) else {}),
+                                   **({"compact_output": True} if getattr(args, "decision_compact_output", False) else {}))
                    if fixture is None
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
         profile = load_airframe_profile(PROFILE)
@@ -1856,6 +1857,8 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
     parser.add_argument("--retask-cpu-decision", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--retask-deferred", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--retask-deferred-gpu", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--decision-compact-output", action="store_true", default=argparse.SUPPRESS,
+                        help="Use the compact X1 model output profile (SITL).")
     parser.add_argument("--decision-constrained-json", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--decision-audit", type=Path, help="append exact decision turns and receipts to JSONL")
     parser.add_argument("--decision-tool-budget", type=int, choices=range(4),
