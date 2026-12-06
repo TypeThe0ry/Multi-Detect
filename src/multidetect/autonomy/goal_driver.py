@@ -86,6 +86,10 @@ class GoalHost:
         obs = observe(sup, blocker=blocker, detail=detail,
                       goal_satisfied=goal_satisfied, landed_home=landed_home)
         decision = apply(self.session, sup, obs, self.replan)
+        record = getattr(sup, "_record", None)
+        if callable(record):  # downlink to the ground station (Polaris goal panel)
+            record("goal_state", phase=self.session.phase.value, move=decision.move.value,
+                   reason_zh=decision.reason, blocker=blocker.value)
         if self.session.phase in (GoalPhase.COMPLETE, GoalPhase.ABORTED):
             done = self.session.phase is GoalPhase.COMPLETE
             sup.finish("goal_complete" if done else "goal_aborted")

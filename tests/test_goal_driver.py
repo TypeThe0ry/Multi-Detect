@@ -70,3 +70,12 @@ def test_host_finishes_only_after_landed_home():
     assert sup.finished == [] and host.session.phase is GoalPhase.RETURNING
     host.step(landed=True)
     assert sup.finished == ["goal_complete"]
+
+
+def test_host_records_goal_state_for_ground_station():
+    sup = FakeSup()
+    sup.events = []
+    sup._record = lambda kind, **kw: sup.events.append((kind, kw))
+    host = goal_driver.GoalHost(sup, GoalSession(lambda o, s: GoalDecision(GoalMove.RETURN, "x")))
+    host.step(landed=False)
+    assert sup.events[0][0] == "goal_state" and sup.events[0][1]["phase"] == "active"
