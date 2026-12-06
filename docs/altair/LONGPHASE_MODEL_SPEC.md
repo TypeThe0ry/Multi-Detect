@@ -51,7 +51,7 @@ so the separately certified wind limit must be at most ~1.5 m/s. The signer reco
 2. Entry speed: only reachable grid points (v1, v2). v3 stays out. (The v3 failure was recorded under 1 Hz HEARTBEAT confirmation; PR 253 asks for 10 Hz, so v3 should be re-measured, not declared permanently unreachable.)
 3. Heights: h1 and h2 both covered at ~63 m (r1-h2-v1, r1-h2-v2) and h2 at ~150 m by one cell (r2-h2-v2; r2-h2-v1 unknown).
 4. Wind: SITL still air only; `wind_upper_mps` must be certified separately.
-5. Power spread: peaks vary up to 2.7x for the same phase across 4 flights, so peak caps are weak; mean-upper with a floor at the max plus margins is used instead.
+5. Power spread: peaks vary up to 2.7x for the same phase across 7 flights, so peak caps are weak; mean-upper with a floor at the max plus margins is used instead.
 6. Truth conservation: compute-review-1207.json recorded truth_cons=false for r1-h1-v1, r2-h1-v1 and r2-h1-v2 (true for r1-h2-v2); its values for the three cells added later (r1-h1-v2, r1-h2-v1, r2-h2-v2) are in their review messages, not in that file.
    The compute line has approved brackets and coverage per cell, not a certificate; its review file has no decision field. The builder must refuse cells without an explicit approval record.
 7. Coverage: r2-h2-v1 is unknown (ULog dropouts inside the native window, three attempts). The six v3 and six r3 cells are unreachable as described above.
@@ -60,7 +60,7 @@ so the separately certified wind limit must be at most ~1.5 m/s. The signer reco
 ## Signer/collector work (after review)
 - bindings (add to the reviewer list): per-cell esc_log sha256, touchdown_input_sha256, process_boot_sha256, counter_sample_sha256, parameter_sha256; counter bounds_sha256 30a5cbee... and review_sha256 88cd9087...; the counter manifest the measurements used; compute-review file sha plus an explicit approval record and the list of cells; image/PX4 pins, world and DEM shas, package budget, airframe profile, audit/verifier code revisions; margin constants, distance and speed limits; frame binding; `certification_sha256`.
 - new provenance constant + `MCRecoveryEnvelope` builder taking the summary json (strict_json_loads, digests), refusing missing bindings.
-- tests: bound arithmetic vs the four cells (envelope must cover each measured cell with the stated margin), refusal tests for d > limit, v > limit, wind, mismatched sha.
+- tests: bound arithmetic vs the seven covered cells (envelope must cover each measured cell with the stated margin), refusal tests for d > limit, v > limit, wind, mismatched sha.
 - no change to `bounds()` formula; no change to wire v2 or the 67.056 gate; goal layer consumes only via the existing return row.
 
 ## Review ask
