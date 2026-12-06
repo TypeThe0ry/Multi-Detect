@@ -1,0 +1,56 @@
+{
+  "schema": "x1.sitl-electrical-counter.v1",
+  "basis": "ASSUMED_SIM",
+  "scope": "SITL-only",
+  "profile_id": "x1-mc-return-longphase-200-v1",
+  "template_sha256": "16c16a78fe909fa750bffd442a31a655496524428ace2008eb4c9ca94413ad3b",
+  "scope_sha256": "ac330da4fab5077bced5eefab151d0fae292973a6b109ca645e98cb1bc538446",
+  "schedule_sha256": "6bfb093ba742925d2b56a9ab0eb3fb976fd436ebf58c4e1b5b5fff691fd23625",
+  "image_id": "sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d",
+  "model": {
+    "basis": "ASSUMED_PARAMS_SWEEP",
+    "source": "REPORT-motor-assumed.md / PR #126 (699.6 W demand P95)",
+    "kv_rpm_per_v": 880,
+    "rm_ohm": 0.15,
+    "i0_a": 1,
+    "esc_eff": 0.9,
+    "pack_internal_resistance_ohm": 0.06,
+    "pack_max_discharge_c": 20,
+    "capacity_mah": 6600.0,
+    "pack_voltage_v": [
+      14.4,
+      16.2
+    ],
+    "motor_constant": 1.3388429752066115e-05,
+    "moment_constant_m": 0.025,
+    "auxiliary_upper_w": 100,
+    "command_upper_rad_s": 1100,
+    "esc_functions": [
+      101,
+      102,
+      103,
+      104
+    ],
+    "step_us": 4000,
+    "step_max_us": 20000,
+    "cadence_evidence": {
+      "file": "docs/evidence/x1-esc-raw-20261205T173913.jsonl",
+      "sha256": "571d3aa324e6c4a82f2e6cf4dc781361015ed8c96fece1cf029e72500ca482b2",
+      "samples": 5856,
+      "max_adjacent_speed_change_rad_s": 11
+    },
+    "dt_bucket_edges_us": [
+      3000,
+      5000,
+      10000,
+      100000
+    ],
+    "max_age_us": 500000,
+    "gap_policy": "decay_tracked_real_speed_plus_first_order_up_lag_then_full_command_ceiling",
+    "gap_lag_tau_up_us": 12500,
+    "gap_lag_tau_down_us": 25000,
+    "gap_lag_max_us": 100000,
+    "no_root_policy": "half_minimum_ocv_stress_proxy_capped_at_pack_max_discharge_c",
+    "soc_policy": "verified_same_generation_nominal_simulator_voltage"
+  }
+}

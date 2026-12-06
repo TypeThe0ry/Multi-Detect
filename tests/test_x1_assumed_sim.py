@@ -79,6 +79,8 @@ def test_production_import_and_cli_opt_in_are_confined_to_the_scenario_runner():
         "x1_phase_cell_collect": {"scripts/x1_phase_cell_audit.py", "scripts/x1_phase_cell_plans.py"},
         "mc-return-longphase-full": {"scripts/x1_phase_cell_scope.py"},
         "x1-mc-return-longphase-full-v1": {"scripts/x1_phase_cell_scope.py"},
+        "mc-return-longphase-200": {"scripts/x1_phase_cell_scope.py"},
+        "x1-mc-return-longphase-200-v1": {"scripts/x1_phase_cell_scope.py"},
     }
     references = {name: set() for name in expected}
     modules = ("generate_x1_assumed_sim_bounds", "x1_phase_cell_scenario", "x1_phase_cell_collect")
@@ -98,7 +100,7 @@ def test_production_import_and_cli_opt_in_are_confined_to_the_scenario_runner():
                     references[node.arg].add(relative)
                 if isinstance(node, ast.Constant) and node.value in (
                     "--assumed-sim-bounds", "--enable-sitl-phase-cell", "mc-return-longphase-full",
-                    "x1-mc-return-longphase-full-v1",
+                    "x1-mc-return-longphase-full-v1", "mc-return-longphase-200", "x1-mc-return-longphase-200-v1",
                 ):
                     references[node.value].add(relative)
     assert references == expected
