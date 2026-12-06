@@ -327,6 +327,8 @@ def run_worker(spec):
         common += ["--fl17-cpu-decision"]
     if args.get("decision_constrained_json"):
         common += ["--decision-constrained-json"]
+    if args.get("goal_mode"):
+        common += ["--goal-mode"]
     if args.get("retask_cpu_decision"):
         if (case["id"] != assumptions.RETASK_EVENT_CASE or not wire_v2 or args.get("cuda_device") is not None
                 or args.get("fl17_cpu_decision")):
@@ -854,6 +856,8 @@ def parse_args(argv=None):
     parser.add_argument("--case", action="append", default=[], help="select a named case (repeatable)")
     parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
                         help="select an opt-in fault schedule (01–08) for evidence-follow-event-v2")
+    parser.add_argument("--goal-mode", action="store_true",
+                        help="run the demo with the GoalHost observation layer (goal_summary in the collection log)")
     parser.add_argument("--mission-first", action="store_true",
                         help="use the mission-first SITL template on corridor-dogleg only")
     parser.add_argument("--checkpoint", type=lambda path: Path(path).resolve())

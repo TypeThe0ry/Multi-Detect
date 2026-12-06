@@ -608,6 +608,7 @@ class CollectorScenario:
         self.native = None
         self.hold = None
         self.native_failure = None
+        self.goal = None
         self._seen_admission = None
         self.retask = AirborneRouteSlot()
         self._retask_entry_mode = None
@@ -1203,6 +1204,7 @@ class CollectorScenario:
             if self.retask.starts_at(index) and self._retask_entry_mode is None:
                 self._retask_entry_mode = base_mode, heartbeat.get("custom_mode"), vtol.get("landed_state")
             self._after_decision()
+            self._goal_step(frame)
             candidate = self.decision.pending_retask if scoped_retask is not None else None
             if (_boundary_waits and step_boundary and (
                     index == 2 or (candidate is not None and candidate.boundary == index))
@@ -1216,6 +1218,53 @@ class CollectorScenario:
                 if done:
                     self.tick(index, gimbal, step_boundary=True, retask_gimbal_ready=retask_gimbal_ready,
                               _boundary_waits=_boundary_waits - 1)
+
+    def attach_goal(self, decider=None):
+        """Opt in: observe the flight through GoalHost; done only after landing is confirmed.
+
+        The X1 decision executor still owns every route write.  The goal layer
+        mirrors its return/land-now claim as a blocker and only emits
+        ``goal_complete`` once PX4 reports the native landing.
+        """
+        from multidetect.autonomy.goal_driver import GoalHost
+        from multidetect.autonomy.goal_session import GoalDecision, GoalMove, GoalSession
+        from multidetect.autonomy.x1_goal_port import X1GoalPort
+
+        self._goal_state = {}
+        started = time.monotonic()
+        port = X1GoalPort(lambda: self._goal_state,
+                          start_native_return=lambda reason: self.record(
+                              {"message_type": "goal_return_requested", "reason": reason,
+                               "receive_monotonic_ns": time.monotonic_ns()}))
+        session = GoalSession(decider or (lambda obs, sess: GoalDecision(GoalMove.RETURN, "plan finished")))
+        self.goal = {"host": GoalHost(port, session, classify=port.classify), "port": port,
+                     "session": session, "started": started, "summary_written": False}
+
+    def _goal_step(self, frame):
+        goal = self.goal
+        if goal is None or goal["summary_written"]:
+            return
+        from multidetect.autonomy.goal_session import Blocker
+
+        native = self.native
+        returning = native is not None and native.confirmed("return", "land-now")
+        landed = returning and native.landed() is not None
+        self._goal_state.update({
+            "remaining_energy_wh": frame.remaining_energy_wh,
+            "time_margin_s": None, "route_done": self.native_active,
+            "landed": landed,
+            "blocker": Blocker.LOW_ENERGY.value if returning else "none",
+            "blocker_detail": f"native_{native.action}" if returning else "",
+        })
+        goal["port"].refresh()
+        decision = goal["host"].step(landed=landed)
+        if goal["port"].finished is not None:
+            goal["summary_written"] = True
+            session = goal["session"]
+            self.record({"message_type": "goal_summary", "status": goal["port"].finished,
+                         "phase": session.phase.value, "decisions": session.decisions,
+                         "elapsed_s": time.monotonic() - goal["started"], "log": list(session.log),
+                         "last_move": decision.move.value, "receive_monotonic_ns": time.monotonic_ns()})
 
     def _target_event_active(self, timeline, boot_ms):
         return (timeline is not None and boot_ms is not None

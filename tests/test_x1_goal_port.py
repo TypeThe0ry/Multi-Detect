@@ -41,3 +41,34 @@ def test_unknown_blocker_is_none_and_retask_rejected_without_stage():
     port, state, _ = make({"blocker": "bogus"})
     assert port.classify()[0] is Blocker.NONE
     assert port.request_retask(object()) is False
+
+
+def test_collector_scenario_goal_completes_only_after_landing():
+    from types import SimpleNamespace
+
+    from multidetect.sim_teacher.x1_scenario import CollectorScenario
+
+    sc = CollectorScenario((), clearance=None)
+    rows = []
+    sc.record = rows.append
+    sc.attach_goal()
+    frame = SimpleNamespace(remaining_energy_wh=40.0)
+
+    class Native:
+        action = "return"
+        def confirmed(self, *a): return True
+        def landed(self): return self.l
+        l = None
+
+    sc._goal_step(frame)  # route still flying
+    assert not rows
+    sc.native = Native()
+    sc.route_gate.claim("native_return")
+    sc._goal_step(frame)  # returning, not landed
+    assert not any(r["message_type"] == "goal_summary" for r in rows)
+    sc.native.l = {"landed_state": 1}
+    sc._goal_step(frame)
+    sc._goal_step(frame)
+    summaries = [r for r in rows if r["message_type"] == "goal_summary"]
+    assert len(summaries) == 1 and summaries[0]["status"] == "goal_complete"
+    assert summaries[0]["elapsed_s"] >= 0

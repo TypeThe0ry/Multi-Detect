@@ -1012,10 +1012,13 @@ def make_scenario(args, mission, steps, record):
         from multidetect.sim_teacher.x1_return_inside import ReturnInsideScenario
 
         scenario_type = ReturnInsideScenario
-    return scenario_type(faults, clearance=forward_clearance(steps, mission["terrain"]),
-                         make_decision=make_decision, terrain=mission["terrain"],
-                         motion_evidence=motion_evidence, cadence_steps=steps if cadence_s or mc_battery else (),
-                         perception_tick=perception_tick)
+    built = scenario_type(faults, clearance=forward_clearance(steps, mission["terrain"]),
+                          make_decision=make_decision, terrain=mission["terrain"],
+                          motion_evidence=motion_evidence, cadence_steps=steps if cadence_s or mc_battery else (),
+                          perception_tick=perception_tick)
+    if getattr(args, "goal_mode", False):
+        built.attach_goal()
+    return built
 
 
 def _restore_env(name, previous):
@@ -1830,6 +1833,8 @@ def main(argv=None, *, shared_post=None):
     parser.add_argument("--perception-tools", action="store_true", help="opt in to Altair read-only decision tools")
     parser.add_argument("--target-cadence-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--nominal-mc", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--goal-mode", action="store_true",
+                        help="observe the flight through GoalHost; goal_complete only after confirmed landing")
     parser.add_argument("--plan-only", "--dry-run", action="store_true")
     parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
                         help=argparse.SUPPRESS)
