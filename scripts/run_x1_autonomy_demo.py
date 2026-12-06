@@ -1052,9 +1052,16 @@ def make_scenario(args, mission, steps, record):
         from multidetect.autonomy import goal_scenarios as gs
 
         scenario_name = getattr(args, "goal_scenario", None)
-        built.attach_goal(gs.DECIDERS.get(scenario_name), config=gs.CONFIGS.get(scenario_name) or None,
-                          replan=gs.no_candidate if scenario_name else None,
-                          home_ne=mission["terrain"].local_from_wgs84(home.latitude_deg, home.longitude_deg))
+        home_ne = mission["terrain"].local_from_wgs84(home.latitude_deg, home.longitude_deg)
+        if getattr(args, "goal_decider", "scripted") == "compact":
+            from multidetect.sim_teacher.x1_goal_model import make_post_goal
+
+            built.attach_goal(compact_reply=make_post_goal(args.decision_port, orin_emu=getattr(args, "orin_emu", None),
+                                                           record=lambda row: built.record(row)),
+                              config=gs.COMPACT_CONFIGS[scenario_name], replan=gs.no_candidate, home_ne=home_ne)
+        else:
+            built.attach_goal(gs.DECIDERS.get(scenario_name), config=gs.CONFIGS.get(scenario_name) or None,
+                              replan=gs.no_candidate if scenario_name else None, home_ne=home_ne)
     return built
 
 
@@ -1932,6 +1939,8 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
                         help="observe the flight through GoalHost; goal_complete only after confirmed landing")
     parser.add_argument("--goal-scenario", choices=("weather", "occlusion", "nofly"),
                         help="with --goal-mode: scenario decider for acceptance flights (default: return only)")
+    parser.add_argument("--goal-decider", choices=("scripted", "compact"), default="scripted",
+                        help="with --goal-scenario: scripted deciders (default) or one compact Altair wait/degrade turn per goal decision")
     parser.add_argument("--plan-only", "--dry-run", action="store_true")
     parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
                         help=argparse.SUPPRESS)
@@ -1966,6 +1975,8 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
             parser.error("--perception-tools requires --decision-port")
         if args.decision_cadence_s:
             parser.error("--decision-cadence-s requires --decision-port")
+    if args.goal_decider == "compact" and not args.goal_scenario:
+        parser.error("--goal-decider compact requires --goal-scenario")
     if args.goal_scenario and not args.goal_mode:
         parser.error("--goal-scenario requires --goal-mode")
     if args.inject_fault and args.contingency_scenario is None:

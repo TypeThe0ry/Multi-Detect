@@ -1415,7 +1415,7 @@ class CollectorScenario:
                     self.tick(index, gimbal, step_boundary=True, retask_gimbal_ready=retask_gimbal_ready,
                               _boundary_waits=_boundary_waits - 1)
 
-    def attach_goal(self, decider=None, *, config=None, replan=None, home_ne=None):
+    def attach_goal(self, decider=None, *, config=None, replan=None, home_ne=None, compact_reply=None):
         """Opt in: observe the flight through GoalHost; done only after landing is confirmed.
 
         The X1 decision executor still owns every route write.  The goal layer
@@ -1434,6 +1434,10 @@ class CollectorScenario:
                               {"message_type": "goal_return_requested", "reason": reason,
                                "receive_monotonic_ns": time.monotonic_ns()}))
         session_args = (GoalConfig(**config),) if config else ()
+        if compact_reply is not None:
+            if decider is not None:
+                raise ValueError("attach_goal takes either decider or compact_reply")
+            decider = self._compact_goal_decider(compact_reply, GoalConfig(**config) if config else GoalConfig())
         session = GoalSession(decider or (lambda obs, sess: GoalDecision(GoalMove.RETURN, "plan finished")),
                               *session_args)
         self.goal = {"host": GoalHost(port, session, replan, classify=port.classify), "port": port,
@@ -1485,7 +1489,11 @@ class CollectorScenario:
         """Request-to-reply ms of every executor decision, and whether the fallback beat a pending one."""
         latencies = [float(x) for x in getattr(self.decision, "reply_latencies_ms", ())]
         ordered = sorted(latencies)
-        return {"count": len(latencies), "ms": latencies, "max_ms": ordered[-1] if ordered else None,
+        decide = getattr(goal["session"], "decider", None)
+        goal_turns = [dict(t) for t in getattr(getattr(decide, "compact_reply", None), "latencies", ())]
+        return {"goal_model_turns": goal_turns,
+                "goal_model_turn_max_ms": max((t["latency_ms"] for t in goal_turns), default=None),
+                "count": len(latencies), "ms": latencies, "max_ms": ordered[-1] if ordered else None,
                 "median_ms": ordered[len(ordered) // 2] if ordered else None,
                 "fallback_grace_s": GOAL_RETURN_GRACE_S,
                 "preempted_pending_decision": bool(goal.get("preempted_pending", False)),
@@ -1536,6 +1544,26 @@ class CollectorScenario:
                 goal["fallback"] = "failed"
                 row["error"] = f"{type(exc).__name__}: {exc}"[:200]
         self.record(row)
+
+    def _compact_goal_decider(self, compact_reply, config):
+        """Decider that asks the model for one compact wait/degrade reply; a bad or failed reply returns."""
+        from multidetect.autonomy.goal_session import GoalDecision, GoalMove
+        from multidetect.autonomy.x1_compact_turn import CompactTurnError, compact_json_schema, decode_compact_goal_turn
+        from multidetect.autonomy.x1_goal_action import GoalActionLimits, compact_goal_prompt
+
+        limits = GoalActionLimits(max_wait_s=int(config.max_wait_s), degrade_scopes=tuple(config.degrade_scopes))
+        prompt, schema = compact_goal_prompt(limits), compact_json_schema({}, goal_mode=True, goal_limits=limits)
+
+        def decide(obs, session):
+            try:
+                raw = compact_reply(obs, session, system_prompt=prompt, response_schema=schema)
+                action = decode_compact_goal_turn(raw, goal_limits=limits, audit=self.record)
+            except (CompactTurnError, TimeoutError) as exc:
+                return GoalDecision(GoalMove.RETURN, f"compact goal reply unusable: {exc}"[:80])
+            return GoalDecision(GoalMove(action.kind), "compact goal reply", dict(action.params))
+
+        decide.compact_reply = compact_reply
+        return decide
 
     def _goal_active_blocker(self):
         """A blocker only from a fault window that PX4/the tracker has actually shown, while it lasts."""

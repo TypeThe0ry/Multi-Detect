@@ -412,6 +412,8 @@ def run_worker(spec):
               "--decision-tool-budget", str(case["tool_budget"]), "--generate-live-evidence"]
     if goal_orin:
         common += ["--goal-mode", "--goal-scenario", orin.UNBOUND_GOAL_CASES[case["id"]]]
+        if args.get("goal_decider"):
+            common += ["--goal-decider", args["goal_decider"]]
     if retask_variant is not None:
         common += ["--retask-variant", retask_variant]
     if wire_v2 and (case['id'] not in WIRE_V2_CASES or not args.get('mission_first')
@@ -1032,6 +1034,8 @@ def parse_args(argv=None):
     parser.add_argument("--list-cases", action="store_true", help="print the case matrix without starting processes")
     parser.add_argument("--case", action="append", default=[], help="select a named case (repeatable)")
     parser.add_argument("--goal-mode", action="store_true", help="use the goal-SITL observation layer")
+    parser.add_argument("--goal-decider", choices=("scripted", "compact"),
+                        help="orin goal cases: scripted deciders, or one compact Altair wait/degrade turn per goal decision")
     parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
                         help="select an opt-in fault schedule (01–08) for evidence-follow-event-v2")
     parser.add_argument("--mission-first", action="store_true",

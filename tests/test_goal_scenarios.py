@@ -81,3 +81,68 @@ def test_blocker_clears_when_the_fault_window_ends(monkeypatch):
     sc._goal_step(frame)
     assert sc._goal_state["blocker"] == "none"
     assert sc.goal["session"].phase is GoalPhase.ACTIVE
+
+
+def _compact_scenario(monkeypatch, name, kind, replies):
+    from multidetect.sim_teacher import x1_scenario as mod
+    from multidetect.sim_teacher.x1_goal_model import make_post_goal
+    from multidetect.sim_teacher.x1_scenario import CollectorScenario
+
+    t = [0.0]
+    monkeypatch.setattr(mod.time, "monotonic", lambda: t[0])
+    sc = CollectorScenario((SimpleNamespace(kind=kind, end_ms=10**9),), clearance=None)
+    rows = []
+    sc.record = rows.append
+    sc.clock = lambda: 10_000
+    sc.worker = SimpleNamespace(timeline=SimpleNamespace(origin=0))
+    seen = []
+    post = make_post_goal(1, record=rows.append, opener=lambda req, timeout: _Reply(replies.pop(0), seen, req))
+    sc.attach_goal(compact_reply=post, config=gs.COMPACT_CONFIGS[name], replan=gs.no_candidate)
+    sc.native = None
+    sc.processed_events.add(0)
+    return sc, rows, t, seen
+
+
+class _Reply:
+    def __init__(self, content, seen, req):
+        import json as _json
+        self.body = _json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+        seen.append(_json.loads(req.data))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self, n):
+        return self.body
+
+
+def test_compact_weather_model_waits_then_budget_forces_return(monkeypatch):
+    sc, rows, t, seen = _compact_scenario(monkeypatch, "weather", "wind_step", ['{"a":"wait","w":10}'] * 3)
+    frame = SimpleNamespace(remaining_energy_wh=None)
+    for now in (0.0, 11.0, 22.0):
+        t[0] = now
+        sc._goal_step(frame)
+    session = sc.goal["session"]
+    assert session.waits == 2 and session.phase is GoalPhase.RETURNING
+    assert session.log[-1]["reason"] == "wait budget exhausted"
+    turns = [r for r in rows if r["message_type"] == "goal_compact_turn"]
+    assert len(turns) == 3 and all(r["goal_action"]["kind"] == "wait" for r in turns)
+    assert "Altair goal planner" in seen[0]["messages"][0]["content"]
+    assert seen[0]["response_format"]["json_schema"]["schema"]
+
+
+def test_compact_bad_reply_returns_instead_of_stranding(monkeypatch):
+    sc, rows, t, seen = _compact_scenario(monkeypatch, "occlusion", "target_lost", ['{"a":"fly"}'])
+    sc._goal_step(SimpleNamespace(remaining_energy_wh=None))
+    assert sc.goal["session"].phase is GoalPhase.RETURNING
+    assert any(r.get("compact_rejection") for r in rows)
+
+
+def test_compact_nofly_has_no_wait_budget_so_any_reply_becomes_return(monkeypatch):
+    sc, rows, t, seen = _compact_scenario(monkeypatch, "nofly", "no_fly", ['{"a":"wait","w":5}'])
+    sc._goal_step(SimpleNamespace(remaining_energy_wh=None))
+    assert sc.goal["session"].phase is GoalPhase.RETURNING
+    assert sc.goal["session"].log[-1]["forced"]
