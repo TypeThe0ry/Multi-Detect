@@ -64,6 +64,12 @@ DISPATCH_MAX_ATTEMPTS = 5
 
 # Pinned hand-over lead (s) for the moving cells; measured AUTO.LOITER confirm latency 0.355 s in land-h83-moving (flight 20261206T152732Z).
 LOITER_HANDOVER_LEAD_S = 0.4
+# Full-pack RTL approach only. 2.5 × 0.623 m (worst first 5 s including the
+# post-veto tail, Dec 6 archive), rounded up. Prelaunch sweeps cap this value.
+RTL_TRANSIT_CROSS_TRACK_M = 1.60
+RTL_START_SETTLE_MPS = 0.30  # Each horizontal velocity component in route axes.
+RTL_START_SETTLE_MS = 1000  # Continuous, distinct vehicle pose samples.
+RTL_START_SETTLE_MAX_GAP_MS = 250
 
 # Time (s) the raw ESC/truth readers keep running after the settle window ends so the logged chains cover it.
 ESC_TAIL_DRAIN_S = 1.5
@@ -101,6 +107,52 @@ class StageFrame:
     corridor_ok: bool
     geofence_ok: bool
     battery_pct: int | None
+    cross_velocity_mps: float | None = None
+
+
+def rtl_runup_screen(stage, target, parameters):
+    """Necessary geometry and a nominal pre-LOITER screen, not a control model."""
+    start, trigger, limit = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'limit_along_m'))
+    command, speed = stage['command_speed_mps'], target['entry_speed_mps']
+    nominal, ceiling, jerk, vmax = (parameters[k] for k in (
+        'MPC_ACC_HOR', 'MPC_ACC_HOR_MAX', 'MPC_JERK_AUTO', 'MPC_XY_VEL_MAX',
+    ))
+    runup, lead = trigger - start, command * LOITER_HANDOVER_LEAD_S
+    ideal, hard = speed**2 / (2 * nominal), speed**2 / (2 * ceiling)
+    # Reference distance if acceleration ramps from zero at the AUTO jerk pin.
+    # OFFBOARD velocity setpoints are not assumed to follow that AUTO profile.
+    ramp_s = min(nominal / jerk, (2 * speed / jerk)**0.5)
+    ramp_v = jerk * ramp_s**2 / 2
+    jerk_reference = jerk * ramp_s**3 / 6 + max(0, speed**2 - ramp_v**2) / (2 * nominal)
+    reason = None
+    if speed > vmax or command > vmax:
+        reason = 'xy_velocity_cap'
+    elif runup < hard:
+        reason = 'hard_acceleration_distance'
+    elif runup - lead < ideal:
+        reason = 'nominal_acceleration_distance_before_loiter_send'
+    return dict(reason=reason, start_along_m=start, loiter_along_m=trigger, limit_along_m=limit,
+                runup_m=runup, runout_m=limit - trigger, lead_s=LOITER_HANDOVER_LEAD_S, lead_m=lead,
+                before_send_m=runup - lead, target_speed_mps=speed, command_speed_mps=command,
+                command_margin_mps=round(command - speed, 6), xy_velocity_cap_mps=vmax,
+                hard_min_m=hard, nominal_min_m=ideal, auto_jerk_reference_m=jerk_reference,
+                accel_nominal_mps2=nominal, accel_limit_mps2=ceiling, auto_jerk_mps3=jerk,
+                nominal_latest_start_m=trigger - lead - ideal)
+
+
+@dataclass
+class RtlStartSettle:
+    since_ms: int | None = None
+    last_ms: int | None = None
+
+    def update(self, pose_ms, eligible):
+        if not eligible or type(pose_ms) is not int:
+            self.since_ms = self.last_ms = None
+            return False
+        if self.last_ms is None or not 0 <= pose_ms - self.last_ms <= RTL_START_SETTLE_MAX_GAP_MS:
+            self.since_ms = pose_ms
+        self.last_ms = pose_ms
+        return pose_ms - self.since_ms >= RTL_START_SETTLE_MS
 
 
 def stage_rejection(frame, stage, cell, target, *, floor, pad_radius):
@@ -201,7 +253,8 @@ class MeasurementReadbacks(SitlVisibleProvider):
 
 
 class PhaseCellScenario(CollectorScenario):
-    def __init__(self, *, scenario_id, opt_in, scope, plan, cell, provider, site, package, faults):
+    def __init__(self, *, scenario_id, opt_in, scope, plan, cell, provider, site, package, faults,
+                 swept_transit_cross_track_m=None):
         if opt_in is not True or scenario_id not in PROFILES or scope['scenario_id'] != scenario_id:
             raise ValueError('phase_cell_explicit_scenario_opt_in_required')
         self.full_pack = scenario_id == FULL_SCENARIO
@@ -211,6 +264,7 @@ class PhaseCellScenario(CollectorScenario):
         self.scope, self.plan, self.cell, self.provider = scope, plan, cell, provider
         self.site, self.package = site, package
         self.stage = plan['staging']
+        self._swept_transit_cross_track_m = swept_transit_cross_track_m
         self.motion_evidence = SimpleNamespace(mc_battery=True, basis='ASSUMED_SIM')
         north, east = package.document['places']['poi:yard']
         self.direction = (north / hypot(north, east), east / hypot(north, east))
@@ -478,6 +532,19 @@ class PhaseCellScenario(CollectorScenario):
                   stage_timings_ms=timings)
         self.connection.mav.command_long_send(*args)
 
+    def _rtl_moving(self):
+        return self.full_pack and self.cell['action'] == 'return' and self.stage['command_speed_mps'] > 0
+
+    def _cross_track_limit(self, along, *, allow_ground):
+        stage = self.stage
+        swept = getattr(self, '_swept_transit_cross_track_m', None)
+        # HOME -> start only. From start through trigger/runout (or as soon as
+        # velocity control starts), and at all native/entry reads, use the signed gate.
+        if (swept is not None and not allow_ground and not self.crossing and not self.dispatched
+                and self._rtl_moving() and 0 <= along < stage['start_along_m']):
+            return max(stage['cross_track_m'], min(RTL_TRANSIT_CROSS_TRACK_M, swept))
+        return stage['cross_track_m']
+
     def _read_control_frame(self, *, require_floor=False, allow_ground=False, abort_on_stale=True):
         self.check()
         self.reader.raise_if_failed()
@@ -556,15 +623,18 @@ class PhaseCellScenario(CollectorScenario):
         fence_ok = (hypot(north - fence_ne[0], east - fence_ne[1]) <= safety['geofence_radius_m']
                     and altitude - origin_alt <= safety['maximum_relative_altitude_m'])
         frame = StageFrame(radius, altitude - origin_alt, along, cross, local['vx'] * a + local['vy'] * b,
-                           speed, px4_mode(hb['custom_mode']), control or landing_native, corridor_ok, fence_ok, pct)
+                           speed, px4_mode(hb['custom_mode']), control or landing_native, corridor_ok, fence_ok, pct,
+                           cross_velocity_mps=-local['vx'] * b + local['vy'] * a)
         limit = self.stage['limit_along_m']
         speed = self.stage['command_speed_mps']
         lo = min(self.stage['start_along_m'], limit, 0)
         hi = max(self.stage['start_along_m'], limit, 0)
         beyond = (along < lo - self.stage['radius_tolerance_m'] or along > hi + self.stage['radius_tolerance_m']
                   or (self.crossing and not self.dispatched and (along > limit if speed > 0 else along < limit)))
-        if not corridor_ok or not finite(cross) or abs(cross) > self.stage['cross_track_m'] or beyond:
-            self.abort('route_fence', stream_ages_ms=stream_ages)
+        cross_limit = self._cross_track_limit(along, allow_ground=allow_ground)
+        if not corridor_ok or not finite(cross) or abs(cross) > cross_limit or beyond:
+            self.abort('route_fence', stream_ages_ms=stream_ages, along_m=along, cross_m=cross,
+                       cross_limit_m=cross_limit, package_corridor_ok=corridor_ok, beyond=beyond)
         if not fence_ok:
             self.abort('geofence', stream_ages_ms=stream_ages)
         return frame, state, now, point, (local, global_row)
@@ -853,6 +923,14 @@ class PhaseCellScenario(CollectorScenario):
         self.abort('staging_mode_unconfirmed')
 
     def start(self):
+        stage, target = self.stage, self.plan['target']
+        start, trigger, speed = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'command_speed_mps'))
+        runup = rtl_runup_screen(stage, target, self.scope['parameters']) if self._rtl_moving() else None
+        settle = RtlStartSettle()
+        if runup is not None:
+            self.mark('phase_cell_staging_runup_screen', cell_id=self.cell.get('cell_id'), **runup)
+            if runup['reason'] is not None:
+                self.abort('staging_runup_infeasible', runup=runup)
         origin = self.clock()
         if origin is None:
             self.abort('staging_clock_missing')
@@ -863,8 +941,6 @@ class PhaseCellScenario(CollectorScenario):
         self.route.mav.command_long_send(*self.target_peer, MAV_CMD_SET_MESSAGE_INTERVAL, 0, 0, HEARTBEAT_INTERVAL_US,
                                          0, 0, 0, 0, 0)
         self.mark('phase_cell_heartbeat_interval_request', message_id=0, interval_us=HEARTBEAT_INTERVAL_US)
-        stage, target = self.stage, self.plan['target']
-        start, trigger, speed = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'command_speed_mps'))
         deadline = time.monotonic() + stage['stage_deadline_s']
         self._staging_deadline = deadline
         self._staging_stale_since = None
@@ -890,6 +966,7 @@ class PhaseCellScenario(CollectorScenario):
         while time.monotonic() < deadline:
             next_frame, next_datum = self._read_staging_frame(abort_on_stale=False)
             if next_frame is None:
+                settle.update(None, False)
                 self._handle_staging_stale(phase='staging', deadline=deadline)
                 integral = self._integral_state()
                 integral.last_monotonic_s = None
@@ -930,14 +1007,32 @@ class PhaseCellScenario(CollectorScenario):
                 battery_ready = fault_observed
             at_start = (abs(frame.along_m - start) <= stage['radius_tolerance_m']
                         and abs(frame.height_m - target['height_m']) <= stage['height_tolerance_m'])
-            if battery_ready and at_start and speed:
-                self.crossing = True
+            if speed and not self.crossing:
+                ready = battery_ready and at_start
+                if runup is not None:
+                    # The widened signed position window is not usable run-up.
+                    # Require strict cross-track and enough actual distance before mode send.
+                    pose_ms = datum['local_boot_ms']
+                    eligible = (ready and abs(frame.cross_m) <= stage['cross_track_m']
+                                and frame.along_m <= runup['nominal_latest_start_m']
+                                and all(finite(v) and abs(v) <= RTL_START_SETTLE_MPS for v in (
+                                    frame.along_velocity_mps, frame.cross_velocity_mps)))
+                    ready = settle.update(pose_ms, eligible)
+                    if ready:
+                        self.mark('phase_cell_stage_settled', first_boot_ms=settle.since_ms, boot_ms=pose_ms,
+                                  dwell_ms=pose_ms - settle.since_ms, frame=asdict(frame))
+                if ready:
+                    self.crossing = True
             # Lead the loiter trigger by the AUTO.LOITER hand-over latency so the vehicle is at the plan's trigger point at the
             # command frame (observed PX4 mode confirm latency 0.36 s at 2 m/s moved the vehicle ~0.7 m past the trigger,
             # beyond the 0.82 m radius tolerance, in land-h83-moving). The strict entry-state check at the write is unchanged.
             lead = abs(speed) * LOITER_HANDOVER_LEAD_S
             crossed = frame.along_m + lead >= trigger if speed > 0 else frame.along_m - lead <= trigger
             if battery_ready and ((self.crossing and crossed) or (not speed and at_start)):
+                if runup is not None:
+                    self.mark('phase_cell_loiter_trigger', cell_id=self.cell.get('cell_id'),
+                              lead_s=runup['lead_s'], lead_m=lead, command_speed_mps=speed,
+                              command_margin_mps=runup['command_margin_mps'], frame=asdict(frame))
                 self.stage_mode(AUTO_LOITER, frame.mode)
                 self.dispatch(origin)
                 return
