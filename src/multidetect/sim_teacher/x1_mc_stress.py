@@ -8,7 +8,7 @@ from multidetect.autonomy.serialization import canonical_sha256, strict_json_loa
 from multidetect.autonomy.x1_mission_first import Quality
 from multidetect.autonomy.x1_visible_battery import _scalar
 from multidetect.autonomy.x1_sitl_policy import (
-    MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID, MC_RETURN_57_PROFILES,
+    MC_BATTERY_FAULT_PCT, MC_BATTERY_PROFILE_ID, MC_LONG_RETURN_PROFILE, MC_RETURN_57_PROFILES,
 )
 from multidetect.autonomy.x1_visible_calibration import _digest, chord_upper_m, position_truth_residual
 from multidetect.autonomy.x1_visible_flight import FlightPreview
@@ -174,6 +174,13 @@ def sign_mc_stress(
                                 "truth_vertical_error_m": abs(entry[2] - truth_altitude_m),
                                 "agl_lower_m": height - altitude_error, "agl_upper_m": height + altitude_error,
                                 "agl_limit_m": MAX_ENTRY_AGL_M}
+        if cap.profile_id == MC_LONG_RETURN_PROFILE:
+            limits = template["mc_continue_speed"]["value"]
+            diagnostics["entry"].update(
+                nominal_radius_m=nominal_radius, required_nominal_radius_m=limits["entry_radius_m"],
+                nominal_height_above_home_m=height,
+                required_nominal_height_above_home_m=limits["entry_height_above_home_m"],
+            )
     if rejected("entry_rejections", (
         ("altitude_error_bound_exceeded", 0 <= altitude_error <= 3),
         ("truth_vertical_error_exceeded", abs(entry[2] - truth_altitude_m) <= altitude_error),

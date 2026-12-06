@@ -202,7 +202,7 @@ def _load(speed):
 class ElectricalCounter:
     """Single boot and single pre-arm-observed epoch. Totals never reset on fault edges."""
 
-    def __init__(self):
+    def __init__(self, *, record_interval=None):
         self._ceiling = _load((MAX_SPEED,) * 4)
         self._boot = self._arm = self._last = None
         self._prearm = False
@@ -216,6 +216,7 @@ class ElectricalCounter:
         self._high = [0, 0]
         self._trace = sha256()
         self._history = deque(maxlen=256)
+        self._record_interval = record_interval
 
     def invalidate(self):
         self._invalid = True
@@ -289,6 +290,8 @@ class ElectricalCounter:
                 power, current, _ = self._ceiling
                 self._missing_us += dt_us
                 real_upper = (MAX_SPEED,) * 4
+            if self._record_interval is not None and dt_us > 0:
+                self._record_interval(sample.hrt_us - dt_us, sample.hrt_us, power)
             self._gap = False
             if previous is not None:
                 self._dt_hist[sum(dt_us >= edge for edge in DT_BUCKET_EDGES_US)] += 1
