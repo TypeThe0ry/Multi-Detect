@@ -57,7 +57,8 @@ def test_exact_scope_and_counter_legacy_pins():
         pins = pinned.retask_event_pins(variant)
         assert scope_api.digest((scope_api.ROOT / pins.bounds).read_bytes()) == pins.template_sha256
     shadow = scope_api.check_counter(scope_api.COUNTER_PATH, scope)
-    assert shadow.review_sha256 is None and shadow.scope_sha256 == scope['scope_sha256']
+    # The compute line's approval record for the exact manifest bytes is now present.
+    assert shadow.review_sha256 is not None and shadow.scope_sha256 == scope['scope_sha256']
     assert shadow.template_sha256 == scope_api.digest(scope_api.SCOPE_PATH.read_bytes())
 
 
