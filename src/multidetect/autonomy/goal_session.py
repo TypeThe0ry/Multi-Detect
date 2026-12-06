@@ -149,7 +149,7 @@ class GoalSession:
             self.phase = GoalPhase.RETURNING
         else:
             self.phase = GoalPhase.ACTIVE
-        if move is GoalMove.CONTINUE and obs.plan_finished:
+        if move is GoalMove.CONTINUE and (obs.plan_finished or obs.blocker is not Blocker.NONE):
             self.idle += 1
             if self.idle > self.config.max_idle:
                 override = "idle budget exhausted"
