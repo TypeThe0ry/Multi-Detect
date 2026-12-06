@@ -147,6 +147,8 @@ def synthetic_attempt(root):
     (inputs / 'scope.json').write_bytes(scope_api.SCOPE_PATH.read_bytes())
     (inputs / 'counter.json').write_bytes(scope_api.COUNTER_PATH.read_bytes())
     # Use the real pinned bytes for inputs, never have the verifier skip a pin.
+    if 'MULTIDETECT_RTF_WORLD_ROOT' not in os.environ:
+        pytest.skip('MULTIDETECT_RTF_WORLD_ROOT is not set')
     world = Path(os.environ['MULTIDETECT_RTF_WORLD_ROOT']) / (scope['world'] + '.sdf')
     base = scope_api.ROOT
     config = base / 'configs/scenarios/realworld/delta_tailsitter_gimbal_cam'
@@ -243,7 +245,8 @@ def test_synthetic_collection_round_trips_to_cli(tmp_path, capsys):
     assert result['contact']['state'] == 'certified'
     x1_longphase_audit.main([str(tmp_path), '--phase-cell'])
     out, = json.loads(capsys.readouterr().out)['attempts']
-    assert out['energy']['state'] == 'covered', out['energy']
+    assert out['energy']['state'] == 'unknown', out['energy']
+    assert not any(key.endswith(('_hj', '_wh')) or key == 'peak_pack_power_upper_w' for key in out['energy'])
     assert out['coverage'] == 'unknown' and out['reason'] == 'counter_review_pending'
     assert 'rtl_phases' not in out['energy']
     with (tmp_path / 'truth.jsonl').open('a') as stream:

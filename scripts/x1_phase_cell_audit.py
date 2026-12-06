@@ -295,4 +295,11 @@ def audit_attempt(attempt, *, phase_windows=None, ulog=None, esc_override=None):
     reason = (energy.get('reason') or ('counter_review_pending' if counter['review_sha256'] is None else None)
               or (phase.get('reason', 'rtl_phase_boundaries_missing')
                   if result['action'] == 'return' and phase.get('state') != 'observed_path_only' else None))
+    if reason is not None:
+        # Diagnostics only: no energy or power number may be read off an uncovered/unapproved audit.
+        numeric = ('energy_upper_hj', 'peak_pack_power_upper_w', 'energy_wh', 'duration_s', 'power_w')
+        energy = {key: value for key, value in energy.items() if key not in numeric and not key.endswith(('_hj', '_wh'))}
+        energy['state'] = 'unknown'
+        if isinstance(energy.get('rtl_phases'), dict):
+            energy['rtl_phases'] = {k: v for k, v in energy['rtl_phases'].items() if k in ('state', 'reason')}
     return dict(trace, energy=energy, coverage='observed_path_only' if reason is None else 'unknown', reason=reason)
