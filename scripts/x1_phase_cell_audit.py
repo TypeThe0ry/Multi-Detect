@@ -73,6 +73,51 @@ def _verify_pins(root, inputs, scope):
 
 
 
+def _identity_boot_bound(rows, prearm, identity, scope):
+    """Prove SitlIdentity.boot (<container_id>/<StartedAt>) belongs to this episode's container and PX4 process boot."""
+    boot = identity.boot
+    if not isinstance(boot, str):
+        return False
+    container_id, sep, started_at = boot.partition('/')
+    if not (sep == '/' and container_id and started_at):
+        return False
+    if 'identity_boot_sha256' in prearm:
+        if scope_api.digest(boot.encode()) != prearm['identity_boot_sha256']:
+            return False
+    started = [row for row in rows if row.get('message_type') == 'collector_container_started']
+    if (len(started) != 1 or started[0].get('container_id') != container_id
+            or started[0].get('image') != scope['image_id']):
+        return False
+    providers = [row for row in rows if row.get('message_type') == 'scenario_visible_provider']
+    if (len(providers) != 1 or providers[0].get('status') != 'bound'
+            or (providers[0].get('image_id'), providers[0].get('world_sha256'),
+                providers[0].get('model_sha256'), providers[0].get('bridge_sha256'))
+            != (identity.image_id, identity.world_sha256, identity.model_sha256, identity.bridge_sha256)):
+        return False
+    polls = [row for row in rows if row.get('message_type') == 'scenario_visible_truth_poll']
+    windows = []
+    for row in polls:
+        thread = row.get('thread')
+        if thread is not None and (not isinstance(thread, dict) or thread.get('container_id') != container_id):
+            return False
+        if row.get('event') == 'stream_window':
+            if not isinstance(thread, dict) or thread.get('container_id') != container_id:
+                return False
+            windows.append(row)
+    if not windows:
+        return False
+    boots = set()
+    for row in windows:
+        px4_boot = row.get('boot')
+        if not isinstance(px4_boot, str) or not px4_boot:
+            return False
+        boots.add(px4_boot)
+    if len(boots) != 1:
+        return False
+    px4_boot = next(iter(boots))
+    return scope_api.digest(f'{container_id}/{px4_boot}'.encode()) == prearm['boot_sha256']
+
+
 def _verify_raw_capture(root, rows, prearm, settle):
     boot = prearm['boot_sha256']
     truth = [row for row in rows if row.get('message_type') == 'scenario_visible_truth_sample']
@@ -245,31 +290,59 @@ def verify_attempt(attempt):
         sample = RawBatterySample(**{**raw_battery, 'identity': identity})
         stamp = FrameStamp(identity, last['frame_id'], last['frame_hrt_us'], last_ns // 1000,
                            0, parameter_sha, 0)
-        battery = SitlBatteryProducer(identity, identity.boot + '/episode-arm').produce(stamp, parameters, sample)
+        battery = (SitlBatteryProducer(identity, identity.boot + '/episode-arm').produce(stamp, parameters, sample)
+                   if isinstance(identity.boot, str) else None)
         reading = last.get('counter')
         # NativeHandoffPort timestamps immediately before entering send_native.
-        if (last['allowed'] is not True or last['reason'] is not None or last['generation'] != 0
-                or last['parameter_sha256'] != parameter_sha
-                or not sent <= last_ns <= last['receive_monotonic_ns'] <= command['ack_monotonic_ns']
-                or last['receive_monotonic_ns'] - last_ns > MAX_AGE_US * 1000
-                or (identity.image_id, identity.px4_revision, identity.world_sha256, identity.sysid, identity.compid)
-                    != (scope['image_id'], scope['px4_commit'], scope['world_sha256'], 1, 1)
-                or scope_api.digest(identity.boot.encode()) != prearm['boot_sha256']
-                or not isinstance(reading, dict)
-                or reading['process_boot_sha256'] != prearm['boot_sha256']
-                or reading['arm_us'] != bound['counter']['arm_us']
-                or not 0 <= last['frame_hrt_us'] - reading['source_us'] <= MAX_AGE_US
-                or not 0 <= last_ns // 1000 - reading['host_us'] <= MAX_AGE_US
-                or reading['used_hj_upper'] < bound['counter']['used_hj_upper']
-                or battery.b is None or list(battery.b) != last['battery_wh']
-                or last['elapsed_s'] < decision['elapsed_s']
-                or last_frame.battery_pct < initial['nominal_floor_pct']
-                or stage_rejection(last_frame, plan['staging'], cell, plan['target'],
-                                   floor=None, pad_radius=scope['pad']['radius_m'])
-                or reserve_rejection(elapsed_s=last['elapsed_s'], battery_lower_wh=battery.b[0],
-                                     counter_used_wh=reading['used_hj_upper'] / 36.0,
-                                     stage=plan['staging'], budget=budget, scope=scope)):
-            raise ValueError('phase_cell_precommand_reserve_unproven')
+        clauses = (
+            ('allowed', lambda: last['allowed'] is True),
+            ('reason', lambda: last['reason'] is None),
+            ('generation', lambda: last['generation'] == 0),
+            ('parameter_sha', lambda: last['parameter_sha256'] == parameter_sha),
+            ('timestamp_order', lambda: (
+                type(last['receive_monotonic_ns']) is int
+                and sent <= last_ns <= last['receive_monotonic_ns'] <= command['ack_monotonic_ns']
+            )),
+            ('frame_age', lambda: last['receive_monotonic_ns'] - last_ns <= MAX_AGE_US * 1000),
+            ('identity', lambda: (
+                identity.image_id, identity.px4_revision, identity.world_sha256, identity.sysid, identity.compid,
+            ) == (scope['image_id'], scope['px4_commit'], scope['world_sha256'], 1, 1)),
+            ('identity_boot', lambda: _identity_boot_bound(rows, prearm, identity, scope)),
+            ('counter_missing', lambda: isinstance(reading, dict)),
+            ('counter_boot_sha', lambda: reading.get('process_boot_sha256') == prearm['boot_sha256']),
+            ('counter_arm_us', lambda: reading.get('arm_us') == bound['counter']['arm_us']),
+            ('counter_hrt_age', lambda: (
+                type(last['frame_hrt_us']) is int and type(reading.get('source_us')) is int
+                and 0 <= last['frame_hrt_us'] - reading['source_us'] <= MAX_AGE_US
+            )),
+            ('counter_host_age', lambda: (
+                type(reading.get('host_us')) is int and 0 <= last_ns // 1000 - reading['host_us'] <= MAX_AGE_US
+            )),
+            ('counter_monotonic', lambda: (
+                type(reading.get('used_hj_upper')) is int
+                and reading['used_hj_upper'] >= bound['counter']['used_hj_upper']
+            )),
+            ('battery_unavailable', lambda: battery is not None and battery.b is not None),
+            ('battery_wh_mismatch', lambda: list(battery.b) == last['battery_wh']),
+            ('elapsed_monotonic', lambda: (
+                scope_api.finite(last['elapsed_s']) and last['elapsed_s'] >= decision['elapsed_s']
+            )),
+            ('battery_floor', lambda: (
+                type(last_frame.battery_pct) is int and last_frame.battery_pct >= initial['nominal_floor_pct']
+            )),
+            ('stage_rejection', lambda: not stage_rejection(
+                last_frame, plan['staging'], cell, plan['target'],
+                floor=None, pad_radius=scope['pad']['radius_m'],
+            )),
+            ('reserve_rejection', lambda: not reserve_rejection(
+                elapsed_s=last['elapsed_s'], battery_lower_wh=battery.b[0],
+                counter_used_wh=reading['used_hj_upper'] / 36.0,
+                stage=plan['staging'], budget=budget, scope=scope,
+            )),
+        )
+        for clause, ok in clauses:
+            if not ok():
+                raise ValueError(f'phase_cell_precommand_reserve_unproven:{clause}')
         bound = {**bound, 'frame_id': last['frame_id'], 'frame_hrt_us': last['frame_hrt_us'],
                  'frame_received_us': last_ns // 1000, 'counter': reading,
                  'raw_voltage_v': sample.voltage_v, 'raw_voltage_source_us': sample.source_us}

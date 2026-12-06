@@ -395,6 +395,7 @@ class PhaseCellScenario(CollectorScenario):
                         self.mark('phase_cell_prearm', parameters=self.provider.guards, peer=list(self.target_peer),
                                   scope_sha256=self.scope['scope_sha256'], px4_revision=self.provider.identity.px4_revision,
                                   boot_sha256=sha256(electrical._boot.encode()).hexdigest(),
+                                  identity_boot_sha256=sha256(self.provider.identity.boot.encode()).hexdigest(),
                                   truth_hrt_us=samples[-1].row['timestamp'], **battery)
                         return
             time.sleep(STREAM_PERIOD_S)

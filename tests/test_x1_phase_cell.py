@@ -556,7 +556,9 @@ def synthetic_attempt(root, *, full=False):
     write_json(inputs / 'iowa.provenance.json', dict(world_sha256=scope['world_sha256'], dem_sha256=scope['dem_sha256'],
                                                     bounds_sha256=scope_api.digest(survey.read_bytes())))
     write_json(inputs / 'source.json', dict(revision='1' * 40, files=dict.fromkeys(scope_api.SOURCE_FILES, '2' * 64)))
-    epoch, parameter = 'synthetic-container/123:456', 'a' * 64
+    container_id, px4_boot, parameter = 'c' * 64, '1:12345', 'a' * 64
+    epoch = f'{container_id}/{px4_boot}'
+    container_boot = f'{container_id}/2026-12-06T00:00:00Z'
     boot = scope_api.digest(epoch.encode())
     offset = 100_000_000
     contact_us, settle_us = 52_000_000, 57_000_000
@@ -569,6 +571,14 @@ def synthetic_attempt(root, *, full=False):
     def event(kind, **data):
         rows.append(dict(message_type=kind, **data))
 
+    event('collector_container_started', container='synthetic', container_id=container_id,
+          image=scope['image_id'], requested_image=scope['image_id'])
+    event('scenario_visible_provider', basis='ASSUMED_SIM', status='bound', parameter_sha256=parameter,
+          image_id=scope['image_id'], world_sha256=scope['world_sha256'],
+          model_sha256='a' * 64, bridge_sha256='b' * 64)
+    event('scenario_visible_truth_poll', event='started', thread=dict(container_id=container_id))
+    event('scenario_visible_truth_poll', event='stream_window', thread=dict(container_id=container_id),
+          boot=px4_boot)
     for i, hrt in enumerate(range(hrt_pre, settle_us + 1, 50_000), 1):
         ground = hrt < arm or hrt >= contact_us
         pose = dict(ref_alt=318.23, ref_lat=42.0, ref_lon=-93.0, x=0.0, y=0.0,
@@ -602,17 +612,18 @@ def synthetic_attempt(root, *, full=False):
     if full:
         parameters = BatteryReadback(0, parameter, 1800, 50, 6600, 4, 3.6, 4.05, True, True, True)
         identity = SitlIdentity(scope['image_id'], scope['px4_commit'], scope['world_sha256'], 'a' * 64,
-                                'b' * 64, 'isolated-sitl', 'synthetic', epoch, 1, 1)
+                                'b' * 64, 'isolated-sitl', 'synthetic', container_boot, 1, 1)
         sample = RawBatterySample(identity, hrt_frame, hrt_frame + offset, hrt_frame, 0, 'px4_hrt',
-                                  0, parameter, 0, epoch + '/episode-arm', 16.15, 0.002, 0,
+                                  0, parameter, 0, container_boot + '/episode-arm', 16.15, 0.002, 0,
                                   hrt_frame, 0, 1, 0, True, False, True)
         stamp = FrameStamp(identity, frame_id, hrt_frame, hrt_frame + offset, 0, parameter, 0)
-        b = SitlBatteryProducer(identity, epoch + '/episode-arm').produce(stamp, parameters, sample).b
+        b = SitlBatteryProducer(identity, container_boot + '/episode-arm').produce(stamp, parameters, sample).b
         init = dict(battery_readback=asdict(parameters), generation=0, initial_battery_pct=100,
                     battery_wire_ns=(hrt_pre + offset) * 1000)
         frame = replace(GOOD_FRAME, battery_pct=97)
     event('phase_cell_prearm', parameters=scope['parameters'], peer=[1, 1], scope_sha256=scope['scope_sha256'],
-          px4_revision=scope['px4_commit'], boot_sha256=boot, truth_hrt_us=hrt_pre,
+          px4_revision=scope['px4_commit'], boot_sha256=boot,
+          identity_boot_sha256=scope_api.digest(container_boot.encode()), truth_hrt_us=hrt_pre,
           receive_monotonic_ns=(hrt_pre + offset + 10_000) * 1000, **init)
     if not full:
         event('scenario_injected', scheduled_offset_ms=40000, observed_boot_ms=41000, origin_boot_ms=1000,
@@ -665,8 +676,12 @@ def test_synthetic_collection_round_trips_to_cli(tmp_path, capsys, full):
         audit.audit_attempt(tmp_path)
 
 
-@pytest.mark.parametrize('tamper', ['below_floor', 'stale_voltage', 'missing_counter'])
-def test_offline_rederives_battery_sufficiency_at_command_write(tmp_path, tamper):
+@pytest.mark.parametrize(('tamper', 'clause'), [
+    ('below_floor', 'reserve_rejection'),
+    ('stale_voltage', 'battery_unavailable'),
+    ('missing_counter', 'counter_missing'),
+])
+def test_offline_rederives_battery_sufficiency_at_command_write(tmp_path, tamper, clause):
     scope, cell, landing = synthetic_attempt(tmp_path, full=True)
     mavlink, = tmp_path.glob('flight/episodes/*/mavlink.jsonl')
     rows = [json.loads(line) for line in mavlink.read_text().splitlines()]
@@ -681,7 +696,7 @@ def test_offline_rederives_battery_sufficiency_at_command_write(tmp_path, tamper
     write_rows(mavlink, rows)
     _, result = collect.finalize(tmp_path, scope, cell, landing, None)
     assert result['status'] == 'aborted'
-    assert result['reason'] == 'archive_verification_failed:phase_cell_precommand_reserve_unproven'
+    assert result['reason'] == f'archive_verification_failed:phase_cell_precommand_reserve_unproven:{clause}'
 
 
 def test_reviewed_hrt_brackets_require_real_archived_ulog_endpoints(tmp_path, capsys):
@@ -1839,3 +1854,149 @@ def test_full_pack_staging_not_before_ms_enforced_by_scenario_and_audit(tmp_path
     _, result_early = collect.finalize(tmp_path, scope_a, cell_a, landing_a, None)
     assert result_early['status'] == 'aborted'
     assert result_early['reason'] == 'archive_verification_failed:phase_cell_nominal_full_pack_unproven'
+
+
+@pytest.mark.parametrize(('case', 'expected_clause'), [
+    ('allowed', 'allowed'),
+    ('reason', 'reason'),
+    ('generation', 'generation'),
+    ('parameter_sha', 'parameter_sha'),
+    ('timestamp_before_sent', 'timestamp_order'),
+    ('timestamp_after_ack', 'timestamp_order'),
+    ('frame_age', 'frame_age'),
+    ('identity', 'identity'),
+    ('identity_boot_no_sep', 'identity_boot'),
+    ('identity_boot_wrong_container', 'identity_boot'),
+    ('identity_boot_wrong_prearm_digest', 'identity_boot'),
+    ('identity_boot_missing_started', 'identity_boot'),
+    ('identity_boot_wrong_provider', 'identity_boot'),
+    ('identity_boot_missing_window', 'identity_boot'),
+    ('identity_boot_multi_px4_boot', 'identity_boot'),
+    ('identity_boot_wrong_px4_boot', 'identity_boot'),
+    ('identity_boot_wrong_poll_container', 'identity_boot'),
+    ('counter_missing', 'counter_missing'),
+    ('counter_boot_sha', 'counter_boot_sha'),
+    ('counter_arm_us', 'counter_arm_us'),
+    ('counter_hrt_age', 'counter_hrt_age'),
+    ('counter_host_age', 'counter_host_age'),
+    ('counter_monotonic', 'counter_monotonic'),
+    ('battery_unavailable', 'battery_unavailable'),
+    ('battery_wh_mismatch', 'battery_wh_mismatch'),
+    ('elapsed_monotonic', 'elapsed_monotonic'),
+    ('battery_floor', 'battery_floor'),
+    ('stage_rejection', 'stage_rejection'),
+    ('reserve_rejection', 'reserve_rejection'),
+])
+def test_precommand_reserve_every_named_clause(tmp_path, case, expected_clause):
+    from multidetect.sim_teacher.x1_sitl_electrical_counter import MAX_AGE_US
+
+    scope, cell, landing = synthetic_attempt(tmp_path, full=True)
+    mavlink, = tmp_path.glob('flight/episodes/*/mavlink.jsonl')
+    rows = [json.loads(line) for line in mavlink.read_text().splitlines()]
+    last, = (row for row in rows if row['message_type'] == 'phase_cell_precommand_reserve')
+    command, = (row for row in rows if row['message_type'] == 'scenario_native_command')
+    handoff, = (row for row in rows if row['message_type'] == 'scenario_native_handoff')
+    prearm, = (row for row in rows if row['message_type'] == 'phase_cell_prearm')
+    decision, = (row for row in rows if row['message_type'] == 'phase_cell_decision')
+    provider, = (row for row in rows if row['message_type'] == 'scenario_visible_provider')
+
+    if case == 'allowed':
+        last['allowed'] = False
+    elif case == 'reason':
+        last['reason'] = 'forced'
+    elif case == 'generation':
+        last['generation'] = 1
+    elif case == 'parameter_sha':
+        last['parameter_sha256'] = '0' * 64
+    elif case == 'timestamp_before_sent':
+        last['frame_id'] = str(command['sent_monotonic_ns'] - 1)
+    elif case == 'timestamp_after_ack':
+        last['receive_monotonic_ns'] = command['ack_monotonic_ns'] + 1
+    elif case == 'frame_age':
+        over = int(last['frame_id']) + MAX_AGE_US * 1000 + 1
+        last['receive_monotonic_ns'] = over
+        command['ack_monotonic_ns'] = over + 1
+        handoff['ack_monotonic_ns'] = over + 1
+        handoff['receive_monotonic_ns'] = over + 2
+    elif case == 'identity':
+        last['battery']['identity']['world_sha256'] = '0' * 64
+    elif case == 'identity_boot_no_sep':
+        last['battery']['identity']['boot'] = 'no-slash-boot'
+        last['battery']['arm_epoch'] = 'no-slash-boot/episode-arm'
+    elif case == 'identity_boot_wrong_container':
+        other_boot = 'd' * 64 + '/2026-12-06T00:00:00Z'
+        last['battery']['identity']['boot'] = other_boot
+        last['battery']['arm_epoch'] = other_boot + '/episode-arm'
+    elif case == 'identity_boot_wrong_prearm_digest':
+        prearm['identity_boot_sha256'] = '0' * 64
+    elif case == 'identity_boot_missing_started':
+        rows = [row for row in rows if row.get('message_type') != 'collector_container_started']
+    elif case == 'identity_boot_wrong_provider':
+        provider['bridge_sha256'] = '0' * 64
+    elif case == 'identity_boot_missing_window':
+        rows = [row for row in rows if not (
+            row.get('message_type') == 'scenario_visible_truth_poll' and row.get('event') == 'stream_window'
+        )]
+    elif case == 'identity_boot_multi_px4_boot':
+        rows.append(dict(message_type='scenario_visible_truth_poll', event='stream_window',
+                         thread=dict(container_id='c' * 64), boot='2:99999'))
+    elif case == 'identity_boot_wrong_px4_boot':
+        for row in rows:
+            if row.get('message_type') == 'scenario_visible_truth_poll' and row.get('event') == 'stream_window':
+                row['boot'] = '9:99999'
+    elif case == 'identity_boot_wrong_poll_container':
+        for row in rows:
+            if row.get('message_type') == 'scenario_visible_truth_poll' and row.get('event') == 'started':
+                row['thread']['container_id'] = 'd' * 64
+    elif case == 'counter_missing':
+        del last['counter']
+    elif case == 'counter_boot_sha':
+        last['counter']['process_boot_sha256'] = '0' * 64
+    elif case == 'counter_arm_us':
+        last['counter']['arm_us'] += 1
+    elif case == 'counter_hrt_age':
+        last['counter']['source_us'] = last['frame_hrt_us'] - MAX_AGE_US - 1
+    elif case == 'counter_host_age':
+        last['counter']['host_us'] = int(last['frame_id']) // 1000 - MAX_AGE_US - 1
+    elif case == 'counter_monotonic':
+        last['counter']['used_hj_upper'] -= 1
+    elif case == 'battery_unavailable':
+        last['battery']['source_us'] -= MAX_AGE_US + 1
+    elif case == 'battery_wh_mismatch':
+        last['battery_wh'][0] = round(last['battery_wh'][0] + 0.1, 1)
+    elif case == 'elapsed_monotonic':
+        last['elapsed_s'] = decision['elapsed_s'] - 0.001
+    elif case == 'battery_floor':
+        last['frame']['battery_pct'] = scope['initial_battery']['nominal_floor_pct'] - 1
+    elif case == 'stage_rejection':
+        last['frame']['mode'] = [6, 0]
+    elif case == 'reserve_rejection':
+        last['counter']['used_hj_upper'] = ceil((last['battery_wh'][0] - 67.056) * 36)
+    else:
+        raise AssertionError(case)
+
+    write_rows(mavlink, rows)
+    _, result = collect.finalize(tmp_path, scope, cell, landing, None)
+    assert result['status'] == 'aborted'
+    assert result['reason'] == f'archive_verification_failed:phase_cell_precommand_reserve_unproven:{expected_clause}'
+
+
+def test_precommand_reserve_accepts_archived_flight_without_prearm_identity_boot_sha256(tmp_path):
+    """Archives recorded before prearm emitted identity_boot_sha256 still verify via container+process boot chain."""
+    scope, cell, landing = synthetic_attempt(tmp_path, full=True)
+    mavlink, = tmp_path.glob('flight/episodes/*/mavlink.jsonl')
+    rows = [json.loads(line) for line in mavlink.read_text().splitlines()]
+    prearm, = (row for row in rows if row['message_type'] == 'phase_cell_prearm')
+    del prearm['identity_boot_sha256']
+    write_rows(mavlink, rows)
+    _, result = collect.finalize(tmp_path, scope, cell, landing, None)
+    assert result['status'] == 'collected', result['reason']
+
+    # Removing the container-to-process-boot cryptographic link must still fail closed.
+    rows = [row for row in rows if not (
+        row.get('message_type') == 'scenario_visible_truth_poll' and row.get('event') == 'stream_window'
+    )]
+    write_rows(mavlink, rows)
+    _, rejected = collect.finalize(tmp_path, scope, cell, landing, None)
+    assert rejected['status'] == 'aborted'
+    assert rejected['reason'] == 'archive_verification_failed:phase_cell_precommand_reserve_unproven:identity_boot'
