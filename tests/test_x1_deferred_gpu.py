@@ -439,6 +439,9 @@ def _build_deferred_tick(boundary, monkeypatch, *, mode, tamper=False):
         return preview
 
     def produce(f, req, r, *, offered=None, decision=None, source_only=False):
+        if source_only:
+            assert slot.prepared is None and slot.end is None
+            return offered.build_motion_proof(live, decision, f)
         offer = preview_retask(live, f, req, r, offered=offered, **context)
         if decision is None or offer is None:
             return offer
