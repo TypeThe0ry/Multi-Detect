@@ -973,6 +973,11 @@ class PhaseCellScenario(CollectorScenario):
         max_age_ns = MAX_AGE_US * 1000
 
         for attempt in range(1, max_attempts + 1):
+            # Let the persistent uORB poller commit a fresh raw-voltage/reset sample BEFORE the proof frame is taken
+            # (0 ms when already fresh; bounded wait; never accepts a stale/missing sample: FrameStamp.age still vetoes).
+            wait_fresh = getattr(self.provider, 'wait_for_fresh_uorb', None)
+            if callable(wait_fresh):
+                wait_fresh()
             t_start = time.monotonic_ns()
             frame, state, now, point, _ = self.read_frame(require_floor=True)
             t_frame = time.monotonic_ns()
