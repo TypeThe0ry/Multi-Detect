@@ -893,10 +893,8 @@ class SitlVisibleProvider:
                     if not self._run_uorb_stream(docker, container_id):
                         return
                 except (*_READ_ERRORS, TimeoutError):
-                    if not self.stop.is_set():
-                        with self.lock:
-                            seen_wake = self._uorb_wake_seq
-                        self._wait_poll_cycle(seen_wake)
+                    # Back off so a persistently failing docker exec cannot respawn ~25 times per second under load.
+                    self.stop.wait(0.5)
             return
 
         def read_topic(topic):
