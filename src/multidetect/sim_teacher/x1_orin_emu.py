@@ -12,6 +12,13 @@ from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
 DEVICE = "orin-emu"
+UNBOUND_GOAL_BASIS = "simulated_throttle_estimated_rates_not_assumed_sim_bound"
+# TODO: empty this allowlist once these scenarios use the canonical bounded admission.
+UNBOUND_GOAL_CASES = {
+    "target_lost": "occlusion",
+    "wind_step": "weather",
+    "no_fly": "nofly",
+}
 CHECKPOINT_NAME = "lfm3-omni-2b-Q5_K_M.gguf"
 MMPROJ_NAME = "mmproj-lfm3-omni-2b-Q8_0.gguf"
 CAP_BYTES = 3_500_000_000
