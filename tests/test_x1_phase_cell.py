@@ -1,9 +1,12 @@
-"""CPU contracts for the isolated phase-cell collector and exact archive replay."""
+"""Offline contracts for the isolated phase-cell collector and exact archive replay."""
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+import fcntl
 import json
 import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -66,6 +69,9 @@ def test_exact_scope_and_counter_legacy_pins():
 
 
 def test_phase_cell_cli_requires_both_opt_ins(tmp_path, monkeypatch, capsys):
+    from scripts.realworld import x1_gpu
+
+    monkeypatch.setattr(x1_gpu, 'select', lambda *a, **kw: pytest.fail('offline CLI attempted GPU selection'))
     assert collect.main(['--list-cells']) == 0
     assert len(json.loads(capsys.readouterr().out)['cells']) == 18
     assert collect.main(['--list-cells', '--scenario-id', scope_api.FULL_SCENARIO]) == 0
@@ -323,11 +329,13 @@ def test_reviewed_hrt_brackets_require_real_archived_ulog_endpoints(tmp_path, ca
         audit.audit_attempt(tmp_path, phase_windows=windows_path, ulog=ulog)
 
 
-def test_offline_prepare_binds_owned_cpu_iowa_configuration(tmp_path, monkeypatch):
+def test_offline_prepare_preserves_owned_iowa_configuration(tmp_path, monkeypatch):
     if 'MULTIDETECT_RTF_WORLD_ROOT' not in os.environ:
         pytest.skip('MULTIDETECT_RTF_WORLD_ROOT is not set')
     from scripts import run_x1_autonomy_demo as demo
+    from scripts.realworld import x1_gpu
 
+    monkeypatch.setattr(x1_gpu, 'select', lambda *a, **kw: pytest.fail('offline prepare attempted GPU selection'))
     scope = scope_api.checked_scope()
     monkeypatch.setattr(demo, '_verified_site_bounds', lambda *_: {
         'dem_sha256': scope['dem_sha256'], 'obstacle_coverage': [-1200, 1200, -1200, 1200, 200, 500],
@@ -341,11 +349,145 @@ def test_offline_prepare_binds_owned_cpu_iowa_configuration(tmp_path, monkeypatc
     args = SimpleNamespace(slot=7, scenario_id=scope_api.SCENARIO, enable_sitl_phase_cell=True)
     counter = scope_api.check_counter(scope_api.COUNTER_PATH, scope)
     cfg, mission, policy, scenario = collect._prepare_live(args, tmp_path, scope, plan, cell, counter, bounds, receipt)
-    assert cfg.attach_container is None and cfg.gpu_render is False and cfg.steps_per_episode == 0
+    assert cfg.attach_container is None and cfg.steps_per_episode == 0
     assert (cfg.image, cfg.px4_profile, cfg.seed, cfg.takeoff_altitude_m) == (scope['image_id'], 'pinned', 91000, 84)
     assert cfg.keep_px4_ulog and not cfg.compress_mavlink
     assert mission['targets'] == [] and policy.vtol_hover_mission
     assert scenario.faults[0].at_ms == scope['inherited_physical_inputs']['at_ms']
+
+
+@pytest.mark.parametrize('blocked', [None, 'gpu', 'lease', 'admission'])
+def test_live_collector_binds_owned_gpu_iowa_configuration_and_admission(tmp_path, monkeypatch, blocked):
+    world_root = os.environ.get('MULTIDETECT_RTF_WORLD_ROOT')
+    if world_root is None:
+        pytest.skip('MULTIDETECT_RTF_WORLD_ROOT is not set')
+    from scripts import collect_sim_teacher_episodes as runner, run_x1_autonomy_demo as demo, sitl_lock
+    from scripts.realworld import collection_guard, long_range_flight, x1_gpu, x1_lock, x1_resume
+
+    scope = scope_api.checked_scope(scenario_id=scope_api.FULL_SCENARIO)
+    image = scope['image_id']
+    lock_root = tmp_path / 'gpu-locks'
+    lock_root.mkdir()
+    monkeypatch.setenv('RTF_MATRIX_GPU_LOCK_ROOT', str(lock_root))
+    monkeypatch.setenv('MULTIDETECT_SIM_ALLOW_GPUS', '1')
+    monkeypatch.setenv('MULTIDETECT_SIM_LISTEN_HOST', '127.0.0.1')
+    monkeypatch.delenv(sitl_lock.SITL_LOCK_HELD_ENV, raising=False)
+    monkeypatch.setattr(long_range_flight, 'SITL_PYTHON', sys.executable)
+    monkeypatch.setattr(demo, '_verified_site_bounds', lambda *_: {
+        'dem_sha256': scope['dem_sha256'], 'obstacle_coverage': [-1200, 1200, -1200, 1200, 200, 500],
+        'obstacles': [],
+    })
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    (tmp_path / 'flight').mkdir()
+    plan, cell = put_plan(inputs, scope)
+    bounds = write_json(inputs / 'iowa.site-bounds.json', {})
+    receipt = write_json(inputs / 'iowa.provenance.json', {})
+    args = SimpleNamespace(slot=7, scenario_id=scope['scenario_id'], enable_sitl_phase_cell=True,
+                           world_root=Path(world_root))
+    counter = scope_api.check_counter(scope_api.FULL_COUNTER_PATH, scope)
+    selection = {'gpu_index': 1, 'gpu_uuid': 'GPU-test'}
+    events = []
+
+    @contextmanager
+    def demo_lock(path):
+        assert path == x1_lock.LOCK
+        events.append('demo_lock')
+        yield
+
+    class SlotLock:
+        def __init__(self, *, label, slots, slot, retry_s):
+            assert (label, slots, slot, retry_s) == (args.scenario_id, 8, 7, 20.0)
+            self.slot = slot
+
+        def acquire(self, *, wait):
+            assert wait is False
+            events.append('slot_lock')
+
+        def release(self):
+            events.append('release')
+
+    def image_check(requested):
+        assert requested == image
+        events.append('image')
+        return image
+
+    def flight_gate(slots):
+        assert slots == (7,)
+        events.append('gate')
+
+    def select(status, *, skip_leased):
+        assert status == tmp_path / 'GPU-PREFLIGHT.json' and skip_leased is True
+        assert os.environ[sitl_lock.SITL_LOCK_HELD_ENV] == '1'
+        events.append('select')
+        write_json(status, {'state': 'WAITING'} if blocked == 'gpu' else {'state': 'READY', **selection})
+        if blocked == 'gpu':
+            raise x1_gpu.GPUUnavailable('mock GPU unavailable')
+        return selection
+
+    def assert_lease_held():
+        with (lock_root / 'GPU-test.lock').open('ab') as contender, pytest.raises(BlockingIOError):
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    admission = {'start_load': 1.0, 'waited_s': 0, **selection}
+
+    def admit(output, gpu, config, uuid):
+        assert (output, gpu, config, uuid) == (tmp_path, 1, collection_guard.environment_settings(), 'GPU-test')
+        assert_lease_held()
+        events.append('admit')
+        write_json(output / 'GPU-STATUS.json', {'state': 'WAITING'} if blocked == 'admission' else admission)
+        if blocked == 'admission':
+            raise collection_guard.GateTimeout('mock admission declined')
+        return admission
+
+    def run_episode(cfg, truth, index, *, land_after_route, policy_override, x1_scenario):
+        events.append('episode')
+        assert_lease_held()
+        assert json.loads((tmp_path / 'GPU-ADMISSION.json').read_bytes()) == admission
+        assert (cfg.gpu_render, cfg.gpu_device, cfg.gpu_devices) == (True, '1', ('1',))
+        assert (cfg.image, cfg.requested_image, cfg.attach_container, cfg.steps_per_episode) == (image, image, None, 0)
+        assert (truth, index, land_after_route) == (Path(cfg.truth), 0, True)
+        assert cfg.keep_px4_ulog and not cfg.compress_mavlink and policy_override.vtol_hover_mission
+        assert x1_scenario.faults == ()
+        assert os.environ['X1_TRUTH_RAW_LOG'] == str(tmp_path / 'truth.jsonl')
+        assert os.environ['X1_ESC_RAW_LOG'] == str(tmp_path / 'esc.jsonl')
+        command = runner.docker_command(cfg)
+        assert command[command.index('--gpus') + 1] == 'device=1'
+        assert {'NVIDIA_VISIBLE_DEVICES=1', 'EGL_PLATFORM=surfaceless',
+                'NVIDIA_DRIVER_CAPABILITIES=graphics,utility,compute', 'LIBGL_ALWAYS_SOFTWARE=0'} <= set(command)
+        raise RuntimeError('mock episode failed')
+
+    monkeypatch.setattr(x1_lock, 'demo_flight_lock', demo_lock)
+    monkeypatch.setattr(x1_resume, 'image_check', image_check)
+    monkeypatch.setattr(x1_resume, 'flight_gate', flight_gate)
+    monkeypatch.setattr(sitl_lock, 'SitlLock', SlotLock)
+    monkeypatch.setattr(x1_gpu, 'select', select)
+    monkeypatch.setattr(collection_guard, 'x1_start', admit)
+    monkeypatch.setattr(runner, 'run_episode', run_episode)
+    error, match = {None: (RuntimeError, 'mock episode failed'),
+                    'gpu': (x1_gpu.GPUUnavailable, 'mock GPU unavailable'),
+                    'lease': (BlockingIOError, None),
+                    'admission': (collection_guard.GateTimeout, 'mock admission declined')}[blocked]
+    with (lock_root / 'GPU-test.lock').open('ab') as contender:
+        if blocked == 'lease':
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(error, match=match) as failure:
+            collect._launch(args, tmp_path, scope, plan, cell, counter, bounds, receipt)
+        # On every path the collector released any acquired GPU lease.
+        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    expected = ['demo_lock', 'image', 'gate', 'slot_lock', 'select']
+    evidence = {'GPU-PREFLIGHT.json'}
+    if blocked in (None, 'admission'):
+        expected.append('admit')
+        evidence.add('GPU-STATUS.json')
+    if blocked is None:
+        expected.append('episode')
+        evidence.add('GPU-ADMISSION.json')
+    assert events == [*expected, 'release']
+    assert sitl_lock.SITL_LOCK_HELD_ENV not in os.environ
+    _, result = collect.finalize(tmp_path, scope, cell, None, str(failure.value))
+    assert result['status'] == 'aborted' and result['retries'] == 0
+    assert result['gpu_evidence'] == {name: collect.artifact(tmp_path / name, tmp_path) for name in evidence}
 
 
 def test_exact_full_pack_scope_counter_and_legacy_bytes():
