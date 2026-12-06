@@ -1057,7 +1057,8 @@ def make_scenario(args, mission, steps, record):
             from multidetect.sim_teacher.x1_goal_model import make_post_goal
 
             built.attach_goal(compact_reply=make_post_goal(args.decision_port, orin_emu=getattr(args, "orin_emu", None),
-                                                           record=lambda row: built.record(row)),
+                                                           record=lambda row: built.record(row),
+                                                           context=lambda: (built.battery_pct(), built._goal_state.get("return_source"))),
                               config=gs.COMPACT_CONFIGS[scenario_name], replan=gs.no_candidate, home_ne=home_ne)
         else:
             built.attach_goal(gs.DECIDERS.get(scenario_name), config=gs.CONFIGS.get(scenario_name) or None,

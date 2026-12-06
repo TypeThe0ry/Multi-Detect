@@ -14,24 +14,22 @@ from collections.abc import Callable
 from urllib.request import Request, urlopen
 
 
-def goal_user_content(obs, session) -> str:
-    cfg = session.config
-    return json.dumps({
-        "blocker": obs.blocker.value, "detail": obs.detail, "plan_finished": obs.plan_finished,
-        "energy_margin_wh": obs.energy_margin_wh, "time_margin_s": obs.time_margin_s,
-        "waits_left": max(0, cfg.max_waits - session.waits),
-        "degrades_left": max(0, cfg.max_degrades - session.degrades),
-        "max_wait_s": cfg.max_wait_s,
-    }, sort_keys=True, separators=(",", ":"))
+def goal_user_content(obs, session, context=None) -> str:
+    """The exact goal observation text shared with FL19 training (``goal_prompt``)."""
+    from multidetect.autonomy.goal_prompt import render_goal_observation
+
+    battery_pct, source = context() if context is not None else (None, None)
+    return render_goal_observation(obs, waits_used=session.waits, degrades_used=session.degrades,
+                                   battery_pct=battery_pct, estimate_source=source, config=session.config)
 
 
-def make_post_goal(port: int, *, orin_emu=None, record: Callable[[dict], None] | None = None,
+def make_post_goal(port: int, *, orin_emu=None, record: Callable[[dict], None] | None = None, context=None,
                    timeout_s: float = 30.0, max_tokens: int = 32, opener=urlopen):
     latencies: list[dict] = []
 
     def post_goal(obs, session, *, system_prompt, response_schema):
         body = {"messages": [{"role": "system", "content": system_prompt},
-                             {"role": "user", "content": goal_user_content(obs, session)}],
+                             {"role": "user", "content": goal_user_content(obs, session, context)}],
                 "temperature": 0, "max_tokens": max_tokens,
                 "response_format": {"type": "json_schema",
                                     "json_schema": {"name": "goal_turn", "strict": True, "schema": response_schema}}}

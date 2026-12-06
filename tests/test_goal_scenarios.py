@@ -131,6 +131,8 @@ def test_compact_weather_model_waits_then_budget_forces_return(monkeypatch):
     turns = [r for r in rows if r["message_type"] == "goal_compact_turn"]
     assert len(turns) == 3 and all(r["goal_action"]["kind"] == "wait" for r in turns)
     assert "Altair goal planner" in seen[0]["messages"][0]["content"]
+    user = seen[0]["messages"][1]["content"]
+    assert user.startswith("goal:\nplan_finished=false") and "blocker=weather" in user and "waits_used=0/2" in user
     assert seen[0]["response_format"]["json_schema"]["schema"]
 
 
