@@ -1470,7 +1470,8 @@ class CollectorScenario:
         boot_ms = clock() if clock is not None else None
         if timeline is None or boot_ms is None:
             return None
-        kinds = {"wind_step": ("weather", "wind_step_observed"), "target_lost": ("occluded", "target_lost_observed")}
+        kinds = {"wind_step": ("weather", "wind_step_observed"), "target_lost": ("occluded", "target_lost_observed"),
+                 "no_fly": ("no_fly", "no_fly_observed")}
         for index in sorted(self.processed_events):
             fault = self.faults[index]
             if fault.kind in kinds and boot_ms - timeline.origin < fault.end_ms:
@@ -1486,6 +1487,16 @@ class CollectorScenario:
         native = self.native
         returning = native is not None and native.confirmed("return", "land-now")
         landed = returning and native.landed() is not None
+        # PX4's own ON_GROUND report counts too, but only after the vehicle was seen airborne and the goal is returning.
+        reader = getattr(self, "reader", None)
+        if reader is not None:
+            if getattr(frame, "armed_in_air", False) is True:
+                goal["airborne"] = True
+            ess = self._fresh_sample("EXTENDED_SYS_STATE", max_age_ms=2000, state=reader.latest_control_state(),
+                                     now_ns=time.monotonic_ns())
+            if (goal.get("airborne") and ess is not None and ess.get("landed_state") == 1
+                    and goal["session"].phase.value in ("returning", "complete")):
+                landed = True
         # A battery drop observed from PX4 telemetry is a real low-energy event, whatever X1 decides.
         low_event = any(self.faults[i].kind == "battery_drop" for i in self.processed_events)
         active = self._goal_active_blocker()
