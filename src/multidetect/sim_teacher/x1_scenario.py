@@ -1417,7 +1417,8 @@ class CollectorScenario:
                     self.tick(index, gimbal, step_boundary=True, retask_gimbal_ready=retask_gimbal_ready,
                               _boundary_waits=_boundary_waits - 1)
 
-    def attach_goal(self, decider=None, *, config=None, replan=None, home_ne=None, compact_reply=None):
+    def attach_goal(self, decider=None, *, config=None, replan=None, home_ne=None, compact_reply=None,
+                    observation_radius_m=None):
         """Opt in: observe the flight through GoalHost; done only after landing is confirmed.
 
         The X1 decision executor still owns every route write.  The goal layer
@@ -1430,6 +1431,7 @@ class CollectorScenario:
 
         self._goal_state = {}
         self.goal_home_ne = home_ne
+        self.goal_observation_radius_m = observation_radius_m  # None: the mission has no observation range
         started = time.monotonic()
         port = X1GoalPort(lambda: self._goal_state,
                           start_native_return=lambda reason: self.record(
@@ -1567,18 +1569,24 @@ class CollectorScenario:
         decide.compact_reply = compact_reply
         return decide
 
-    def _goal_target_in_zone(self):
-        """True when the uploaded no-fly circle covers the mission's destination (the last repositioned target)."""
+    def _goal_zone_relation(self):
+        """"inside": the uploaded no-fly circle covers the mission destination (the last repositioned target);
+        "intersect": it only overlaps the observation range around that destination; None: neither is established."""
         zone = getattr(self, "fence_centre_ne", None)
         if zone is None or self.fence_home_ne is None:
-            return False
+            return None
         targets = [step.command.target_ned[:2] for step in self.fence_steps
                    if step.command is not None and step.command.kind in {"reposition", "mc_reposition"}]
         if not targets:
-            return False
+            return None
         n, e = targets[-1]
-        target = (self.fence_home_ne[0] + n, self.fence_home_ne[1] + e)
-        return math.dist(target, zone[0]) <= zone[1]
+        distance = math.dist((self.fence_home_ne[0] + n, self.fence_home_ne[1] + e), zone[0])
+        if distance <= zone[1]:
+            return "inside"
+        radius = getattr(self, "goal_observation_radius_m", None)
+        if radius is not None and distance <= zone[1] + radius:
+            return "intersect"
+        return None
 
     def _goal_active_blocker(self):
         """A blocker only from a fault window that PX4/the tracker has actually shown, while it lasts."""
@@ -1587,10 +1595,11 @@ class CollectorScenario:
         boot_ms = clock() if clock is not None else None
         if timeline is None or boot_ms is None:
             return None
-        from multidetect.autonomy.goal_scenarios import NO_FLY_OBSERVED, NO_FLY_TARGET_INSIDE
+        from multidetect.autonomy.goal_scenarios import NO_FLY_OBSERVED, NO_FLY_OBSERVATION_INTERSECT, NO_FLY_TARGET_INSIDE
 
         kinds = {"wind_step": ("weather", "wind_step_observed"), "target_lost": ("occluded", "target_lost_observed"),
-                 "no_fly": ("no_fly", NO_FLY_TARGET_INSIDE if self._goal_target_in_zone() else NO_FLY_OBSERVED)}
+                 "no_fly": ("no_fly", {"inside": NO_FLY_TARGET_INSIDE, "intersect": NO_FLY_OBSERVATION_INTERSECT,
+                                      None: NO_FLY_OBSERVED}[self._goal_zone_relation()])}
         for index in sorted(self.processed_events):
             fault = self.faults[index]
             if fault.kind in kinds and boot_ms - timeline.origin < fault.end_ms:

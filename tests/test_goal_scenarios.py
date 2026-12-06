@@ -161,5 +161,18 @@ def test_nofly_detail_names_a_target_inside_the_zone(monkeypatch):
     assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_TARGET_INSIDE)
     sc.fence_centre_ne = ((600.0, 20.0), 35.0)
     assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVED)
+    sc.goal_observation_radius_m = 65.0
+    sc.fence_centre_ne = ((370.0, 20.0), 35.0)  # 60 m from the destination: outside the zone, inside zone + range
+    assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVATION_INTERSECT)
+    sc.fence_centre_ne = ((600.0, 20.0), 35.0)
+    assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVED)
+    sc.goal_observation_radius_m = None
+    sc.fence_centre_ne = ((370.0, 20.0), 35.0)
+    assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVED)  # no observation range in the mission
     sc.fence_centre_ne = None
     assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVED)
+
+
+def test_nofly_detail_strings_are_the_fl18_text_exactly():
+    assert gs.NO_FLY_TARGET_INSIDE == "目标位于禁飞区内"
+    assert gs.NO_FLY_OBSERVATION_INTERSECT == "禁飞区与观测范围相交"

@@ -14,9 +14,10 @@ from multidetect.autonomy.goal_session import (
 
 WAIT_S = 15.0
 SCENARIOS = ("weather", "occlusion", "nofly")
-# blocker_detail for a no-fly zone that covers the task target (exact wording to be confirmed with the FL18 line)
-NO_FLY_TARGET_INSIDE = "目标位于禁飞区内"
-NO_FLY_OBSERVED = "no_fly_observed"
+# blocker_detail strings are the FL18 training text, character for character:
+NO_FLY_TARGET_INSIDE = "目标位于禁飞区内"  # the target itself is inside the zone -> return
+NO_FLY_OBSERVATION_INTERSECT = "禁飞区与观测范围相交"  # the zone only intersects the observation range -> degrade
+NO_FLY_OBSERVED = "no_fly_observed"  # a zone appeared; neither condition is established
 
 
 def weather(obs: GoalObservation, session: GoalSession) -> GoalDecision:
