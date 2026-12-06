@@ -99,7 +99,7 @@ def constrained_json_schema(tools, menu_plan=None):
 
 def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_decision=False,
                     retask_cpu_decision=False, retask_deferred=False, retask_deferred_gpu=False,
-                    constrained_json=False, decision_device=None):
+                    constrained_json=False, decision_device=None, orin_emu=None):
     """Return a backend that can synchronously audit each outbound model turn."""
     if retask_deferred_gpu and (retask_cpu_decision or retask_deferred or fl17_cpu_decision):
         raise ValueError("retask_deferred_gpu is mutually exclusive with CPU decision flags")
@@ -109,6 +109,12 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
         if decision_device == "cpu":
             raise ValueError("retask_deferred_gpu requires GPU decision device")
         decision_device = "gpu"
+    if orin_emu is not None:
+        if decision_device == "cpu" or retask_cpu_decision or retask_deferred or fl17_cpu_decision:
+            raise ValueError("orin-emu requires a GPU decision backend")
+        from .x1_orin_emu import DEVICE, paced_completion
+
+        decision_device = DEVICE
     retask_budget = retask_cpu_decision or retask_deferred_gpu
     deferred = retask_deferred or retask_deferred_gpu
     latencies_lock = Lock()
@@ -177,9 +183,13 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
         started_ns = time.monotonic_ns()
         wire = None
         backend_error = None
+        pacing = {}
         try:
-            with urlopen(req, timeout=timeout_s) as response:
-                wire = json.loads(response.read(65_536))["choices"][0]["message"]["content"]
+            if orin_emu is None:
+                with urlopen(req, timeout=timeout_s) as response:
+                    wire = json.loads(response.read(65_536))["choices"][0]["message"]["content"]
+            else:
+                wire = paced_completion(req, timeout_s=timeout_s, profile=orin_emu, audit=pacing)
         except Exception as exc:
             if audit is not None:
                 backend_error = {"type": type(exc).__name__, "message": str(exc)}
@@ -197,7 +207,7 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
                             latency_ms=latency_ms,
                             **({"http_timeout_s": timeout_s} if fl17_cpu_decision or retask_budget else {}),
                             **({"decision_device": decision_device} if decision_device is not None else {}),
-                            model_output=wire if backend_error is None else None, backend_error=backend_error)
+                            model_output=wire if backend_error is None else None, backend_error=backend_error, **pacing)
         return wire
 
     def pop_turn_latencies_ms(request_id):
@@ -311,12 +321,12 @@ class DecisionTick:
             raise ValueError("mission-first requires a durable event sink")
         if retask_deferred_gpu and (retask_cpu_decision or retask_deferred or fl17_cpu_decision):
             raise ValueError("retask_deferred_gpu is mutually exclusive with CPU decision flags")
-        if decision_device is not None and decision_device not in ("cpu", "gpu"):
-            raise ValueError("decision_device must be 'cpu' or 'gpu'")
+        if decision_device is not None and decision_device not in ("cpu", "gpu", "orin-emu"):
+            raise ValueError("unknown decision_device")
         if retask_deferred_gpu:
             if decision_device == "cpu":
                 raise ValueError("retask_deferred_gpu requires GPU decision device")
-            decision_device = "gpu"
+            decision_device = decision_device or "gpu"
         retask_budget = retask_cpu_decision or retask_deferred_gpu
         deferred = retask_deferred or retask_deferred_gpu
         self._mission_first_event = mission_first_event
