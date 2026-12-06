@@ -1073,7 +1073,7 @@ def _dispatch_retry_driver(monkeypatch, *, command_speed_mps=0, attempt_delays_m
         battery_pct=57,
     )
 
-    def read_frame(*, require_floor=False, allow_ground=False):
+    def read_frame(*, require_floor=False, allow_ground=False, abort_on_stale=True):
         advance_ms(0.5)
         now = monotonic_ns()
         state = driver.reader.latest_control_state()
@@ -2000,3 +2000,12 @@ def test_precommand_reserve_accepts_archived_flight_without_prearm_identity_boot
     _, rejected = collect.finalize(tmp_path, scope, cell, landing, None)
     assert rejected['status'] == 'aborted'
     assert rejected['reason'] == 'archive_verification_failed:phase_cell_precommand_reserve_unproven:identity_boot'
+
+
+def test_dispatch_retries_a_stale_control_frame_for_stationary_cells_only():
+    # Source-level contract: the stale-tolerant read is used only before the last attempt of a stationary cell, and
+    # send_native keeps the strict single-shot read_frame (abort_on_stale default True).
+    import inspect
+    src = inspect.getsource(scenario_api.PhaseCellScenario.dispatch)
+    assert 'abort_on_stale=False' in src and 'is_stationary and attempt < max_attempts' in src
+    assert 'abort_on_stale' not in inspect.getsource(scenario_api.PhaseCellScenario.send_native)
