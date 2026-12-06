@@ -37,6 +37,9 @@ MC = 'src/multidetect/sim_teacher/x1_mc_stress.py'
 TEMPLATE = 'pinned long57-template.json'
 STAGING = 'scripts/x1_phase_cell_scenario.py'
 TRACKING = 'evidence.json tracking witnesses (same-peer, same-boot controller setpoints)'
+# Full-pack moving-cell radial acceptance covers 1 Hz HEARTBEAT AUTO.LOITER confirm latency plus margin
+# (archived moving flights: median 1.013-1.044 s, pooled 1.025 s; PX4 rejected 10 Hz SET_MESSAGE_INTERVAL).
+MOVING_RADIUS_TOLERANCE_LATENCY_S = Fraction('1.2')
 
 
 def receipt(path, expected=None):
@@ -347,13 +350,17 @@ def native_quote(cell, target, staging, native, phase):
 
 def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault_seen_s):
     target = {axis: cell[axis][len(cell[axis]) // 2] for axis in AXES}
+    full_pack = scope['scenario_id'] == pins.FULL_SCENARIO
     is_return = cell['action'] == 'return'
     native = scope['parameters']
     speed = min(target['entry_speed_mps'], native['MPC_XY_CRUISE'])
     speed_tol = outward(max(tracking_max['cruise_speed_error_mps'],
                              tracking_max['near_home_speed_error_mps']))
-    radius_tol = outward(tracking_max['radial_tracking_m'] +
-                         native['MPC_XY_VEL_MAX'] * STREAM_PERIOD_S)
+    base_radius_tol = outward(tracking_max['radial_tracking_m'] +
+                              native['MPC_XY_VEL_MAX'] * STREAM_PERIOD_S)
+    radius_tol = (outward(max(fraction(base_radius_tol),
+                              abs(fraction(target['entry_speed_mps'])) * MOVING_RADIUS_TOLERANCE_LATENCY_S))
+                  if full_pack and speed else base_radius_tol)
     height_tol = outward(tracking_max['vertical_tracking_m'])
     cross_tol = outward(tracking_max['cross_track_m'])
     loiter = target['radius_m']
@@ -395,7 +402,7 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
                    fault_earliest_boot_s=(scope['initial_battery']['staging_not_before_ms'] if 'initial_battery' in scope
                                           else scope['inherited_physical_inputs']['at_ms']) / 1000,
                    stage_deadline_boot_quote_s=boot_origin_s + deadline)
-    if scope['scenario_id'] == pins.FULL_SCENARIO:
+    if full_pack:
         quote = native_quote(cell, target, stage, native, phase)
         stage['native_time_upper_s'] = quote['totals']['time_upper_s']
         stage['native_energy_upper_wh'] = quote['totals']['energy_upper_wh']
@@ -499,7 +506,11 @@ def static_checks(scope, cell, plan, details, site, survey, package, profile, te
 
 PROVENANCE = {
     **{f'target.{axis}': 'scope cells/land_controls, middle element (sole element for LAND)' for axis in AXES},
-    'staging.radius_tolerance_m': f'{TRACKING}, maximum absolute radial setpoint error plus MPC_XY_VEL_MAX × stream period, rounded up to cm',
+    'staging.radius_tolerance_m': (
+        f'{TRACKING}, maximum absolute radial setpoint error plus MPC_XY_VEL_MAX × stream period, rounded up to cm; '
+        'full-pack moving cells (command_speed_mps != 0) use max(this base, |entry_speed_mps| × 1.2 s) rounded up to cm '
+        'for 1 Hz HEARTBEAT AUTO.LOITER mode-confirm latency'
+    ),
     'staging.height_tolerance_m': f'{TRACKING}, maximum absolute local Z setpoint error, rounded up to cm',
     'staging.speed_tolerance_mps': f'{TRACKING}, maximum of cruise and near-HOME age-inflated speed residuals, rounded up to cm/s',
     'staging.cross_track_m': f'{TRACKING}, maximum absolute projected global cross-track error, rounded up to cm',
@@ -596,6 +607,16 @@ def review_request(scope, rows, sources, evidence_sha, *, previous_digests=None,
             'Wh/s live, 5.19–5.44 Wh) plus ~1.0–1.1 Wh of nominal voltage drop. At the archived transit ESC replay '
             f'(`{ready_screen["elapsed_boot_s"]:.3f} s` boot, `{ready_screen["counter_used_wh"]:.3f} Wh` debit), '
             f'static wire-ceiling headroom is **{ready_screen["headroom_wh"]:+.3f} Wh** across all 24 cells.', '',
+            'Moving-cell radial acceptance (`command_speed_mps != 0`) uses '
+            '`staging.radius_tolerance_m = max(base, |entry_speed_mps| × 1.2 s)` rounded up to cm '
+            '(1.20 m at 1 m/s, 2.40 m at 2 m/s, 4.20 m at 3.5 m/s, 6.06 m at 5.05 m/s); hover cells keep '
+            'the fixed `0.82 m` tracking tolerance and scope/counter/gates stay unchanged. PX4 rejected the 10 Hz '
+            '`HEARTBEAT` `SET_MESSAGE_INTERVAL` request (`MAV_RESULT_FAILED = 4`, PR #253), leaving 1 Hz `HEARTBEAT` '
+            'AUTO.LOITER confirmation (archived moving flights `land-h83-moving-20261206T152732Z`, '
+            '`land-h85-moving-20261206T153515Z`, `land-h85-moving-20261206T162209Z`: per-flight median 1.013–1.044 s, '
+            'pooled 1.025 s full-episode / 1.028 s staging, max gaps 4.402–5.095 s full-episode / 1.288 s staging; '
+            'confirm latency 0.360–1.017 s heartbeat / 0.406–1.033 s confirm caused `radius_m_miss` at 0.83–0.92 m '
+            'past 0.82 m).', '',
             f'- Counter manifest SHA-256 `{sources["counter manifest"]["sha256"]}` (review pending)',
             f'- Staging not-before `{wait_ms} ms` (`{wait_ms / 1000:.1f} s` after scenario origin)',
         ]
