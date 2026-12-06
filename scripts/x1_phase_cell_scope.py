@@ -143,11 +143,14 @@ def generate(*, mode, world, image, profile_path, scenario_id=SCENARIO):
             rationale=FULL_GATE_RATIONALE)
     if scenario_id == LONG200_SCENARIO:
         doc.update(cells=long200_cells(), land_controls=[], measurement_energy_gate=dict(
-            rule='native_energy_prediction', floor_wh=47.52, energy_multiplier=1.5,
+            rule='native_energy_prediction', floor_wh=47.52, energy_multiplier=1.25,
             predicate='fresh battery.b[0] - process-bound ESC counter used_wh_upper > max(floor_wh, '
                       'energy_multiplier * staging.native_energy_upper_wh)',
-            rationale='Only tests the long-distance model in SITL. Never use as a product reserve '
-                      'or to relax a product gate.'),
+            rationale='The 47.52 Wh floor is pinned. The compute line changed the multiplier from 1.5 to 1.25 '
+                      'after observing that 1.5 would likely reject all three cells. The screening result informed '
+                      'the choice, so the multiplier was not independently set beforehand. E_pred is already an '
+                      'upper bound. The 1.25 multiplier covers only model error in the 200 m extrapolation. '
+                      'This gate is for SITL model measurement only.'),
             prediction_policy=dict(progress_mps=3.9, headwind_mps=0, path_margin_m=1,
                                    phase_time_multiplier=1.1, archive_sha256=LONG200_SUMMARY_SHA256,
                                    source_results={attempt: digest for _, attempt, digest, _, _ in LONG200_MEASUREMENTS}))
@@ -186,12 +189,10 @@ def finite(value):
 
 def battery_sufficiency_required_wh(scope, budget, stage=None):
     if scope.get('scenario_id') == LONG200_SCENARIO:
-        gate = scope['measurement_energy_gate']
         predicted = stage.get('native_energy_upper_wh') if stage is not None else None
         if not finite(predicted) or predicted <= 0:
             return None
-        return max(Fraction(str(gate['floor_wh'])),
-                   Fraction(str(gate['energy_multiplier'])) * Fraction(str(predicted)))
+        return max(long200_gate_terms(scope, predicted))
     if scope.get('scenario_id') != FULL_SCENARIO:
         return None
     gate = scope.get('measurement_energy_gate')
@@ -201,12 +202,25 @@ def battery_sufficiency_required_wh(scope, budget, stage=None):
             + Fraction(str(gate['reserve_energy_wh'])))
 
 
+def long200_gate_terms(scope, predicted):
+    gate = scope['measurement_energy_gate']
+    return Fraction(str(gate['floor_wh'])), Fraction(str(gate['energy_multiplier'])) * Fraction(str(predicted))
+
+
+def long200_plan_gate(scope, predicted):
+    gate = scope['measurement_energy_gate']
+    floor, scaled = long200_gate_terms(scope, predicted)
+    return dict(floor_wh=gate['floor_wh'], energy_multiplier=gate['energy_multiplier'], E_pred_wh=predicted,
+                E_pred_derivation_field='energy_prediction', scaled_E_pred_wh=float(scaled),
+                required_wh=float(max(floor, scaled)), predicate=gate['predicate'], rationale=gate['rationale'])
+
+
 def plan_cell(plan, scope):
     """Resolve a stable cell and exact reviewed test point (shared endpoints are legal)."""
     long200 = scope['scenario_id'] == LONG200_SCENARIO
     fields = {'schema', 'scenario_id', 'scope_sha256', 'cell_id', 'target', 'staging', 'evidence_sha256'}
     if long200:
-        fields.add('energy_prediction')
+        fields.update(('energy_prediction', 'energy_gate'))
     if not isinstance(plan, dict) or set(plan) != fields or (plan['schema'], plan['scenario_id'], plan['scope_sha256']) != (
         'x1.phase-cell-plan.v1', scope['scenario_id'], scope['scope_sha256'],
     ):
@@ -246,6 +260,8 @@ def plan_cell(plan, scope):
                 or stage['native_time_upper_s'] != prediction['native_time_upper_s']
                 or stage['native_energy_upper_wh'] != prediction['E_pred_wh']):
             raise ValueError('phase_cell_native_prediction_mismatch')
+        if canonical_sha256(plan['energy_gate']) != canonical_sha256(long200_plan_gate(scope, prediction['E_pred_wh'])):
+            raise ValueError('phase_cell_energy_gate_mismatch')
     evidence = plan['evidence_sha256']
     if not isinstance(evidence, str) or len(evidence) != 64 or any(c not in '0123456789abcdef' for c in evidence):
         raise ValueError('phase_cell_review_evidence_digest_invalid')

@@ -274,6 +274,14 @@ def finalize(output, scope, cell, landing, failure, *, requested_cell_id=None):
                                 if (output / name).is_file()},
                   decisions=artifact(output / 'decisions.json', output))
     result_path = output / 'flight/result.json'
+    if scope['scenario_id'] == scope_api.LONG200_SCENARIO:
+        result['energy_gate_frames'] = [
+            {**row['energy_gate'], 'checkpoint': row['message_type'], 'frame_id': row['frame_id'],
+             'frame_hrt_us': row.get('frame_hrt_us'), 'allowed': row['allowed'], 'reason': row['reason']}
+            for row in decisions
+            if row['message_type'] in ('phase_cell_staged_reserve', 'phase_cell_precommand_reserve')
+            and 'energy_gate' in row
+        ]
     if scope['scenario_id'] == scope_api.LONG200_SCENARIO and result['status'] == 'collected':
         from scripts.x1_phase_cell_audit import _verify_attempt
 

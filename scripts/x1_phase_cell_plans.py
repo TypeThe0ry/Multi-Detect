@@ -405,6 +405,7 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
     if scope['scenario_id'] == pins.LONG200_SCENARIO:
         prediction = pins.long200_prediction(scope, target, stage)
         plan['energy_prediction'] = prediction
+        plan['energy_gate'] = pins.long200_plan_gate(scope, prediction['E_pred_wh'])
         stage.update(native_time_upper_s=prediction['native_time_upper_s'],
                      native_energy_upper_wh=prediction['E_pred_wh'])
     elif full_pack:
@@ -868,13 +869,14 @@ def generate(args):
         files[f'plans/{plan["cell_id"]}.json'] = data
         rows.append((plan, details, safety, digest))
     files['safety.json'] = pins.manifest_bytes([dict(safety, plan_sha256=digest) for _, _, safety, digest in rows])
-    previous_digests = _previous_digests(getattr(args, 'previous_package', None))
-    new_digests = {'scope_sha256': scope['scope_sha256'],
-                   **{name: pins.digest(data) for name, data in files.items()}}
-    files['REVIEW_REQUEST.md'] = review_request(
-        scope, rows, sources, evidence_sha,
-        previous_digests=previous_digests, new_digests=new_digests,
-    ).encode()
+    if not getattr(args, 'omit_review_request', False):
+        previous_digests = _previous_digests(getattr(args, 'previous_package', None))
+        new_digests = {'scope_sha256': scope['scope_sha256'],
+                       **{name: pins.digest(data) for name, data in files.items()}}
+        files['REVIEW_REQUEST.md'] = review_request(
+            scope, rows, sources, evidence_sha,
+            previous_digests=previous_digests, new_digests=new_digests,
+        ).encode()
     files['SHA256SUMS'] = ''.join(f'{pins.digest(data)}  {name}\n' for name, data in sorted(files.items())).encode()
     return files
 
@@ -892,6 +894,7 @@ def main(argv=None):
     parser.add_argument('--models-root', default=os.environ.get(x1_site_evidence.MODELS_ENV, ''))
     parser.add_argument('--rtf-model-root', default=os.environ.get('MULTIDETECT_RTF_MODEL_ROOT', ''))
     parser.add_argument('--previous-package', type=Path, help='optional prior unsigned package for old/new digest table')
+    parser.add_argument('--omit-review-request', action='store_true', help='exclude the unsigned review request document')
     parser.add_argument('--output', required=True, type=Path, help='fresh directory in an existing parent')
     args = parser.parse_args(argv)
     try:

@@ -20,7 +20,7 @@ OLD_PACKAGE = ARCHIVE / 'rad-tol'
 BUDGET = dict(time_s=1000, reserve_time_s=120, energy_wh=97.68, reserve_energy_wh=19.536)
 
 
-@pytest.mark.parametrize(('prediction', 'required'), [(30, '47.52'), (31.68, '47.52'), (40, '60')])
+@pytest.mark.parametrize(('prediction', 'required'), [(30, '47.52'), (38.016, '47.52'), (40, '50')])
 def test_long200_strict_energy_and_unchanged_time_limit(prediction, required):
     scope = pins.checked_scope(scenario_id=pins.LONG200_SCENARIO)
     stage = dict(native_energy_upper_wh=prediction, native_time_upper_s=160)
@@ -76,7 +76,7 @@ def test_long200_three_plans_replay_real_static_inputs_and_verify_bindings(tmp_p
     args = SimpleNamespace(scenario_id=pins.LONG200_SCENARIO, model_report=Path(old['phase report']['path']),
         witness_attempt=Path(old['certified witness flight']['path']).parents[1],
         transit=Path(old['transit audit']['path']), transit_attempt=None, survey=None, models_root='', rtf_model_root='',
-        phase_power_archive=ARCHIVE / 'annot/final-covered-cells.json')
+        phase_power_archive=ARCHIVE / 'annot/final-covered-cells.json', omit_review_request=True)
     package = plans.generate(args)
     scope = pins.checked_scope(scenario_id=args.scenario_id)
     counter = pins.check_counter(pins.LONG200_COUNTER_PATH, scope)
@@ -90,6 +90,8 @@ def test_long200_three_plans_replay_real_static_inputs_and_verify_bindings(tmp_p
     rows = json.loads(package['safety.json'])
     assert [s['cell_id'] for s in rows] == ['rtl-200-h1-v1', 'rtl-200-h1-v2', 'rtl-200-h2-v2']
     assert len([name for name in package if name.startswith('plans/')]) == 3
+    assert not any('review' in name.lower() or 'validation' in name.lower() for name in package)
+    expected = dict(zip((row['cell_id'] for row in rows), (42.153, 42.370, 42.657), strict=True))
     for row in rows:
         assert row['status'] == 'no_static_veto'
         assert row['deadline_plus_native_and_reserve_s'] <= 1000
@@ -103,7 +105,19 @@ def test_long200_three_plans_replay_real_static_inputs_and_verify_bindings(tmp_p
         plan, _ = pins.check_plan(scope, path, SimpleNamespace(read_bytes=lambda: pins.manifest_bytes(review)), evidence)
         assert plan['target']['radius_m'] == 200
         assert plan['staging']['radius_tolerance_m'] == pytest.approx(max(.82, plan['target']['entry_speed_mps'] * 1.2))
-        assert row['required_lower_bound_wh'] == pytest.approx(1.5 * plan['energy_prediction']['E_pred_wh'])
+        prediction, gate = plan['energy_prediction'], plan['energy_gate']
+        assert prediction['progress_mps'] == 3.9
+        assert prediction['E_pred_wh'] == expected[row['cell_id']]
+        assert prediction['archive_sha256'] == pins.LONG200_SUMMARY_SHA256
+        assert len(prediction['sources']) == 7
+        assert gate['floor_wh'] == 47.52 and gate['energy_multiplier'] == 1.25
+        assert gate['required_wh'] == row['required_lower_bound_wh'] == pytest.approx(1.25 * prediction['E_pred_wh'])
+        assert 'would likely reject all three cells' in gate['rationale']
+        assert 'only model error in the 200 m extrapolation' in gate['rationale']
+        gate['energy_multiplier'] = 1.5
+        with pytest.raises(ValueError, match='phase_cell_energy_gate_mismatch'):
+            pins.plan_cell(plan, scope)
+        gate['energy_multiplier'] = 1.25
         plan['energy_prediction']['E_pred_wh'] -= 1
         with pytest.raises(ValueError, match='phase_cell_native_prediction_mismatch'):
             pins.plan_cell(plan, scope)

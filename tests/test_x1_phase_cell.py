@@ -1134,6 +1134,72 @@ def _dispatch_retry_driver(monkeypatch, *, command_speed_mps=0, attempt_delays_m
     return driver, rows, sent, claim_calls, evidence_calls, advance_ms
 
 
+@pytest.mark.parametrize(('pack_by_checkpoint', 'margins', 'reason'), [
+    ((75, 74), (2.30875, 1.30875), None),
+    ((75, 72.69125), (2.30875, 0), 'energy_reserve'),
+    ((72, 75), (-.69125,), 'energy_reserve'),
+    ((75, None), (2.30875, None), 'same_frame_counter_unbound'),
+])
+def test_long200_collects_every_gate_frame(tmp_path, monkeypatch, pack_by_checkpoint, margins, reason):
+    driver, rows, sent, _, _, _ = _dispatch_retry_driver(monkeypatch, command_speed_mps=1)
+    driver.scope = scope_api.checked_scope(scenario_id=scope_api.LONG200_SCENARIO)
+    driver.full_pack = True
+    driver.stage['native_energy_upper_wh'] = 42.153
+    driver.provider.parameters.generation = 0
+    fake_evidence = driver.provider.evidence
+    packs = iter(pack_by_checkpoint)
+
+    @dataclass
+    class RawVoltage:
+        voltage_v: float
+        source_us: int
+
+    def evidence(*args):
+        (stamp, path, truth, raw, _, counter), _ = fake_evidence(*args)
+        pack = next(packs)
+        if pack is None:
+            return None, 'same_frame_counter_unbound'
+        stamp.fault_generation = 0
+        return (stamp, path, truth, RawVoltage(raw.voltage_v, raw.source_us),
+                SimpleNamespace(b=(pack, pack + .1)), replace(counter, used_wh_upper=20, used_hj_upper=720)), None
+
+    driver.provider.evidence = evidence
+    if reason:
+        with pytest.raises(PhaseAbort, match=reason):
+            driver.dispatch(10_000)
+    else:
+        driver.dispatch(10_000)
+    assert len(sent) == (reason is None)
+    gates = [row for row in rows if 'energy_gate' in row]
+    assert [row['message_type'] for row in gates] == [
+        'phase_cell_staged_reserve', 'phase_cell_precommand_reserve',
+    ][:len(margins)]
+    assert len(gates) == len(margins)
+    for row, pack, margin in zip(gates, pack_by_checkpoint[:len(margins)], margins, strict=True):
+        assert row['energy_gate'] == dict(battery_lower_wh=pack, counter_used_upper_wh=20 if pack else None,
+            required_wh=52.69125, remaining_wh=pack - 20 if pack else None, margin_wh=margin)
+        assert row['allowed'] is (margin is not None and margin > 0)
+    assert gates[-1]['reason'] == reason
+
+    episode = tmp_path / 'flight/episodes/test'
+    episode.mkdir(parents=True)
+    (tmp_path / 'inputs').mkdir()
+    write_rows(episode / 'mavlink.jsonl', rows)
+    for name in ('esc', 'truth'):
+        (tmp_path / f'{name}.jsonl').touch()
+    monkeypatch.setattr(audit, 'certify_episode_contact', lambda *_: {'state': 'certified'})
+    monkeypatch.setattr(audit, '_verify_attempt', lambda *_, **__: (
+        dict(prediction_exceeded=False, energy_prediction_observation={}), None))
+    result_path, result = collect.finalize(tmp_path, driver.scope, driver.cell, {}, reason)
+    assert json.loads(result_path.read_bytes()) == result
+    assert result['status'] == ('collected' if reason is None else 'aborted')
+    assert result['energy_gate_frames'] == [
+        dict(row['energy_gate'], checkpoint=row['message_type'], frame_id=row['frame_id'],
+             frame_hrt_us=row.get('frame_hrt_us'), allowed=row['allowed'], reason=row['reason'])
+        for row in gates
+    ]
+
+
 def test_dispatch_pre_supersede_stale_retries_hover_and_succeeds(monkeypatch):
     driver, rows, sent, claim_calls, evidence_calls, _ = _dispatch_retry_driver(
         monkeypatch, command_speed_mps=0, attempt_delays_ms=(550.0, 520.0, 12.0),

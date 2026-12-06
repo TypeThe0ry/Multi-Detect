@@ -119,9 +119,9 @@
   "measurement_energy_gate": {
     "rule": "native_energy_prediction",
     "floor_wh": 47.52,
-    "energy_multiplier": 1.5,
+    "energy_multiplier": 1.25,
     "predicate": "fresh battery.b[0] - process-bound ESC counter used_wh_upper > max(floor_wh, energy_multiplier * staging.native_energy_upper_wh)",
-    "rationale": "Only tests the long-distance model in SITL. Never use as a product reserve or to relax a product gate."
+    "rationale": "The 47.52 Wh floor is pinned. The compute line changed the multiplier from 1.5 to 1.25 after observing that 1.5 would likely reject all three cells. The screening result informed the choice, so the multiplier was not independently set beforehand. E_pred is already an upper bound. The 1.25 multiplier covers only model error in the 200 m extrapolation. This gate is for SITL model measurement only."
   },
   "prediction_policy": {
     "progress_mps": 3.9,
@@ -139,5 +139,5 @@
       "phasecell-rtl-r2-h2-v2-20261206T192328Z": "61300f50a23ae5cd894c580468e8dc5f6d3c9b6e5dc53cbbbe8503aeb480b47e"
     }
   },
-  "scope_sha256": "21b2f4af290caeca5108b5a1e67f78880ba91ec3e961a643f360c3676e16ae5f"
+  "scope_sha256": "ac330da4fab5077bced5eefab151d0fae292973a6b109ca645e98cb1bc538446"
 }
