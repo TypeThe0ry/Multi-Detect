@@ -3,8 +3,8 @@
   "basis": "ASSUMED_SIM",
   "scope": "SITL-only",
   "profile_id": "x1-mc-return-longphase-full-v1",
-  "template_sha256": "a90ff7344b1a1f768c704139c7ada778e85a9e4872424fc52cf6e8cf31cfd4c1",
-  "scope_sha256": "e55ae700bd16165bf12021933d2701d2b592c1ff4e4a76ee7204c0af752ee7b4",
+  "template_sha256": "15c567ffa1d92d91edfbb7403f04d0fdd75417e6b4b0216b928f07666572a521",
+  "scope_sha256": "f11dd05659a5a1e45e8492fb9045c7ed96829cdac0531405dda399eb36c2c1a9",
   "schedule_sha256": "6bfb093ba742925d2b56a9ab0eb3fb976fd436ebf58c4e1b5b5fff691fd23625",
   "image_id": "sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d",
   "model": {

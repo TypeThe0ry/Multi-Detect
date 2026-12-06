@@ -446,43 +446,37 @@ def static_checks(scope, cell, plan, details, site, survey, package, profile, te
     verdict(stage_check, stage_rejection(frame, stage, cell, target, floor=scope.get('fault_floor_pct'), pad_radius=pad))
     budget = package.document['budget']
     voltage_ceiling_wh = _wh_wire(Fraction(pct, 100) * _CAPACITY, _CAPACITY)[0]
-    # The full-package screen quotes the initial budget at zero spend. The
-    # existing voltage model has a separate, lower ceiling at the wire.
-    modeled_wh = budget['energy_wh'] if full_pack else voltage_ceiling_wh
-    # Counter consumption is nonnegative. A rejection at zero is conclusive at
-    # the modeled stock floor; a pass still requires a live counter and voltage.
-    reason = reserve_rejection(elapsed_s=details['fault_earliest_boot_s'], battery_lower_wh=modeled_wh, counter_used_wh=0,
-                               stage=stage, budget=budget)
-    verdict('reserve_at_full_package_zero_counter_earliest_boot' if full_pack
+    reason = reserve_rejection(elapsed_s=details['fault_earliest_boot_s'], battery_lower_wh=voltage_ceiling_wh,
+                               counter_used_wh=0, stage=stage, budget=budget, scope=scope)
+    verdict('reserve_at_wire_ceiling_zero_counter_earliest_boot' if full_pack
             else 'reserve_at_57_pct_zero_counter_earliest_boot', reason)
     quote_reason = reserve_rejection(elapsed_s=details['stage_deadline_boot_quote_s'],
-                                     battery_lower_wh=modeled_wh, counter_used_wh=0, stage=stage, budget=budget)
-    available = Fraction(str(min(budget['energy_wh'], modeled_wh)))
-    max_counter = available - Fraction(str(budget['reserve_energy_wh'])) - Fraction(str(stage['native_energy_upper_wh']))
+                                     battery_lower_wh=voltage_ceiling_wh, counter_used_wh=0,
+                                     stage=stage, budget=budget, scope=scope)
     result = dict(cell_id=cell['cell_id'], status='statically_infeasible' if any(
         row['status'] == 'rejected' for row in checks.values()) else 'no_static_veto', checks=checks,
-        max_counter_used_wh=floor(max_counter * 1000) / 1000,
         reserve_energy_wh=budget['reserve_energy_wh'], reserve_time_s=budget['reserve_time_s'],
         mission_time_s=budget['time_s'], deadline_boot_quote_rejection=quote_reason,
         same_datum_pad_check='runtime same-frame truth and position residual required' if cell['action'] == 'land-now' else None,
         measurement_status=FOLLOWUP)
     if full_pack:
+        required = pins.battery_sufficiency_required_wh(scope, budget)
+        if required is None:
+            raise ValueError('phase_cell_battery_sufficiency_package_mismatch')
+        counter_limit = fraction(voltage_ceiling_wh) - required
+
         def wire_screen(used, elapsed):
-            headroom = fraction(min(budget['energy_wh'], voltage_ceiling_wh)) - fraction(used) - (
-                fraction(budget['reserve_energy_wh']) + fraction(stage['native_energy_upper_wh']))
-            return dict(counter_used_wh=used, elapsed_boot_s=elapsed, headroom_wh=float(headroom),
+            return dict(counter_used_wh=used, elapsed_boot_s=elapsed,
+                        headroom_wh=float(counter_limit - fraction(used)),
                         rejection=reserve_rejection(elapsed_s=elapsed, battery_lower_wh=voltage_ceiling_wh,
-                                                    counter_used_wh=used, stage=stage, budget=budget))
+                                                    counter_used_wh=used, stage=stage, budget=budget, scope=scope))
 
         at_zero = wire_screen(0, details['fault_earliest_boot_s'])
-        verdict('reserve_at_wire_ceiling_zero_counter_earliest_boot', at_zero['rejection'])
-        result.update(initial_package_wh=modeled_wh, package_headroom_wh=float(max_counter),
+        result.update(required_lower_bound_wh=float(required), counter_used_exclusive_limit_wh=float(counter_limit),
                       voltage_lower_bound_ceiling_wh=voltage_ceiling_wh,
                       voltage_ceiling_headroom_wh=at_zero['headroom_wh'], voltage_ceiling_rejection=at_zero['rejection'],
                       wire_screens=dict(zero_counter=at_zero,
                                         zero_counter_deadline=wire_screen(0, details['stage_deadline_boot_quote_s'])))
-        if at_zero['rejection']:
-            result['status'] = 'statically_infeasible'
         if counter_estimate is not None:
             for label, key in details['counter_estimate_readings'].items():
                 reading = counter_estimate['readings'][key]
@@ -490,7 +484,9 @@ def static_checks(scope, cell, plan, details, site, survey, package, profile, te
             result['estimated_staged_screen'] = 'fail' if any(result['wire_screens'][key]['rejection']
                 for key in ('stage_ready', 'deadline')) else 'pass'
     else:
-        result['stock_floor_lower_wh'] = modeled_wh
+        available = fraction(min(budget['energy_wh'], voltage_ceiling_wh))
+        max_counter = available - fraction(budget['reserve_energy_wh']) - fraction(stage['native_energy_upper_wh'])
+        result.update(stock_floor_lower_wh=voltage_ceiling_wh, max_counter_used_wh=floor(max_counter * 1000) / 1000)
     if cell['action'] == 'land-now':
         result['pad_truth_radius_plus_residual_must_be_below_m'] = (
             pad - stress.HOME_DATUM_ERROR_M - template['native']['return']['3']['value']['legs'][1]['padding_ne_m'])
@@ -547,9 +543,9 @@ QUOTE_PROVENANCE = {
     'witness': 'Certified long-57 RTL truth is joined to the single send by receive-monotonic time and durations use HRT. '
                'Use the longest contiguous inward projection >= legacy 4 m/s, then first local point inside NAV_ACC_RAD '
                'with descent >= MPC_LAND_SPEED and age-free 3D speed <= LAND_ENTRY_SPEED_MPS. Proxy only; not a new phase proof.',
-    'reserve': 'Unchanged collector reserve_rejection: time uses absolute boot seconds + native + 120 s; energy uses '
-               'min(package, voltage lower bound) - counter - native - 19.536 Wh. Replay at staged-ready and per-cell '
-               'deadline boot proxies is separate from the requested 13.3 s arm-relative sensitivity point.',
+    'reserve': 'Time uses absolute boot seconds + quoted native time + 120 s <= 1000 s. The native energy quote '
+               'is informational and needs_measurement_followup. Replay at staged-ready and per-cell deadline '
+               'boot proxies is separate from the 13.3 s arm-relative sensitivity point.',
 }
 
 
@@ -562,6 +558,16 @@ def review_request(scope, rows, sources, evidence_sha):
              '| Plan | SHA-256 | Offline result | Rejection reasons |'
              + (' Zero counter (Wh) | Arm+13.3 s (Wh) | Staged ready (Wh) | Deadline (Wh) |' if full_pack else ''),
              '|---|---|---|---|' + ('---:|---:|---:|---:|' if full_pack else '')]
+    if full_pack:
+        required = rows[0][2]['required_lower_bound_wh']
+        lines[4:4] = [
+            'Unsigned review request for `mc-return-longphase-full` (SITL-only / ASSUMED_SIM).', '',
+            f'The fresh command-frame voltage lower bound `b[0]` minus the process-bound ESC counter upper bound '
+            f'must be strictly greater than **{required:.3f} Wh** (50% of 95.04 Wh plus 19.536 Wh). '
+            'The time gate still uses absolute boot seconds + quoted native time + 120 s <= 1000 s.', '',
+            scope['measurement_energy_gate']['rationale'], '',
+            f'- Counter manifest SHA-256 `{sources["counter manifest"]["sha256"]}` (review pending)',
+        ]
     for plan, _, safety, digest in rows:
         reasons = sorted({row['reason'] for row in safety['checks'].values() if row['status'] == 'rejected'})
         status = safety['status']
@@ -573,10 +579,9 @@ def review_request(scope, rows, sources, evidence_sha):
                 screen = safety['wire_screens'][name]
                 row += f' {screen["headroom_wh"]:+.3f} ({screen["rejection"] or "pass"}) |'
         lines.append(row)
-    battery_basis = ('The full-pack reserve screen uses the pinned 97.68 Wh package budget and zero counter '
-                     'consumption. The voltage producer’s 95.0 Wh maximum wire lower bound is shown separately. '
-                     'A zero-counter failure is infeasible under this quote even at the ceiling. The replay estimates '
-                     'are not staged command frames; a pass remains conditional on fresh voltage and ESC evidence.' if full_pack else
+    battery_basis = ('The full-pack battery screen uses the 95.0 Wh maximum wire lower bound. '
+                     'Each result subtracts the same 67.056 Wh requirement and the named counter debit. The replay estimates '
+                     'are approach proxies. Dispatch requires fresh voltage and ESC evidence.' if full_pack else
                      'The reserve screen uses the modeled stock battery floor and zero counter consumption.')
     lines.extend(['', battery_basis, 'Actual dispatch requires the live PX4 boot clock, same-frame voltage '
                   'and process-bound consumption counter.', '', '## Sources', '', '| Source | Path | SHA-256 |', '|---|---|---|'])
@@ -586,8 +591,8 @@ def review_request(scope, rows, sources, evidence_sha):
     lines.extend(f'| `{name}` | {source} |' for name, source in PROVENANCE.items())
     if full_pack:
         lines.extend(f'| `{key}` | {value} |' for key, value in QUOTE_PROVENANCE.items())
-        lines.extend(['| `initial_package_wh` | Pinned mission package `budget.energy_wh`, zero consumption |',
-                      '| `package_headroom_wh` | Collector formula at the package ceiling and zero counter use |',
+        lines.extend(['| `required_lower_bound_wh` | Signed 50% floor on the 95.04 Wh pack plus 19.536 Wh reserve |',
+                      '| `counter_used_exclusive_limit_wh` | 95.0 Wh wire ceiling minus the requirement |',
                       '| `voltage_lower_bound_ceiling_wh` | 95.04 Wh voltage producer capacity rounded down to wire precision |',
                       '| `voltage_ceiling_headroom_wh` | Collector formula at the maximum voltage-derived lower bound and zero counter use |'])
     field_names = list(PROVENANCE)
@@ -635,6 +640,9 @@ def generate(args):
     for filename in (*pins.SOURCE_FILES, MC, 'scripts/x1_long57_transit_audit.py',
                      'scripts/x1_closed_loop_mc.py', 'src/multidetect/autonomy/x1_visible_calibration.py',
                      'src/multidetect/sim_teacher/x1_sitl_electrical_counter.py'):
+        sources[filename] = receipt(pins.ROOT / filename)
+    if full_pack:
+        filename = 'scripts/x1_phase_cell_audit.py'
         sources[filename] = receipt(pins.ROOT / filename)
     sources['plan generator'] = receipt(Path(__file__))
     for filename in ('suite.log', 'truth.jsonl', 'esc.jsonl'):
@@ -718,6 +726,12 @@ def generate(args):
         counter_estimate = command_counter_estimates(Path(esc_receipt['path']),
             {hrt: f'boot_{hrt}us' for hrt in deadlines | {ready_us}}, expected_sha=esc_receipt['sha256'])
         evidence['command_counter_estimate'] = counter_estimate
+        required = pins.battery_sufficiency_required_wh(scope, package.document['budget'])
+        if required is None:
+            raise ValueError('phase_cell_battery_sufficiency_package_mismatch')
+        evidence['measurement_energy_gate'] = {**scope['measurement_energy_gate'],
+            'nominal_floor_pct': scope['initial_battery']['nominal_floor_pct'],
+            'required_lower_bound_wh': float(required)}
         evidence['native_quote_provenance'] = QUOTE_PROVENANCE
         for _, details in candidates:
             end_us = ceil(fraction(details['stage_deadline_boot_quote_s']) * 1_000_000)
@@ -734,6 +748,9 @@ def generate(args):
     evidence_sha = pins.digest(evidence_bytes)
     rows = []
     files = {'evidence.json': evidence_bytes}
+    if full_pack:
+        files.update({'scope.json': pins.manifest_bytes(scope),
+                      'counter.json': pins.manifest_bytes(pins.generate_counter(scope))})
     for plan, details, safety in candidate_rows:
         plan['evidence_sha256'] = evidence_sha
         data = pins.manifest_bytes(plan)
@@ -772,7 +789,8 @@ def main(argv=None):
             staged.rename(args.output)
     except (OSError, ValueError, KeyError, StopIteration) as exc:
         parser.exit(2, f'{parser.prog}: {exc}\n')
-    print(f'{len(files) - 4} unsigned plans: {args.output.resolve()}')
+    plan_count = sum(name.startswith('plans/') for name in files)
+    print(f'{plan_count} unsigned plans: {args.output.resolve()}')
 
 
 if __name__ == '__main__':

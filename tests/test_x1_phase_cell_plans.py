@@ -92,7 +92,7 @@ def test_moving_land_uses_inward_pad_limited_runout(inputs):
     assert details['terminal_height_upper_m'] == 90
 
 
-def test_full_pack_package_screen_and_runtime_voltage_ceiling(inputs, monkeypatch):
+def test_full_pack_sufficiency_screen_and_runtime_voltage_ceiling(inputs, monkeypatch):
     legacy, *derivation = inputs
     scope = pins.checked_scope(scenario_id=pins.FULL_SCENARIO)
     home_height = scope['inherited_physical_inputs']['home_ne_amsl_m'][2]
@@ -114,15 +114,17 @@ def test_full_pack_package_screen_and_runtime_voltage_ceiling(inputs, monkeypatc
                         deadline=dict(allowance_wh=37., boot_frame_us=153624000))
         result = plans.static_checks(scope, cell, plan, details, site, {}, package, None, template,
                                      counter_estimate=dict(readings=readings))
-        far = cell['cell_id'].startswith('rtl-r3')
-        rtl = cell['action'] == 'return'
-        assert result['status'] == ('statically_infeasible' if far else 'no_static_veto')
-        assert result['voltage_ceiling_rejection'] == ('energy_reserve' if far else None)
-        assert result['estimated_staged_screen'] == ('fail' if rtl else 'pass')
+        assert result['status'] == 'no_static_veto'
+        assert result['required_lower_bound_wh'] == 67.056
+        assert result['counter_used_exclusive_limit_wh'] == 27.944
+        assert result['voltage_ceiling_rejection'] is None
+        assert result['estimated_staged_screen'] == 'fail'
         assert result['measurement_status'] == plans.FOLLOWUP
-        assert result['wire_screens']['zero_counter_deadline']['rejection'] != 'time_reserve'
-        assert result['wire_screens']['deadline']['headroom_wh'] == pytest.approx(
-            95 - 19.536 - 37 - plan['staging']['native_energy_upper_wh'])
+        screens = result['wire_screens']
+        assert screens['zero_counter_deadline']['rejection'] is None
+        assert screens['stage_ready']['rejection'] is None
+        assert screens['deadline']['rejection'] == 'energy_reserve'
+        assert screens['deadline']['headroom_wh'] == pytest.approx(95 - 67.056 - 37)
 
 
 def test_full_pack_quote_provenance_and_radius_monotonicity(inputs):
@@ -162,9 +164,9 @@ def test_full_pack_quote_provenance_and_radius_monotonicity(inputs):
             assert a[0] < b[0] and a[1] <= b[1] and a[2] <= b[2]
 
 
-def test_full_scope_and_counter_pins_unchanged():
+def test_full_scope_and_counter_pin_battery_sufficiency():
     scope = pins.checked_scope(scenario_id=pins.FULL_SCENARIO)
-    assert scope['scope_sha256'] == 'e55ae700bd16165bf12021933d2701d2b592c1ff4e4a76ee7204c0af752ee7b4'
-    assert pins.digest(pins.FULL_SCOPE_PATH.read_bytes()) == 'a90ff7344b1a1f768c704139c7ada778e85a9e4872424fc52cf6e8cf31cfd4c1'
-    assert pins.check_counter(pins.FULL_COUNTER_PATH, scope).sha256 == '368c7869482648341c177a00b0f4b70ba54b23c698db3b787c7bbe730b704ac8'
+    assert scope['scope_sha256'] == 'f11dd05659a5a1e45e8492fb9045c7ed96829cdac0531405dda399eb36c2c1a9'
+    assert pins.digest(pins.FULL_SCOPE_PATH.read_bytes()) == '15c567ffa1d92d91edfbb7403f04d0fdd75417e6b4b0216b928f07666572a521'
+    assert pins.check_counter(pins.FULL_COUNTER_PATH, scope).sha256 == '4fc2a28fa287c2dbe9036f104339cf88b997fb180295b2b536a2e93762a9d3b7'
     assert pins.digest(pins.FULL_SCHEDULE_PATH.read_bytes()) == '6bfb093ba742925d2b56a9ab0eb3fb976fd436ebf58c4e1b5b5fff691fd23625'
