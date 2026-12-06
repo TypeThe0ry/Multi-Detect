@@ -324,6 +324,8 @@ def test_reviewed_hrt_brackets_require_real_archived_ulog_endpoints(tmp_path, ca
 
 
 def test_offline_prepare_binds_owned_cpu_iowa_configuration(tmp_path, monkeypatch):
+    if 'MULTIDETECT_RTF_WORLD_ROOT' not in os.environ:
+        pytest.skip('MULTIDETECT_RTF_WORLD_ROOT is not set')
     from scripts import run_x1_autonomy_demo as demo
 
     scope = scope_api.checked_scope()
@@ -361,7 +363,8 @@ def test_exact_full_pack_scope_counter_and_legacy_bytes():
     counter = scope_api.check_counter(scope_api.FULL_COUNTER_PATH, scope)
     assert counter.scope_sha256 == scope['scope_sha256']
     assert counter.template_sha256 == scope_api.digest(scope_api.FULL_SCOPE_PATH.read_bytes())
-    assert counter.review_sha256 is None
+    # The compute line's approval record for the exact manifest bytes is present.
+    assert counter.review_sha256 is not None
     with pytest.raises(ValueError, match='differ from the generated'):
         scope_api.check_counter(scope_api.COUNTER_PATH, scope)
     with pytest.raises(ValueError, match='explicit_scenario_opt_in'):
