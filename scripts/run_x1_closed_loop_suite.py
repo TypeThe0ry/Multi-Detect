@@ -403,6 +403,8 @@ def run_worker(spec):
         if case['id'] not in MC_RETURN_57_CASES or not wire_v2 or args.get("cuda_device") is not None:
             raise ValueError("FL17 CPU decision budget requires a scoped 57% return CPU wire-v2 case")
         common += ["--fl17-cpu-decision"]
+    if args.get("decision_compact_output"):
+        common += ["--decision-compact-output"]
     if args.get("decision_constrained_json"):
         common += ["--decision-constrained-json"]
     if args.get("retask_cpu_decision"):
@@ -553,7 +555,8 @@ def check_flight(case, result, trace, *, cadence_race_non_model=False):
         if row.get("kind") != "turn_result" or not isinstance(row.get("model_output"), str):
             continue
         try:
-            payload = json.loads(row["model_output"])
+            payload = (row.get("expanded_decision") if row.get("output_format") == "compact"
+                       else json.loads(row["model_output"]))
         except ValueError:
             continue
         if isinstance(payload, dict) and isinstance(payload.get("action"), str):
@@ -1020,6 +1023,8 @@ def parse_args(argv=None):
                         help="opt in to the bounded long-57 ASSUMED_SIM CPU decision budget")
     parser.add_argument("--retask-cpu-decision", action="store_true",
                         help="opt in to the bounded evidence-follow-event-v2 ASSUMED_SIM CPU decision budget")
+    parser.add_argument("--decision-compact-output", action="store_true", default=argparse.SUPPRESS,
+                        help="Use the compact X1 model output profile (SITL).")
     parser.add_argument("--decision-constrained-json", action="store_true",
                         help="SITL decode option: constrain each model turn with a llama.cpp JSON schema (default off)")
     parser.add_argument("--retask-deferred", action="store_true",
