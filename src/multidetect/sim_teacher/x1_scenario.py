@@ -993,6 +993,10 @@ class CollectorScenario:
         timeline = self.worker.timeline
         if timeline is None and (lifecycle != "takeoff" or not self.cadence_steps):
             return
+        if step_boundary:
+            provider = getattr(self.motion_evidence, "visible_provider", None)
+            if hasattr(provider, "wait_for_fresh_uorb"):
+                provider.wait_for_fresh_uorb()
         boot_ms = self.clock()
         # A pending Altair reply may become ready during a paused sim frame.
         if self.decision is None and boot_ms == self.last_observed_boot_ms:
