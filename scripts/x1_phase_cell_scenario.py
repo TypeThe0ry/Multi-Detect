@@ -63,6 +63,9 @@ DISPATCH_MAX_ATTEMPTS = 5
 # Pinned hand-over lead (s) for the moving cells; measured AUTO.LOITER confirm latency 0.355 s in land-h83-moving (flight 20261206T152732Z).
 LOITER_HANDOVER_LEAD_S = 0.4
 
+# Time (s) the raw ESC/truth readers keep running after the settle window ends so the logged chains cover it.
+ESC_TAIL_DRAIN_S = 1.5
+
 class PhaseAbort(RuntimeError):
     pass
 
@@ -1112,6 +1115,9 @@ class PhaseCellScenario(CollectorScenario):
             if current_ms - start_ms >= TOUCHDOWN_SETTLE_S * 1000:
                 self.mark('phase_cell_settle', start_ns=start_ns, end_ns=time.monotonic_ns(),
                           start_boot_ms=start_ms, end_boot_ms=current_ms)
+                # The persistent ESC reader lags the control clock (0.56 s in land-h85-hover under load); the archive verifier
+                # requires the raw ESC chain to reach the settle end within MAX_AGE_US, so let it drain before closing.
+                time.sleep(ESC_TAIL_DRAIN_S)
                 self.landing = landing
                 return landing
             time.sleep(STREAM_PERIOD_S)
