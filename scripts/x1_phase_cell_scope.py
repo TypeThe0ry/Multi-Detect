@@ -28,6 +28,10 @@ COUNTER_PATHS = {SCENARIO: COUNTER_PATH, FULL_SCENARIO: FULL_COUNTER_PATH}
 PROFILES = {SCENARIO: PROFILE, FULL_SCENARIO: FULL_PROFILE}
 AIRFRAME_PATH = ROOT / 'configs/airframes/delta_tailsitter_gimbal.json'
 REPORT_SHA = '717faee97ef9e6cb338171db97e40eb3c960288dfad3d43106542026c31e78d2'
+# Full-pack has no battery-drop fault to wait for; 20 s after scenario origin gives >=6.0 s of settled
+# hold past the slowest measured PR #250 height-integral convergence (1.46-2.18 s inside +-0.16 m,
+# 10.0-14.0 s zero-crossing across land-h83/h85/h86 flights) while cutting 20 s (~5.2-5.4 Wh) of hover drain.
+FULL_STAGING_NOT_BEFORE_MS = 20_000
 FULL_GATE_RATIONALE = (
     'These isolated SITL flights measure phase power and time without risking real hardware. '
     'The conservative model prices about 1,295 m of path for an 87 m radius cell and gives no braking credit. '
@@ -84,7 +88,7 @@ def generate(*, mode, world, image, profile_path, scenario_id=SCENARIO):
         physical['schedule_sha256'] = digest(EMPTY_SCHEDULE)
         del doc['fault_floor_pct']
         doc['initial_battery'] = dict(mode='nominal_full_pack',
-                                     staging_not_before_ms=battery['at_ms'],
+                                     staging_not_before_ms=FULL_STAGING_NOT_BEFORE_MS,
                                      nominal_drain_s=legacy['battery']['value']['nominal_drain_s'],
                                      nominal_floor_pct=legacy['battery']['value']['nominal_floor_pct'])
         doc['measurement_energy_gate'] = dict(

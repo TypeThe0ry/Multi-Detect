@@ -549,7 +549,25 @@ QUOTE_PROVENANCE = {
 }
 
 
-def review_request(scope, rows, sources, evidence_sha):
+def _previous_digests(previous_package):
+    if previous_package is None:
+        return None
+    root = Path(previous_package)
+    checksums = root / 'SHA256SUMS'
+    entries = {}
+    for line in checksums.read_text(encoding='utf-8').splitlines():
+        if not line.strip():
+            continue
+        digest, name = line.split('  ', 1)
+        entries[name] = digest
+    entries['SHA256SUMS'] = pins.digest(checksums.read_bytes())
+    scope_file = root / 'scope.json'
+    if scope_file.is_file():
+        entries['scope_sha256'] = document(scope_file)['scope_sha256']
+    return entries
+
+
+def review_request(scope, rows, sources, evidence_sha, *, previous_digests=None, new_digests=None):
     full_pack = scope['scenario_id'] == pins.FULL_SCENARIO
     lines = ['# SITL phase-cell review request', '',
              'Independent compute-line review requested. Hold cells with a static veto. All plans carry '
@@ -560,13 +578,26 @@ def review_request(scope, rows, sources, evidence_sha):
              '|---|---|---|---|' + ('---:|---:|---:|---:|' if full_pack else '')]
     if full_pack:
         required = rows[0][2]['required_lower_bound_wh']
+        wait_ms = scope['initial_battery']['staging_not_before_ms']
+        ready_screen = rows[0][2]['wire_screens']['stage_ready']
         lines[4:4] = [
             'Unsigned review request for `mc-return-longphase-full` (SITL-only / ASSUMED_SIM).', '',
             f'The fresh command-frame voltage lower bound `b[0]` minus the process-bound ESC counter upper bound '
             f'must be strictly greater than **{required:.3f} Wh** (50% of 95.04 Wh plus 19.536 Wh). '
             'The time gate still uses absolute boot seconds + quoted native time + 120 s <= 1000 s.', '',
             scope['measurement_energy_gate']['rationale'], '',
+            f'Pinned staging wait `initial_battery.staging_not_before_ms = {wait_ms}` ({wait_ms / 1000:.1f} s after '
+            'scenario origin, reduced from the inherited 40000 ms 57% battery-fault window because the full-pack scope '
+            'has no battery-drop fault). Across the four archived PR #250 staging flights (`land-h83-moving`, '
+            '`land-h85-hover`, `land-h85-moving`, `land-h86-hover`), OFFBOARD confirmed by 0.94–1.94 s, height '
+            'permanently entered `±0.16 m` by 1.46–2.18 s (`at_start` by 1.46–2.28 s), cleared the initial sag '
+            'inside `±0.10 m` by 2.02–4.90 s, and completed height-integral zero-crossing by 10.02–14.00 s, leaving '
+            '6.0–10.0 s of settled hold margin before 20.0 s while saving 20 s of hover counter debit (~0.260–0.272 '
+            'Wh/s live, 5.19–5.44 Wh) plus ~1.0–1.1 Wh of nominal voltage drop. At the archived transit ESC replay '
+            f'(`{ready_screen["elapsed_boot_s"]:.3f} s` boot, `{ready_screen["counter_used_wh"]:.3f} Wh` debit), '
+            f'static wire-ceiling headroom is **{ready_screen["headroom_wh"]:+.3f} Wh** across all 24 cells.', '',
             f'- Counter manifest SHA-256 `{sources["counter manifest"]["sha256"]}` (review pending)',
+            f'- Staging not-before `{wait_ms} ms` (`{wait_ms / 1000:.1f} s` after scenario origin)',
         ]
     for plan, _, safety, digest in rows:
         reasons = sorted({row['reason'] for row in safety['checks'].values() if row['status'] == 'rejected'})
@@ -584,7 +615,15 @@ def review_request(scope, rows, sources, evidence_sha):
                      'are approach proxies. Dispatch requires fresh voltage and ESC evidence.' if full_pack else
                      'The reserve screen uses the modeled stock battery floor and zero counter consumption.')
     lines.extend(['', battery_basis, 'Actual dispatch requires the live PX4 boot clock, same-frame voltage '
-                  'and process-bound consumption counter.', '', '## Sources', '', '| Source | Path | SHA-256 |', '|---|---|---|'])
+                  'and process-bound consumption counter.'])
+    if previous_digests and new_digests:
+        lines.extend(['', '## Old vs new digests', '', '| Artifact | Old SHA-256 | New SHA-256 |', '|---|---|---|'])
+        ordered = ['scope_sha256', 'scope.json', 'counter.json', 'evidence.json', 'safety.json']
+        ordered.extend(sorted(k for k in new_digests if k.startswith('plans/')))
+        for key in ordered:
+            if key in new_digests:
+                lines.append(f'| `{key}` | `{previous_digests.get(key, "none")}` | `{new_digests[key]}` |')
+    lines.extend(['', '## Sources', '', '| Source | Path | SHA-256 |', '|---|---|---|'])
     for name, source in sorted(sources.items()):
         lines.append(f'| {name} | `{source["path"]}` | `{source["sha256"]}` |')
     lines.extend(['', '## Numeric provenance', '', '| Field | Derivation |', '|---|---|'])
@@ -759,7 +798,13 @@ def generate(args):
         files[f'plans/{plan["cell_id"]}.json'] = data
         rows.append((plan, details, safety, digest))
     files['safety.json'] = pins.manifest_bytes([dict(safety, plan_sha256=digest) for _, _, safety, digest in rows])
-    files['REVIEW_REQUEST.md'] = review_request(scope, rows, sources, evidence_sha).encode()
+    previous_digests = _previous_digests(getattr(args, 'previous_package', None))
+    new_digests = {'scope_sha256': scope['scope_sha256'],
+                   **{name: pins.digest(data) for name, data in files.items()}}
+    files['REVIEW_REQUEST.md'] = review_request(
+        scope, rows, sources, evidence_sha,
+        previous_digests=previous_digests, new_digests=new_digests,
+    ).encode()
     files['SHA256SUMS'] = ''.join(f'{pins.digest(data)}  {name}\n' for name, data in sorted(files.items())).encode()
     return files
 
@@ -775,6 +820,7 @@ def main(argv=None):
     parser.add_argument('--survey', type=Path, help='defaults to the certified witness site bounds')
     parser.add_argument('--models-root', default=os.environ.get(x1_site_evidence.MODELS_ENV, ''))
     parser.add_argument('--rtf-model-root', default=os.environ.get('MULTIDETECT_RTF_MODEL_ROOT', ''))
+    parser.add_argument('--previous-package', type=Path, help='optional prior unsigned package for old/new digest table')
     parser.add_argument('--output', required=True, type=Path, help='fresh directory in an existing parent')
     args = parser.parse_args(argv)
     try:
