@@ -148,3 +148,18 @@ def test_compact_nofly_has_no_wait_budget_so_any_reply_becomes_return(monkeypatc
     sc._goal_step(SimpleNamespace(remaining_energy_wh=None))
     assert sc.goal["session"].phase is GoalPhase.RETURNING
     assert sc.goal["session"].log[-1]["forced"]
+
+
+def test_nofly_detail_names_a_target_inside_the_zone(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    sc, rows, t, boot = _scenario(monkeypatch, "nofly", "no_fly", 100_000)
+    sc.fence_home_ne = (10.0, 20.0)
+    cmd = NS(kind="reposition", target_ned=(300.0, 0.0, -85.0))
+    sc.fence_steps = (NS(command=cmd),)
+    sc.fence_centre_ne = ((310.0, 20.0), 35.0)  # covers the destination at (310, 20)
+    assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_TARGET_INSIDE)
+    sc.fence_centre_ne = ((600.0, 20.0), 35.0)
+    assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVED)
+    sc.fence_centre_ne = None
+    assert sc._goal_active_blocker() == ("no_fly", gs.NO_FLY_OBSERVED)

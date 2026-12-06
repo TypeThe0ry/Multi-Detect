@@ -1089,7 +1089,9 @@ class CollectorScenario:
             if command is not None and command.kind in {"reposition", "mc_reposition"}:
                 n, e = command.target_ned[:2]
                 points.append((self.fence_home_ne[0] + n, self.fence_home_ne[1] + e))
-        true_centre = dem_to_wgs84(self.terrain, _no_fly_centre(values, points))
+        centre_ne = _no_fly_centre(values, points)
+        self.fence_centre_ne = (tuple(centre_ne), float(values.get("radius_m", 0.0)))
+        true_centre = dem_to_wgs84(self.terrain, centre_ne)
         if true_centre is None:
             raise RuntimeError("no_fly centre is outside the supported DEM datum")
         return true_centre
@@ -1565,6 +1567,19 @@ class CollectorScenario:
         decide.compact_reply = compact_reply
         return decide
 
+    def _goal_target_in_zone(self):
+        """True when the uploaded no-fly circle covers the mission's destination (the last repositioned target)."""
+        zone = getattr(self, "fence_centre_ne", None)
+        if zone is None or self.fence_home_ne is None:
+            return False
+        targets = [step.command.target_ned[:2] for step in self.fence_steps
+                   if step.command is not None and step.command.kind in {"reposition", "mc_reposition"}]
+        if not targets:
+            return False
+        n, e = targets[-1]
+        target = (self.fence_home_ne[0] + n, self.fence_home_ne[1] + e)
+        return math.dist(target, zone[0]) <= zone[1]
+
     def _goal_active_blocker(self):
         """A blocker only from a fault window that PX4/the tracker has actually shown, while it lasts."""
         timeline = self.worker.timeline
@@ -1572,8 +1587,10 @@ class CollectorScenario:
         boot_ms = clock() if clock is not None else None
         if timeline is None or boot_ms is None:
             return None
+        from multidetect.autonomy.goal_scenarios import NO_FLY_OBSERVED, NO_FLY_TARGET_INSIDE
+
         kinds = {"wind_step": ("weather", "wind_step_observed"), "target_lost": ("occluded", "target_lost_observed"),
-                 "no_fly": ("no_fly", "no_fly_observed")}
+                 "no_fly": ("no_fly", NO_FLY_TARGET_INSIDE if self._goal_target_in_zone() else NO_FLY_OBSERVED)}
         for index in sorted(self.processed_events):
             fault = self.faults[index]
             if fault.kind in kinds and boot_ms - timeline.origin < fault.end_ms:
