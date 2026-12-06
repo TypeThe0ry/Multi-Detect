@@ -50,7 +50,7 @@ from multidetect.sim_teacher.x1_live_clearance import (  # noqa: E402
 from multidetect.sim_teacher.x1_live_evidence_builder import build_live_evidence  # noqa: E402
 from multidetect.sim_teacher.x1_fw_native_rtl import FwRtlBounds  # noqa: E402
 from multidetect.sim_teacher.x1_scenario import (  # noqa: E402
-    SUPPORTED, CollectorScenario, load_schedule, schedule_sha256, wind_server_config,
+    SUPPORTED, CollectorScenario, deferred_open_timing, load_schedule, schedule_sha256, wind_server_config,
 )
 from multidetect.sim_teacher.x1_scenario_decision import (  # noqa: E402
     QUIET_CADENCE_FLIGHT_STATE_REASONS, DecisionTick, llama_decisions, recorded_decisions,
@@ -1484,6 +1484,9 @@ def run(args, *, post, launch=fly):
               "flight": {"status": "not_started", "takeoff": None, "waypoints_reached": [],
                          "return_home": None, "landing": None}, "safety": {}, "markers": []}
     result = args.output / "result.json"
+    orin_emu = getattr(args, "orin_emu", None)
+    if orin_emu is not None:
+        record.update(decision_device="orin-emu", **orin_emu.provenance())
     if getattr(args, "orin_emu_basis", None) is not None:
         record.update(decision_device="orin-emu", orin_emu_basis=args.orin_emu_basis)
     try:
@@ -1516,12 +1519,17 @@ def run(args, *, post, launch=fly):
                     "ticket_and_tool_cap_ms": RETASK_CPU_DECISION_MS,
                     "http_deadline_margin_ms": 250,
                 }
+                if getattr(args, "retask_deferred", False):
+                    record["contingency_scenario"]["decision_timing"]["open_timing"] = deferred_open_timing(
+                        retask_deferred_gpu=False, decision_device="cpu")
             elif getattr(args, "retask_deferred_gpu", False):
                 from multidetect.autonomy.x1_sitl_policy import RETASK_DEFERRED_DECISION_MS
 
+                device = "orin-emu" if orin_emu is not None else "gpu"
                 record["contingency_scenario"]["decision_timing"] = {
                     "basis": "ASSUMED_SIM", "mode": "retask_deferred_gpu",
-                    "decision_device": "orin-emu" if getattr(args, "orin_emu", None) is not None else "gpu",
+                    "decision_device": device,
+                    "open_timing": deferred_open_timing(retask_deferred_gpu=True, decision_device=device),
                     "event": "target_found", "extended_action": "retask",
                     "ticket_and_tool_cap_ms": RETASK_DEFERRED_DECISION_MS,
                     "http_deadline_margin_ms": 250,

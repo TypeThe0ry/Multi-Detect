@@ -12,6 +12,8 @@ from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
 DEVICE = "orin-emu"
+PREFILL_CHARGES = ("computed", "full")
+PREFIX_CACHE_ASSUMPTION = "assumed_pending_on_device_confirmation"
 UNBOUND_GOAL_BASIS = "simulated_throttle_estimated_rates_not_assumed_sim_bound"
 # TODO: empty this allowlist once these scenarios use the canonical bounded admission.
 UNBOUND_GOAL_CASES = {
@@ -38,9 +40,15 @@ class Profile:
     decode_tokens_per_s: float
     sha256: str
     path: Path
+    prefill_charge: str
+    source_sha256: str
+
+    def provenance(self):
+        return {"orin_profile_sha256": self.sha256, "prefill_charge": self.prefill_charge,
+                "prefix_cache_assumption": PREFIX_CACHE_ASSUMPTION}
 
     @classmethod
-    def load(cls, path):
+    def load(cls, path, *, prefill_charge=None):
         path = Path(path).resolve()
         raw = path.read_bytes()
         body = json.loads(raw)
@@ -57,7 +65,19 @@ class Profile:
                            for key in ("source", "status"))):
                 raise ValueError(f"Orin {name} requires a positive finite rate, source and status")
             rates.append(float(rate))
-        return cls(*rates, hashlib.sha256(raw).hexdigest(), path)
+        configured_charge = body.get("prefill_charge", "computed")
+        if configured_charge not in PREFILL_CHARGES or (
+                prefill_charge is not None and prefill_charge not in PREFILL_CHARGES):
+            raise ValueError("Orin prefill_charge must be 'computed' or 'full'")
+        if body.get("prefix_cache_assumption", PREFIX_CACHE_ASSUMPTION) != PREFIX_CACHE_ASSUMPTION:
+            raise ValueError("Orin prefix_cache_assumption must be pending on-device confirmation")
+        charge = configured_charge if prefill_charge is None else prefill_charge
+        digest_input = raw
+        if (body.get("prefill_charge") != charge or "prefix_cache_assumption" not in body):
+            # Bind CLI overrides (and defaults for older profiles) to the effective profile hash.
+            effective = dict(body, prefill_charge=charge, prefix_cache_assumption=PREFIX_CACHE_ASSUMPTION)
+            digest_input = (json.dumps(effective, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        return cls(*rates, hashlib.sha256(digest_input).hexdigest(), path, charge, hashlib.sha256(raw).hexdigest())
 
 
 def positive_number(value):
@@ -149,8 +169,8 @@ def pace_plan(usage, timings, profile):
                 or (phase == "decode" and count != evaluated)
                 or (phase == "prefill" and count == 0)):
             raise ValueError(f"invalid llama-server {phase} count or timing")
-        # Charge the entire prompt, including prefix cache hits, for a conservative profile.
-        phases[phase] = (count, evaluated, ms / 1000, max(0.0, count / rate - ms / 1000))
+        charged = evaluated if phase == "prefill" and profile.prefill_charge == "computed" else count
+        phases[phase] = (count, evaluated, charged, ms / 1000, max(0.0, charged / rate - ms / 1000))
     return phases
 
 
@@ -164,7 +184,8 @@ def paced_completion(req, *, timeout_s, profile, audit, clock=time.monotonic, sl
         body["stream_options"] = {**body.get("stream_options", {}), "include_usage": True}
         body["timings_per_token"] = False  # Only the final (aggregate) timings are needed.
         req = Request(req.full_url, json.dumps(body).encode(), dict(req.header_items()))
-    audit.update(orin_profile_sha256=profile.sha256, pacing_complete=False)
+    audit.update(**profile.provenance(), pacing_complete=False,
+                 n_prefill_computed_tokens=None, n_prefill_charged_tokens=None)
     for phase, rate in (("prefill", profile.prefill_tokens_per_s), ("decode", profile.decode_tokens_per_s)):
         audit.update({f"{phase}_configured_tokens_per_s": rate, f"{phase}_actual_tokens_per_s": None,
                       f"n_{'prompt' if phase == 'prefill' else phase}_tokens": None, f"{phase}_ms": None})
@@ -174,16 +195,17 @@ def paced_completion(req, *, timeout_s, profile, audit, clock=time.monotonic, sl
         if not isinstance(wire, str):
             raise ValueError("Orin decision response must contain text")
         phases = pace_plan(usage, timings, profile)
-        for phase, (count, evaluated, upstream, deficit) in phases.items():
+        audit["n_prefill_computed_tokens"] = phases["prefill"][1]
+        audit["n_prefill_charged_tokens"] = phases["prefill"][2]
+        for phase, (count, evaluated, charged, upstream, deficit) in phases.items():
             audit.update({f"n_{'prompt' if phase == 'prefill' else phase}_tokens": count,
                           f"{phase}_upstream_ms": upstream * 1000,
                           f"{phase}_upstream_tokens_per_s": evaluated / upstream if upstream else None,
                           f"{phase}_requested_delay_ms": deficit * 1000,
                           f"{phase}_added_delay_ms": 0.0,
                           f"{phase}_ms": upstream * 1000,
-                          f"{phase}_actual_tokens_per_s": count / upstream if upstream else None})
-        audit["n_prefill_computed_tokens"] = phases["prefill"][1]
-        for phase, (count, _evaluated, upstream, deficit) in phases.items():
+                          f"{phase}_actual_tokens_per_s": charged / upstream if upstream else None})
+        for phase, (_count, _evaluated, charged, upstream, deficit) in phases.items():
             before = clock()
             target = before + deficit
             while (now := clock()) < min(deadline, target):
@@ -191,7 +213,7 @@ def paced_completion(req, *, timeout_s, profile, audit, clock=time.monotonic, sl
             waited = max(0.0, clock() - before) if deficit else 0.0
             elapsed = upstream + waited
             audit.update({f"{phase}_ms": elapsed * 1000, f"{phase}_added_delay_ms": waited * 1000,
-                          f"{phase}_actual_tokens_per_s": count / elapsed if elapsed else None})
+                          f"{phase}_actual_tokens_per_s": charged / elapsed if elapsed else None})
             if clock() >= deadline:
                 raise TimeoutError("Orin decision reached the existing HTTP deadline")
         audit["pacing_complete"] = True
