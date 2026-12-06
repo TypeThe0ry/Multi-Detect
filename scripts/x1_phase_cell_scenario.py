@@ -46,6 +46,10 @@ CONTROL_STREAM_BOUNDS_MS = (
 # ACK_TIMEOUT_S) rides through transient RTF dips or 1-2 missed slow-stream packets
 # during staging while still failing closed promptly on a real telemetry stall.
 STAGING_STALE_BUDGET_S = 3.0
+# Bounded pre-supersede retries for stationary hover cells (command_speed_mps == 0)
+# when host stall pushes elapsed proof age past MAX_AGE_US before route ownership is claimed.
+# Moving cells (command_speed_mps != 0) remain strictly single-attempt.
+DISPATCH_MAX_ATTEMPTS = 5
 
 
 class PhaseAbort(RuntimeError):
@@ -189,6 +193,10 @@ class PhaseCellScenario(CollectorScenario):
         self._last_stream_ages_ns = None
         self._last_stale_info = None
         self._staging_stale_since = None
+        self._staging_deadline = None
+        self._dispatch_timings = None
+        self._dispatch_supersede_ns = None
+        self._dispatch_attempt = None
 
     def bind(self, docker, container, world, reader, connection, record, episode_id, *, clock):
         self.reader, self.clock, self.record = reader, clock, record
@@ -296,7 +304,18 @@ class PhaseCellScenario(CollectorScenario):
         self.mark('phase_cell_abort', reason=reason, dispatched=self.dispatched, **fields)
         raise PhaseAbort(reason)
 
+    def _warm_wire_v2(self):
+        # The pinned wire-v2 tokenizer (18 MB JSON) is loaded lazily by render_x1_request();
+        # warm it outside the 500 ms proof-freshness window so dispatch never pays ~0.65 s + GIL stall.
+        try:
+            from multidetect.autonomy.x1_request_wire import _pinned_tokenizer
+
+            _pinned_tokenizer()
+        except Exception:  # noqa: BLE001 - warm-up only; render_x1_request reports the real error
+            pass
+
     def prepare(self):
+        self._warm_wire_v2()
         docker, container, world = self.runtime
         self.transport.prepare(self.faults)
         if wind_baseline(world)[1] != (0, 0, 0):
@@ -364,6 +383,7 @@ class PhaseCellScenario(CollectorScenario):
 
     def send_native(self, *args):
         # This sits directly at the one native transport write: strictly single-shot fail-closed.
+        t_send_start = time.monotonic_ns()
         frame, state, now, point, _ = self.read_frame(require_floor=True)
         stream_ages = self._current_stream_ages_ms(now, state)
         if self.route_gate.owner != 'native' or self.dispatched or self.dispatch_frame_ns is None:
@@ -408,9 +428,20 @@ class PhaseCellScenario(CollectorScenario):
                       allowed=reason is None, reason=reason, stream_ages_ms=stream_ages)
             if reason:
                 self.abort(reason, stream_ages_ms=stream_ages)
+        t_write = time.monotonic_ns()
+        timings = dict(getattr(self, '_dispatch_timings', None) or {})
+        supersede_ns = getattr(self, '_dispatch_supersede_ns', None)
+        if supersede_ns is not None:
+            timings['write_ms'] = round((t_write - supersede_ns) / 1e6, 3)
+            timings['total_ms'] = round((t_write - self.dispatch_frame_ns) / 1e6, 3)
+        else:
+            timings['write_ms'] = round((t_write - t_send_start) / 1e6, 3)
+            timings['total_ms'] = round((now - self.dispatch_frame_ns) / 1e6, 3)
         self.dispatched = True
         self.mark('phase_cell_native_write', frame_id=str(now), stream_ages_ms=stream_ages,
-                  stream_bounds_ms=dict(CONTROL_STREAM_BOUNDS_MS))
+                  stream_bounds_ms=dict(CONTROL_STREAM_BOUNDS_MS),
+                  attempt=getattr(self, '_dispatch_attempt', 1),
+                  stage_timings_ms=timings)
         self.connection.mav.command_long_send(*args)
 
     def _read_control_frame(self, *, require_floor=False, allow_ground=False, abort_on_stale=True):
@@ -600,6 +631,7 @@ class PhaseCellScenario(CollectorScenario):
         stage, target = self.stage, self.plan['target']
         start, trigger, speed = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'command_speed_mps'))
         deadline = time.monotonic() + stage['stage_deadline_s']
+        self._staging_deadline = deadline
         self._staging_stale_since = None
         self._last_stale_info = None
         while True:
@@ -672,61 +704,151 @@ class PhaseCellScenario(CollectorScenario):
         self.worker.start(self.faults, self.clock, self.transport, record, origin_ms=origin)
 
     def dispatch(self, origin):
+        # Warm wire-v2 tokenizer and extract static inputs BEFORE taking the proof frame
+        # so the pinned 500 ms freshness window only covers frame-dependent checks.
+        self._warm_wire_v2()
         floor = self.scope.get('fault_floor_pct')
-        frame, state, now, point, _ = self.read_frame(require_floor=True)
-        stream_ages = self._current_stream_ages_ms(now, state)
-        reason = stage_rejection(frame, self.stage, self.cell, self.plan['target'],
-                                 floor=floor, pad_radius=self.scope['pad']['radius_m'])
-        evidence, gap = self.provider.evidence(state, now, point)
-        if evidence is not None:
-            stamp, path, truth, raw, battery, reading = evidence
-            if reason in (None, 'loiter_transition_removed_target_speed'):
-                frame = replace(frame, speed_upper_mps=path.ground_speed_upper_mps)
-                reason = stage_rejection(frame, self.stage, self.cell, self.plan['target'],
-                                         floor=floor, pad_radius=self.scope['pad']['radius_m'])
-            self.mark('scenario_sitl_electrical_counter', status='bound', applies=False, generation=stamp.fault_generation,
-                      basis='ASSUMED_SIM', scope='SITL-only', bounds_sha256=self.provider.electrical_bounds.sha256,
-                      review_sha256=self.provider.electrical_bounds.review_sha256, frame_id=stamp.frame_id,
-                      frame_received_us=stamp.received_us, frame_hrt_us=stamp.hrt_us,
-                      parameter_sha256=stamp.parameter_sha256, raw_voltage_v=raw.voltage_v,
-                      raw_voltage_source_us=raw.source_us, counter=asdict(reading))
-            if self.cell['action'] not in path.verified_native_actions:
-                reason = reason or 'native_action_readback_unverified'
-            if self.cell['action'] == 'land-now' and (
-                max(frame.radius_m, hypot(*truth.truth_ne_amsl[:2])) + truth.residual_m + 1 + 5
-                >= self.scope['pad']['radius_m']
-            ):
-                reason = reason or 'same_datum_pad_sweep'
-        else:
-            battery = reading = None
-            reason = reason or gap
-        budget = self.package.document['budget']
-        boot_ms = self.clock()
-        elapsed_s = boot_ms / 1000 if type(boot_ms) is int and boot_ms >= origin else None
-        if battery is not None:
-            reason = reason or reserve_rejection(elapsed_s=elapsed_s, battery_lower_wh=battery.b[0],
-                counter_used_wh=reading.used_wh_upper, stage=self.stage, budget=budget, scope=self.scope)
-        request = render_x1_request(task='Measure the reviewed Iowa SITL phase cell.',
-            base_request={'request_id': str(now)}, wire=VisibleTicketFacts(
-                b=battery.b if battery else None, q=(budget['reserve_energy_wh'], budget['reserve_time_s'])))
-        self.mark('phase_cell_wire_v2', request=dict(request.request), user_content=request.user_content,
-                  frame_id=str(now), gaps={'l': ['new_scope_has_no_approved_coverage'],
-                                          **({'b': [gap]} if gap else {})})
-        self.mark('phase_cell_decision', frame=asdict(frame), frame_id=str(now), cell_id=self.cell['cell_id'],
-                  allowed=reason is None, reason=reason, action=self.cell['action'], origin_boot_ms=origin,
-                  elapsed_s=elapsed_s, battery_lower_wh=battery.b[0] if battery else None,
-                  counter_used_wh=reading.used_wh_upper if reading else None, stream_ages_ms=stream_ages)
-        if reason:
-            self.abort(reason, stream_ages_ms=stream_ages)
-        if self.dispatched or self.route_gate.owner is not None or not self.native.claim():
-            self.abort('route_ownership_unavailable', stream_ages_ms=stream_ages)
-        self.mark('collector_route_superseded', owner=self.route_gate.owner, step_index=0, phase='phase_cell')
-        if time.monotonic_ns() - now > MAX_AGE_US * 1000:
-            self.abort('entry_proof_stale_at_dispatch', stream_ages_ms=stream_ages)
-        self.dispatch_frame_ns, self.dispatch_origin_ms = now, origin
-        receipt = self.native.rtl() if self.cell['action'] == 'return' else self.native.land()
-        if receipt.ack_result != 0:
-            self.abort('native_ack_not_accepted', stream_ages_ms=stream_ages)
+        pad_radius = self.scope['pad']['radius_m']
+        target = self.plan['target']
+        action = self.cell['action']
+        cell_id = self.cell.get('cell_id')
+        budget = self.package.document.get('budget')
+        wire_q = (budget['reserve_energy_wh'], budget['reserve_time_s']) if budget is not None else None
+        wire_task = 'Measure the reviewed Iowa SITL phase cell.'
+        is_stationary = self.stage['command_speed_mps'] == 0
+        max_attempts = DISPATCH_MAX_ATTEMPTS if is_stationary else 1
+        deadline = getattr(self, '_staging_deadline', None)
+        max_age_ns = MAX_AGE_US * 1000
+
+        for attempt in range(1, max_attempts + 1):
+            t_start = time.monotonic_ns()
+            frame, state, now, point, _ = self.read_frame(require_floor=True)
+            t_frame = time.monotonic_ns()
+            stream_ages = self._current_stream_ages_ms(now, state)
+            reason = stage_rejection(frame, self.stage, self.cell, target,
+                                     floor=floor, pad_radius=pad_radius)
+            evidence, gap = self.provider.evidence(state, now, point)
+            t_evidence = time.monotonic_ns()
+            stamp = path = truth = raw = battery = reading = None
+            if evidence is not None:
+                stamp, path, truth, raw, battery, reading = evidence
+                if reason in (None, 'loiter_transition_removed_target_speed'):
+                    frame = replace(frame, speed_upper_mps=path.ground_speed_upper_mps)
+                    reason = stage_rejection(frame, self.stage, self.cell, target,
+                                             floor=floor, pad_radius=pad_radius)
+                if action not in path.verified_native_actions:
+                    reason = reason or 'native_action_readback_unverified'
+                if action == 'land-now' and (
+                    max(frame.radius_m, hypot(*truth.truth_ne_amsl[:2])) + truth.residual_m + 1 + 5
+                    >= pad_radius
+                ):
+                    reason = reason or 'same_datum_pad_sweep'
+            else:
+                reason = reason or gap
+            active_budget = budget if budget is not None else self.package.document['budget']
+            active_q = wire_q if wire_q is not None else (
+                active_budget['reserve_energy_wh'], active_budget['reserve_time_s'],
+            )
+            boot_ms = self.clock()
+            elapsed_s = boot_ms / 1000 if type(boot_ms) is int and boot_ms >= origin else None
+            if battery is not None:
+                reason = reason or reserve_rejection(
+                    elapsed_s=elapsed_s, battery_lower_wh=battery.b[0],
+                    counter_used_wh=reading.used_wh_upper, stage=self.stage,
+                    budget=active_budget, scope=self.scope,
+                )
+            t_reserve = time.monotonic_ns()
+            request = render_x1_request(
+                task=wire_task,
+                base_request={'request_id': str(now)},
+                wire=VisibleTicketFacts(b=battery.b if battery else None, q=active_q),
+            )
+            t_wire = time.monotonic_ns()
+            frame_dict = asdict(frame)
+            counter_dict = asdict(reading) if reading is not None else None
+            t_pre_decision = time.monotonic_ns()
+            elapsed_ns = t_pre_decision - now
+            stage_timings = {
+                'frame_ms': round((t_frame - t_start) / 1e6, 3),
+                'evidence_ms': round((t_evidence - t_frame) / 1e6, 3),
+                'reserve_ms': round((t_reserve - t_evidence) / 1e6, 3),
+                'wire_ms': round((t_wire - t_reserve) / 1e6, 3),
+                'elapsed_to_decision_ms': round(elapsed_ns / 1e6, 3),
+            }
+            stale_before_supersede = reason is None and not 0 <= elapsed_ns <= max_age_ns
+            if stale_before_supersede:
+                deadline_reached = deadline is not None and time.monotonic() >= deadline
+                if is_stationary and attempt < max_attempts and not deadline_reached:
+                    # Discard this attempt BEFORE claiming route ownership or emitting
+                    # single-shot decision/supersede markers; re-take a fresh frame in LOITER.
+                    self.mark(
+                        'phase_cell_dispatch_retry',
+                        attempt=attempt,
+                        max_attempts=max_attempts,
+                        frame_id=str(now),
+                        cell_id=cell_id,
+                        action=action,
+                        stationary=True,
+                        reason='entry_proof_stale_at_dispatch',
+                        elapsed_ms=round(elapsed_ns / 1e6, 3),
+                        budget_ms=MAX_AGE_US / 1000,
+                        stage_timings_ms=dict(stage_timings),
+                        stream_ages_ms=stream_ages,
+                    )
+                    continue
+
+            if evidence is not None:
+                self.mark('scenario_sitl_electrical_counter', status='bound', applies=False,
+                          generation=stamp.fault_generation, basis='ASSUMED_SIM', scope='SITL-only',
+                          bounds_sha256=self.provider.electrical_bounds.sha256,
+                          review_sha256=self.provider.electrical_bounds.review_sha256,
+                          frame_id=stamp.frame_id, frame_received_us=stamp.received_us,
+                          frame_hrt_us=stamp.hrt_us, parameter_sha256=stamp.parameter_sha256,
+                          raw_voltage_v=raw.voltage_v, raw_voltage_source_us=raw.source_us,
+                          counter=counter_dict)
+            self.mark('phase_cell_wire_v2', request=dict(request.request), user_content=request.user_content,
+                      frame_id=str(now), gaps={'l': ['new_scope_has_no_approved_coverage'],
+                                              **({'b': [gap]} if gap else {})})
+            self.mark('phase_cell_decision', frame=frame_dict, frame_id=str(now),
+                      cell_id=cell_id if cell_id is not None else self.cell['cell_id'],
+                      allowed=reason is None, reason=reason, action=action, origin_boot_ms=origin,
+                      elapsed_s=elapsed_s, battery_lower_wh=battery.b[0] if battery else None,
+                      counter_used_wh=reading.used_wh_upper if reading else None,
+                      attempt=attempt, max_attempts=max_attempts,
+                      stage_timings_ms=dict(stage_timings), stream_ages_ms=stream_ages)
+            t_decision = time.monotonic_ns()
+            stage_timings['decision_ms'] = round((t_decision - t_wire) / 1e6, 3)
+            if reason:
+                self.abort(reason, stream_ages_ms=stream_ages, attempt=attempt,
+                           max_attempts=max_attempts, stage_timings_ms=dict(stage_timings))
+            post_decision_ns = t_decision - now
+            if stale_before_supersede or not 0 <= post_decision_ns <= max_age_ns:
+                deadline_reached = deadline is not None and time.monotonic() >= deadline
+                self.abort('entry_proof_stale_at_dispatch', stream_ages_ms=stream_ages,
+                           attempt=attempt, max_attempts=max_attempts, stationary=is_stationary,
+                           elapsed_ms=round(post_decision_ns / 1e6, 3), budget_ms=MAX_AGE_US / 1000,
+                           staging_deadline_reached=deadline_reached,
+                           stage_timings_ms=dict(stage_timings))
+            if self.dispatched or self.route_gate.owner is not None or not self.native.claim():
+                self.abort('route_ownership_unavailable', stream_ages_ms=stream_ages,
+                           attempt=attempt, stage_timings_ms=dict(stage_timings))
+            t_supersede = time.monotonic_ns()
+            stage_timings['supersede_ms'] = round((t_supersede - t_decision) / 1e6, 3)
+            stage_timings['elapsed_to_supersede_ms'] = round((t_supersede - now) / 1e6, 3)
+            self.mark('collector_route_superseded', owner=self.route_gate.owner, step_index=0,
+                      phase='phase_cell', attempt=attempt, stage_timings_ms=dict(stage_timings))
+            if not 0 <= time.monotonic_ns() - now <= max_age_ns:
+                self.abort('entry_proof_stale_at_dispatch', stream_ages_ms=stream_ages,
+                           attempt=attempt, max_attempts=max_attempts,
+                           stage_timings_ms=dict(stage_timings))
+            self.dispatch_frame_ns, self.dispatch_origin_ms = now, origin
+            self._dispatch_timings = dict(stage_timings)
+            self._dispatch_supersede_ns = t_supersede
+            self._dispatch_attempt = attempt
+            receipt = self.native.rtl() if action == 'return' else self.native.land()
+            if receipt.ack_result != 0:
+                self.abort('native_ack_not_accepted', stream_ages_ms=stream_ages)
+            return
 
     def tick(self, *_args, **_kwargs):
         if not self.dispatched:

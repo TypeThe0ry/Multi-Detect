@@ -961,3 +961,301 @@ def test_full_pack_send_battery_sufficiency_fails_closed(tmp_path, monkeypatch, 
             driver.send_native(*command)
         assert not sent and driver.dispatched is False
     assert rows[0]['allowed'] is (reason is None) and rows[0]['reason'] == reason
+
+
+def _dispatch_retry_driver(monkeypatch, *, command_speed_mps=0, attempt_delays_ms=(10.0,),
+                           send_native_delay_ms=0.0, staging_deadline_s=None):
+    """Build a deterministic fake-clock driver exercising real PhaseCellScenario.dispatch()."""
+    driver = object.__new__(PhaseCellScenario)
+    clock_ns = [1_000_000_000_000]
+    rows, sent = [], []
+    claim_calls = {'native': 0}
+    evidence_calls = {'n': 0}
+
+    def monotonic_ns():
+        return clock_ns[0]
+
+    def monotonic():
+        return clock_ns[0] / 1e9
+
+    def advance_ms(delta_ms):
+        clock_ns[0] += int(round(delta_ms * 1_000_000))
+
+    monkeypatch.setattr(scenario_api, 'time', SimpleNamespace(
+        monotonic=monotonic, monotonic_ns=monotonic_ns, sleep=lambda s: advance_ms(s * 1000.0),
+    ))
+
+    is_moving = command_speed_mps != 0
+    action = 'return' if is_moving else 'land-now'
+    cell_id = 'rtl-r1-h1-v1' if is_moving else 'land-h83-hover'
+    target_speed = abs(command_speed_mps)
+    target = dict(radius_m=65 if is_moving else 0, height_m=84 if is_moving else 83,
+                  entry_speed_mps=target_speed)
+    driver.stage = dict(
+        radius_tolerance_m=2.0, height_tolerance_m=1.0, speed_tolerance_mps=0.5,
+        cross_track_m=5.0, start_along_m=60 if is_moving else 0,
+        loiter_along_m=64 if is_moving else 0, limit_along_m=70 if is_moving else 0,
+        command_speed_mps=command_speed_mps, stage_deadline_s=72,
+        native_time_upper_s=100, native_energy_upper_wh=30,
+    )
+    driver.plan = dict(target=target, staging=driver.stage)
+    driver.cell = dict(cell_id=cell_id, action=action,
+                       radius_m=[30, 65, 100] if is_moving else [0],
+                       height_m=[83, 84, 85] if is_moving else [83],
+                       entry_speed_mps=[0, 1, 2] if is_moving else [0])
+    driver.scope = dict(fault_floor_pct=57, pad=dict(radius_m=15))
+    driver.package = SimpleNamespace(document=dict(
+        budget=dict(time_s=1000, reserve_time_s=120, energy_wh=97.68, reserve_energy_wh=19.536),
+    ))
+    driver.full_pack = False
+    driver.dispatched = False
+    driver.crossing = False
+    driver.abort_reason = None
+    driver.dispatch_frame_ns = None
+    driver.dispatch_origin_ms = None
+    driver._staging_deadline = (monotonic() + staging_deadline_s) if staging_deadline_s is not None else None
+    driver._dispatch_timings = None
+    driver._dispatch_supersede_ns = None
+    driver._dispatch_attempt = None
+    driver.target_peer = (1, 1)
+    driver.clock = lambda: 45_000
+    driver.record = rows.append
+    driver.connection = SimpleNamespace(mav=SimpleNamespace(command_long_send=lambda *args: sent.append(args)))
+
+    class Gate:
+        owner = None
+
+        def claim(self, owner):
+            if owner == 'native':
+                claim_calls['native'] += 1
+            if self.owner is None:
+                self.owner = owner
+            return True
+
+    driver.route_gate = Gate()
+    driver.reader = SimpleNamespace(
+        raise_if_failed=lambda: None,
+        latest_control_state=lambda: SimpleNamespace(received_monotonic_ns={
+            name: monotonic_ns() - 5_000_000 for name, _ in scenario_api.CONTROL_STREAM_BOUNDS_MS
+        }),
+    )
+
+    frame_template = StageFrame(
+        radius_m=target['radius_m'], height_m=target['height_m'],
+        along_m=target['radius_m'], cross_m=0.0,
+        along_velocity_mps=float(command_speed_mps),
+        speed_upper_mps=float(target_speed),
+        mode=scenario_api.AUTO_LOITER, control_ok=True, corridor_ok=True, geofence_ok=True,
+        battery_pct=57,
+    )
+
+    def read_frame(*, require_floor=False, allow_ground=False):
+        advance_ms(0.5)
+        now = monotonic_ns()
+        state = driver.reader.latest_control_state()
+        driver._last_stream_ages_ms = {name: 5.0 for name, _ in scenario_api.CONTROL_STREAM_BOUNDS_MS}
+        driver._last_stream_ages_ns = now
+        return frame_template, state, now, (float(target['radius_m']), 0.0, 401.23), (None, None)
+
+    @dataclass
+    class SyntheticCounter:
+        used_wh_upper: float = 1.0
+        used_hj_upper: int = 36
+
+    def evidence(_state, now_ns, _point):
+        idx = evidence_calls['n']
+        evidence_calls['n'] += 1
+        delay = attempt_delays_ms[min(idx, len(attempt_delays_ms) - 1)]
+        advance_ms(delay)
+        stamp = SimpleNamespace(
+            frame_id=str(now_ns), received_us=now_ns // 1000, hrt_us=45_000_000,
+            parameter_sha256='a' * 64, fault_generation=1,
+        )
+        path = SimpleNamespace(
+            ground_speed_upper_mps=frame_template.speed_upper_mps,
+            verified_native_actions={action},
+        )
+        truth = SimpleNamespace(truth_ne_amsl=(0.0, 0.0, 401.23), residual_m=0.05)
+        raw = SimpleNamespace(voltage_v=15.4, source_us=45_000_000)
+        battery = SimpleNamespace(b=(55.0, 56.0))
+        return (stamp, path, truth, raw, battery, SyntheticCounter()), None
+
+    driver.read_frame = read_frame
+    driver.provider = SimpleNamespace(
+        parameters=SimpleNamespace(generation=1, parameter_sha256='a' * 64),
+        electrical_bounds=SimpleNamespace(sha256='b' * 64, review_sha256='c' * 64),
+        evidence=evidence,
+    )
+
+    def fake_render(*, task, base_request, wire):
+        advance_ms(0.25)
+        return SimpleNamespace(
+            request={'wire_v': 2, 'request_id': base_request['request_id'],
+                     'recovery': {'b': list(wire.b), 'q': list(wire.q)}},
+            user_content='{}',
+        )
+
+    monkeypatch.setattr(scenario_api, 'render_x1_request', fake_render)
+
+    def do_native():
+        advance_ms(send_native_delay_ms)
+        driver.send_native(1, 1, 20 if action == 'return' else 176, 0, 1, 4, 6, 0, 0, 0, 0)
+        return SimpleNamespace(ack_result=0)
+
+    driver.native = SimpleNamespace(
+        claim=lambda: driver.route_gate.claim('native'),
+        rtl=do_native,
+        land=do_native,
+    )
+    return driver, rows, sent, claim_calls, evidence_calls, advance_ms
+
+
+def test_dispatch_pre_supersede_stale_retries_hover_and_succeeds(monkeypatch):
+    driver, rows, sent, claim_calls, evidence_calls, _ = _dispatch_retry_driver(
+        monkeypatch, command_speed_mps=0, attempt_delays_ms=(550.0, 520.0, 12.0),
+    )
+    driver.dispatch(10_000)
+    assert driver.dispatched is True
+    assert len(sent) == 1
+    assert evidence_calls['n'] == 3
+    assert claim_calls['native'] == 1
+    retries = [row for row in rows if row['message_type'] == 'phase_cell_dispatch_retry']
+    assert len(retries) == 2
+    assert [row['attempt'] for row in retries] == [1, 2]
+    assert all(
+        row['reason'] == 'entry_proof_stale_at_dispatch' and row['stationary'] is True
+        and row['elapsed_ms'] > 500.0 and row['budget_ms'] == 500.0
+        and {'frame_ms', 'evidence_ms', 'reserve_ms', 'wire_ms', 'elapsed_to_decision_ms'} <= set(row['stage_timings_ms'])
+        for row in retries
+    )
+    # Single-shot audit markers emitted only once for the winning attempt.
+    decisions = [row for row in rows if row['message_type'] == 'phase_cell_decision']
+    wires = [row for row in rows if row['message_type'] == 'phase_cell_wire_v2']
+    superseded = [row for row in rows if row['message_type'] == 'collector_route_superseded']
+    writes = [row for row in rows if row['message_type'] == 'phase_cell_native_write']
+    counters = [row for row in rows if row['message_type'] == 'scenario_sitl_electrical_counter']
+    assert len(decisions) == len(wires) == len(superseded) == len(writes) == len(counters) == 1
+    assert not any(row['message_type'] == 'phase_cell_abort' for row in rows)
+    assert decisions[0]['attempt'] == superseded[0]['attempt'] == writes[0]['attempt'] == 3
+    assert counters[0]['frame_id'] == decisions[0]['frame_id'] == wires[0]['frame_id']
+    assert int(decisions[0]['frame_id']) > int(retries[-1]['frame_id']) > int(retries[0]['frame_id'])
+    write_timings = writes[0]['stage_timings_ms']
+    assert {'frame_ms', 'evidence_ms', 'reserve_ms', 'wire_ms', 'decision_ms', 'supersede_ms',
+            'write_ms', 'total_ms'} <= set(write_timings)
+    assert write_timings['evidence_ms'] == pytest.approx(12.0, abs=0.1)
+    assert write_timings['total_ms'] < 500.0
+
+
+def test_dispatch_hover_exhausts_retries_and_aborts_stale(monkeypatch):
+    driver, rows, sent, claim_calls, evidence_calls, _ = _dispatch_retry_driver(
+        monkeypatch, command_speed_mps=0, attempt_delays_ms=(550.0,),
+    )
+    with pytest.raises(PhaseAbort, match=r'^entry_proof_stale_at_dispatch$'):
+        driver.dispatch(10_000)
+    assert not sent and driver.dispatched is False
+    assert evidence_calls['n'] == scenario_api.DISPATCH_MAX_ATTEMPTS
+    assert claim_calls['native'] == 0
+    assert not any(row['message_type'] == 'collector_route_superseded' for row in rows)
+    retries = [row for row in rows if row['message_type'] == 'phase_cell_dispatch_retry']
+    assert len(retries) == scenario_api.DISPATCH_MAX_ATTEMPTS - 1
+    assert [row['attempt'] for row in retries] == list(range(1, scenario_api.DISPATCH_MAX_ATTEMPTS))
+    abort, = (row for row in rows if row['message_type'] == 'phase_cell_abort')
+    assert abort['reason'] == 'entry_proof_stale_at_dispatch'
+    assert abort['attempt'] == scenario_api.DISPATCH_MAX_ATTEMPTS
+    assert abort['max_attempts'] == scenario_api.DISPATCH_MAX_ATTEMPTS
+    assert abort['stationary'] is True
+    assert {'frame_ms', 'evidence_ms', 'reserve_ms', 'wire_ms', 'decision_ms'} <= set(abort['stage_timings_ms'])
+
+
+def test_dispatch_hover_stops_retrying_at_staging_deadline(monkeypatch):
+    driver, rows, sent, claim_calls, evidence_calls, _ = _dispatch_retry_driver(
+        monkeypatch, command_speed_mps=0, attempt_delays_ms=(550.0, 10.0), staging_deadline_s=0.4,
+    )
+    with pytest.raises(PhaseAbort, match=r'^entry_proof_stale_at_dispatch$'):
+        driver.dispatch(10_000)
+    assert not sent and driver.dispatched is False
+    assert evidence_calls['n'] == 1
+    assert claim_calls['native'] == 0
+    assert not any(row['message_type'] == 'phase_cell_dispatch_retry' for row in rows)
+    abort, = (row for row in rows if row['message_type'] == 'phase_cell_abort')
+    assert abort['staging_deadline_reached'] is True
+
+
+@pytest.mark.parametrize('speed', [1.0, -2.0])
+def test_dispatch_moving_cell_does_not_retry_on_stale(monkeypatch, speed):
+    driver, rows, sent, claim_calls, evidence_calls, _ = _dispatch_retry_driver(
+        monkeypatch, command_speed_mps=speed, attempt_delays_ms=(550.0, 10.0),
+    )
+    with pytest.raises(PhaseAbort, match=r'^entry_proof_stale_at_dispatch$'):
+        driver.dispatch(10_000)
+    assert not sent and driver.dispatched is False
+    assert evidence_calls['n'] == 1
+    assert claim_calls['native'] == 0
+    assert not any(row['message_type'] == 'phase_cell_dispatch_retry' for row in rows)
+    assert not any(row['message_type'] == 'collector_route_superseded' for row in rows)
+    abort, = (row for row in rows if row['message_type'] == 'phase_cell_abort')
+    assert abort['reason'] == 'entry_proof_stale_at_dispatch'
+    assert abort['attempt'] == 1 and abort['max_attempts'] == 1 and abort['stationary'] is False
+    assert {'frame_ms', 'evidence_ms', 'reserve_ms', 'wire_ms', 'decision_ms'} <= set(abort['stage_timings_ms'])
+
+
+def test_dispatch_strict_final_send_native_check_unchanged_after_supersede(monkeypatch):
+    # Pre-supersede decision succeeds quickly on attempt 1, then a stall happens before send_native().
+    # The final send_native() check remains strictly single-shot fail-closed (no retry after supersede).
+    driver, rows, sent, claim_calls, evidence_calls, _ = _dispatch_retry_driver(
+        monkeypatch, command_speed_mps=0, attempt_delays_ms=(10.0,), send_native_delay_ms=510.0,
+    )
+    with pytest.raises(PhaseAbort, match=r'^entry_proof_stale_at_dispatch$'):
+        driver.dispatch(10_000)
+    assert not sent and driver.dispatched is False
+    assert evidence_calls['n'] == 1
+    assert claim_calls['native'] == 1
+    assert len([row for row in rows if row['message_type'] == 'collector_route_superseded']) == 1
+    assert not any(row['message_type'] == 'phase_cell_dispatch_retry' for row in rows)
+    abort, = (row for row in rows if row['message_type'] == 'phase_cell_abort')
+    assert abort['reason'] == 'entry_proof_stale_at_dispatch'
+
+
+def test_dispatch_warms_wire_v2_before_taking_proof_frame(monkeypatch):
+    driver, rows, sent, _, _, advance_ms = _dispatch_retry_driver(
+        monkeypatch, command_speed_mps=0, attempt_delays_ms=(5.0,),
+    )
+    warm_calls = []
+
+    def slow_warm():
+        warm_calls.append(scenario_api.time.monotonic_ns())
+        advance_ms(650.0)  # Simulate cold 18 MB tokenizer load outside proof window.
+
+    driver._warm_wire_v2 = slow_warm
+    driver.dispatch(10_000)
+    assert len(warm_calls) == 1
+    assert driver.dispatched is True and len(sent) == 1
+    assert not any(row['message_type'] == 'phase_cell_dispatch_retry' for row in rows)
+    write, = (row for row in rows if row['message_type'] == 'phase_cell_native_write')
+    assert write['stage_timings_ms']['total_ms'] < 20.0
+    assert int(write['frame_id']) > warm_calls[0]
+
+
+def test_audit_accepts_collected_attempt_with_dispatch_retries_and_stage_timings(tmp_path):
+    scope, cell, landing = synthetic_attempt(tmp_path, full=True)
+    mavlink, = tmp_path.glob('flight/episodes/*/mavlink.jsonl')
+    rows = [json.loads(line) for line in mavlink.read_text().splitlines()]
+    decision, = (row for row in rows if row['message_type'] == 'phase_cell_decision')
+    superseded, = (row for row in rows if row['message_type'] == 'collector_route_superseded')
+    frame_ns = int(decision['frame_id'])
+    timings = {'frame_ms': 0.2, 'evidence_ms': 1.1, 'reserve_ms': 0.1, 'wire_ms': 0.4,
+               'elapsed_to_decision_ms': 1.8, 'decision_ms': 0.1, 'supersede_ms': 0.02,
+               'elapsed_to_supersede_ms': 1.92}
+    decision.update(attempt=2, max_attempts=5, stage_timings_ms=timings)
+    superseded.update(attempt=2, stage_timings_ms=timings)
+    retry_row = dict(
+        message_type='phase_cell_dispatch_retry', attempt=1, max_attempts=5,
+        frame_id=str(frame_ns - 600_000_000), cell_id=cell['cell_id'], action=cell['action'],
+        stationary=True, reason='entry_proof_stale_at_dispatch', elapsed_ms=540.0, budget_ms=500.0,
+        stage_timings_ms={'frame_ms': 0.2, 'evidence_ms': 539.1, 'reserve_ms': 0.1,
+                          'wire_ms': 0.4, 'elapsed_to_decision_ms': 540.0},
+    )
+    rows.insert(rows.index(decision), retry_row)
+    write_rows(mavlink, rows)
+    _, result = collect.finalize(tmp_path, scope, cell, landing, None)
+    assert result['status'] == 'collected', result['reason']
