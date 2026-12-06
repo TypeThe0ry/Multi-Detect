@@ -1124,6 +1124,16 @@ class PhaseCellScenario(CollectorScenario):
                     counter_used_wh=reading.used_wh_upper, stage=self.stage,
                     budget=active_budget, scope=self.scope,
                 )
+            if reason == 'energy_reserve' and battery is not None and reading is not None:
+                # Read-only observation: the measured values behind the fail-closed energy gate.
+                required = battery_sufficiency_required_wh(self.scope, active_budget)
+                used = Fraction(str(reading.used_wh_upper))
+                self.mark('phase_cell_energy_reserve_rejection', frame_id=stamp.frame_id, frame_hrt_us=stamp.hrt_us,
+                          parameter_sha256=stamp.parameter_sha256, generation=stamp.fault_generation,
+                          battery=asdict(raw), battery_wh=battery.b, counter=asdict(reading), elapsed_s=elapsed_s,
+                          required_wh=None if required is None else float(required),
+                          remaining_wh=float(Fraction(str(battery.b[0])) - used),
+                          shortfall_wh=None if required is None else float(required - (Fraction(str(battery.b[0])) - used)))
             t_reserve = time.monotonic_ns()
             request = render_x1_request(
                 task=wire_task,
