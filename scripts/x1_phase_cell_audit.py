@@ -2,6 +2,10 @@
 
 from pathlib import Path
 
+from multidetect.autonomy.x1_visible_calibration import (
+    BatteryReadback, FrameStamp, RawBatterySample, SitlBatteryProducer, SitlIdentity,
+)
+
 from multidetect.autonomy.serialization import strict_json_loads
 from multidetect.sim_teacher.x1_sitl_electrical_counter import MAX_AGE_US
 from scripts import x1_phase_cell_scope as scope_api
@@ -102,13 +106,15 @@ def verify_attempt(attempt):
     root = attempt.resolve()
     result_path = root / 'flight/result.json'
     result = _load(result_path)
-    if (result['schema'], result['basis'], result['scope'], result['scenario_id'], result['retries']) != (
-        RESULT_SCHEMA, 'ASSUMED_SIM', 'SITL-only', scope_api.SCENARIO, 0,
-    ) or type(result['retries']) is not int:
+    scenario_id = result['scenario_id']
+    if ((result['schema'], result['basis'], result['scope'], result['retries']) != (
+            RESULT_SCHEMA, 'ASSUMED_SIM', 'SITL-only', 0) or type(result['retries']) is not int
+            or scenario_id not in scope_api.PROFILES):
         raise ValueError('expected an exact phase-cell collection result')
     inputs = result['inputs']
     scope_path = _checked_file(root, inputs['scope.json'], expected_path='inputs/scope.json')
-    scope = scope_api.checked_scope(scope_path)
+    scope = scope_api.checked_scope(scope_path, scenario_id=scenario_id)
+    full_pack = scenario_id == scope_api.FULL_SCENARIO
     if result['scope_sha256'] != scope['scope_sha256']:
         raise ValueError('phase_cell_result_scope_mismatch')
     trace = dict(attempt=str(root), basis='ASSUMED_SIM', scope='SITL-only',
@@ -147,8 +153,6 @@ def verify_attempt(attempt):
     handoff = _one(rows, 'scenario_native_handoff')
     superseded = _one(rows, 'collector_route_superseded')
     prearm = _one(rows, 'phase_cell_prearm')
-    observed = _one(rows, 'phase_cell_fault_observed')
-    injected = _one(rows, 'scenario_injected')
     loiter = _one(rows, 'phase_cell_stage_mode_confirmed', lambda row: row['mode'] == [4, 3])
     decision = _one(rows, 'phase_cell_decision')
     wire = _one(rows, 'phase_cell_wire_v2')
@@ -173,21 +177,37 @@ def verify_attempt(attempt):
             or prearm['scope_sha256'] != scope['scope_sha256'] or prearm['peer'] != [1, 1]
             or prearm['px4_revision'] != scope['px4_commit']
             or any(prearm['parameters'].get(name) != value for name, value in scope['parameters'].items())
-            or observed['generation'] != 1 or observed['battery_pct'] != scope['fault_floor_pct']
-            or injected['scheduled_offset_ms'] != scope['inherited_physical_inputs']['at_ms']
-            or injected['origin_boot_ms'] != decision['origin_boot_ms']
-            or injected['observed_boot_ms'] < injected['origin_boot_ms'] + injected['scheduled_offset_ms']
-            or injected['applied']['floor_pct'] != scope['fault_floor_pct'] or injected['applied']['drain_s'] != 1
             or decision['allowed'] is not True or decision['cell_id'] != cell['cell_id'] or decision['action'] != action
             or wire['request']['wire_v'] != 2 or wire['frame_id'] != frame_id or not wire['gaps'].get('l')
             or result['landing']['landed_state'] != 1 or result['landing']['method'] != 'native_' + action):
         raise ValueError('phase_cell_dispatch_contract_unproven')
+    if full_pack:
+        parameters = BatteryReadback(**prearm['battery_readback'])
+        initial = scope['initial_battery']
+        if (any(row['message_type'] in ('phase_cell_fault_observed', 'scenario_injected') for row in rows)
+                or prearm['generation'] != 0 or prearm['initial_battery_pct'] != 100
+                or not 0 <= prearm['receive_monotonic_ns'] - prearm['battery_wire_ns'] <= MAX_AGE_US * 1000
+                or parameters.generation != 0
+                or (parameters.drain_s, parameters.floor_pct) != (initial['nominal_drain_s'], initial['nominal_floor_pct'])
+                or decision['elapsed_s'] * 1000 < decision['origin_boot_ms'] + initial['staging_not_before_ms']):
+            raise ValueError('phase_cell_nominal_full_pack_unproven')
+        parameter_sha, generation = parameters.parameter_sha256, 0
+    else:
+        observed = _one(rows, 'phase_cell_fault_observed')
+        injected = _one(rows, 'scenario_injected')
+        if (observed['generation'] != 1 or observed['battery_pct'] != scope['fault_floor_pct']
+                or injected['scheduled_offset_ms'] != scope['inherited_physical_inputs']['at_ms']
+                or injected['origin_boot_ms'] != decision['origin_boot_ms']
+                or injected['observed_boot_ms'] < injected['origin_boot_ms'] + injected['scheduled_offset_ms']
+                or injected['applied']['floor_pct'] != scope['fault_floor_pct'] or injected['applied']['drain_s'] != 1):
+            raise ValueError('phase_cell_fault_contract_unproven')
+        parameter_sha, generation = observed['parameter_sha256'], 1
     from scripts.x1_phase_cell_scenario import StageFrame, reserve_rejection, stage_rejection
 
     data = decision['frame']
     frame = StageFrame(**{**data, 'mode': tuple(data['mode'])})
     if stage_rejection(frame, plan['staging'], cell, plan['target'],
-                       floor=scope['fault_floor_pct'], pad_radius=scope['pad']['radius_m']):
+                       floor=scope.get('fault_floor_pct'), pad_radius=scope['pad']['radius_m']):
         raise ValueError('phase_cell_staging_contract_unproven')
     package = _load(root / 'inputs/package.json')
     budget = package['budget']
@@ -206,15 +226,51 @@ def verify_attempt(attempt):
     bound = _one(rows, 'scenario_sitl_electrical_counter', lambda row: row.get('frame_id') == frame_id)
     if (bound['status'] != 'bound' or bound['basis'] != 'ASSUMED_SIM' or bound['scope'] != 'SITL-only'
             or bound['applies'] is not False or bound['bounds_sha256'] != counter.sha256
-            or bound['review_sha256'] != counter.review_sha256 or bound['generation'] != 1
+            or bound['review_sha256'] != counter.review_sha256 or bound['generation'] != generation
             or decision['counter_used_wh'] != bound['counter']['used_hj_upper'] / 36.0
             or decision['battery_lower_wh'] != wire['request']['recovery']['b'][0]
-            or bound['parameter_sha256'] != observed['parameter_sha256']
+            or bound['parameter_sha256'] != parameter_sha
             or bound['counter']['process_boot_sha256'] != prearm['boot_sha256']
             or bound['frame_received_us'] != frame_ns // 1000
             or not 0 <= bound['frame_hrt_us'] - bound['raw_voltage_source_us'] <= MAX_AGE_US
             or not 0 <= bound['frame_hrt_us'] - bound['counter']['source_us'] <= MAX_AGE_US):
         raise ValueError('phase_cell_same_frame_counter_binding_mismatch')
+    if full_pack:
+        last = _one(rows, 'phase_cell_precommand_reserve')
+        last_ns = int(last['frame_id'])
+        last_frame = StageFrame(**{**last['frame'], 'mode': tuple(last['frame']['mode'])})
+        raw_battery = last['battery']
+        identity = SitlIdentity(**raw_battery['identity'])
+        sample = RawBatterySample(**{**raw_battery, 'identity': identity})
+        stamp = FrameStamp(identity, last['frame_id'], last['frame_hrt_us'], last_ns // 1000,
+                           0, parameter_sha, 0)
+        battery = SitlBatteryProducer(identity, identity.boot + '/episode-arm').produce(stamp, parameters, sample)
+        reading = last['counter']
+        # NativeHandoffPort timestamps immediately before entering send_native.
+        if (last['allowed'] is not True or last['reason'] is not None or last['generation'] != 0
+                or last['parameter_sha256'] != parameter_sha
+                or not sent <= last_ns <= last['receive_monotonic_ns'] <= command['ack_monotonic_ns']
+                or last['receive_monotonic_ns'] - last_ns > MAX_AGE_US * 1000
+                or (identity.image_id, identity.px4_revision, identity.world_sha256, identity.sysid, identity.compid)
+                    != (scope['image_id'], scope['px4_commit'], scope['world_sha256'], 1, 1)
+                or scope_api.digest(identity.boot.encode()) != prearm['boot_sha256']
+                or reading['process_boot_sha256'] != prearm['boot_sha256']
+                or reading['arm_us'] != bound['counter']['arm_us']
+                or not 0 <= last['frame_hrt_us'] - reading['source_us'] <= MAX_AGE_US
+                or not 0 <= last_ns // 1000 - reading['host_us'] <= MAX_AGE_US
+                or reading['used_hj_upper'] < bound['counter']['used_hj_upper']
+                or battery.b is None or list(battery.b) != last['battery_wh']
+                or last['elapsed_s'] < decision['elapsed_s']
+                or last_frame.battery_pct < initial['nominal_floor_pct']
+                or stage_rejection(last_frame, plan['staging'], cell, plan['target'],
+                                   floor=None, pad_radius=scope['pad']['radius_m'])
+                or reserve_rejection(elapsed_s=last['elapsed_s'], battery_lower_wh=battery.b[0],
+                                     counter_used_wh=reading['used_hj_upper'] / 36.0,
+                                     stage=plan['staging'], budget=budget)):
+            raise ValueError('phase_cell_precommand_reserve_unproven')
+        bound = {**bound, 'frame_id': last['frame_id'], 'frame_hrt_us': last['frame_hrt_us'],
+                 'frame_received_us': last_ns // 1000, 'counter': reading,
+                 'raw_voltage_v': sample.voltage_v, 'raw_voltage_source_us': sample.source_us}
     trace.update(mavlink=str(mavlink), mavlink_sha256=result['mavlink']['sha256'],
                  touchdown_state=contact['state'], native_send_ns=sent, settle=settle,
                  counter_review_sha256=counter.review_sha256, mode=wanted[2])

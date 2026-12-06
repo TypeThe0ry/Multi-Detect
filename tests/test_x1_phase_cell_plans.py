@@ -82,3 +82,27 @@ def test_moving_land_uses_inward_pad_limited_runout(inputs):
     assert abs(stage['limit_along_m']) < scope['pad']['radius_m'] < details['mode_window_runout_m']
     assert plan['staging']['native_time_upper_s'] >= details['pinned_terminal_time_s']
     assert details['terminal_height_upper_m'] == 90
+
+
+def test_full_pack_package_screen_and_runtime_voltage_ceiling(inputs, monkeypatch):
+    legacy, *derivation = inputs
+    scope = pins.checked_scope(scenario_id=pins.FULL_SCENARIO)
+    home_height = scope['inherited_physical_inputs']['home_ne_amsl_m'][2]
+    site = SimpleNamespace(terrain=SimpleNamespace(sample_local=lambda *_: SimpleNamespace(elevation_m=home_height)))
+    monkeypatch.setattr(plans.demo, 'verify_retask_home_survey', lambda *_: (1, 2, 3))
+    monkeypatch.setattr(plans, 'check_static_geometry', lambda *_, **__: None)
+    package = SimpleNamespace(document=dict(budget=dict(energy_wh=97.68, reserve_energy_wh=19.536,
+                                                        time_s=1000, reserve_time_s=120)))
+    template = plans.document(pins.ROOT / pins.LEGACY.template)
+    for cell in scope['cells'] + scope['land_controls']:
+        plan, details = plans.make_plan(scope, cell, *derivation, 72.624, 44.66)
+        old, _ = plans.make_plan(legacy, cell, *derivation, 72.624, 44.66)
+        assert (plan['target'], plan['staging']) == (old['target'], old['staging'])
+        result = plans.static_checks(scope, cell, plan, details, site, {}, package, None, template)
+        rtl = cell['action'] == 'return'
+        assert result['status'] == 'no_static_veto'
+        assert result['deadline_boot_quote_rejection'] is None
+        assert result['package_headroom_wh'] == (0.662 if rtl else 48.653)
+        assert result['voltage_ceiling_headroom_wh'] == (-2.018 if rtl else 45.973)
+        assert result['voltage_ceiling_rejection'] == ('energy_reserve' if rtl else None)
+        assert result['measurement_status'] == plans.FOLLOWUP

@@ -197,7 +197,8 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
     details = dict(pinned_terminal_time_s=terminal, terminal_height_upper_m=height_hi, terminal_time_s=terminal_s,
                    terminal_power_w=terminal_w, return_time_s=transit_s, return_power_w=transit_w if is_return else 0,
                    mode_window_runout_m=runout if speed else 0, runup_m=runup, runup_witnesses=witnesses,
-                   fault_earliest_boot_s=scope['inherited_physical_inputs']['at_ms'] / 1000,
+                   fault_earliest_boot_s=(scope['initial_battery']['staging_not_before_ms'] if 'initial_battery' in scope
+                                          else scope['inherited_physical_inputs']['at_ms']) / 1000,
                    stage_deadline_boot_quote_s=boot_origin_s + deadline)
     return plan, details
 
@@ -224,28 +225,44 @@ def static_checks(scope, cell, plan, details, site, survey, package, profile, te
     check_static_geometry(scope, plan, site, survey, package, profile, template, check=check)
     stage, target = plan['staging'], plan['target']
     pad = scope['pad']['radius_m']
-    pct = scope['fault_floor_pct']
+    full_pack = scope['scenario_id'] == pins.FULL_SCENARIO
+    pct = 100 if full_pack else scope['fault_floor_pct']
     frame = StageFrame(target['radius_m'], target['height_m'], stage['loiter_along_m'], 0,
                        stage['command_speed_mps'], target['entry_speed_mps'], AUTO_LOITER, True, True, True, pct)
-    verdict('nominal_stage_at_pinned_floor', stage_rejection(frame, stage, cell, target, floor=pct, pad_radius=pad))
-    floor_wh = _wh_wire(Fraction(pct, 100) * _CAPACITY, Fraction(1) * _CAPACITY)[0]
+    stage_check = 'nominal_stage_full_pack' if full_pack else 'nominal_stage_at_pinned_floor'
+    verdict(stage_check, stage_rejection(frame, stage, cell, target, floor=scope.get('fault_floor_pct'), pad_radius=pad))
     budget = package.document['budget']
+    voltage_ceiling_wh = _wh_wire(Fraction(pct, 100) * _CAPACITY, _CAPACITY)[0]
+    # The full-package screen quotes the initial budget at zero spend. The
+    # existing voltage model has a separate, lower ceiling at the wire.
+    modeled_wh = budget['energy_wh'] if full_pack else voltage_ceiling_wh
     # Counter consumption is nonnegative. A rejection at zero is conclusive at
     # the modeled stock floor; a pass still requires a live counter and voltage.
-    reason = reserve_rejection(elapsed_s=details['fault_earliest_boot_s'], battery_lower_wh=floor_wh, counter_used_wh=0,
+    reason = reserve_rejection(elapsed_s=details['fault_earliest_boot_s'], battery_lower_wh=modeled_wh, counter_used_wh=0,
                                stage=stage, budget=budget)
-    verdict('reserve_at_57_pct_zero_counter_earliest_boot', reason)
+    verdict('reserve_at_full_package_zero_counter_earliest_boot' if full_pack
+            else 'reserve_at_57_pct_zero_counter_earliest_boot', reason)
     quote_reason = reserve_rejection(elapsed_s=details['stage_deadline_boot_quote_s'],
-                                     battery_lower_wh=floor_wh, counter_used_wh=0, stage=stage, budget=budget)
-    available = Fraction(str(min(budget['energy_wh'], floor_wh)))
+                                     battery_lower_wh=modeled_wh, counter_used_wh=0, stage=stage, budget=budget)
+    available = Fraction(str(min(budget['energy_wh'], modeled_wh)))
     max_counter = available - Fraction(str(budget['reserve_energy_wh'])) - Fraction(str(stage['native_energy_upper_wh']))
     result = dict(cell_id=cell['cell_id'], status='statically_infeasible' if any(
         row['status'] == 'rejected' for row in checks.values()) else 'no_static_veto', checks=checks,
-        stock_floor_lower_wh=floor_wh, max_counter_used_wh=floor(max_counter * 1000) / 1000,
+        max_counter_used_wh=floor(max_counter * 1000) / 1000,
         reserve_energy_wh=budget['reserve_energy_wh'], reserve_time_s=budget['reserve_time_s'],
         mission_time_s=budget['time_s'], deadline_boot_quote_rejection=quote_reason,
         same_datum_pad_check='runtime same-frame truth and position residual required' if cell['action'] == 'land-now' else None,
         measurement_status=FOLLOWUP)
+    if full_pack:
+        voltage_headroom = (Fraction(str(voltage_ceiling_wh)) - Fraction(str(budget['reserve_energy_wh']))
+                            - Fraction(str(stage['native_energy_upper_wh'])))
+        result.update(initial_package_wh=modeled_wh, package_headroom_wh=float(max_counter),
+                      voltage_lower_bound_ceiling_wh=voltage_ceiling_wh,
+                      voltage_ceiling_headroom_wh=float(voltage_headroom),
+                      voltage_ceiling_rejection=reserve_rejection(elapsed_s=details['fault_earliest_boot_s'],
+                          battery_lower_wh=voltage_ceiling_wh, counter_used_wh=0, stage=stage, budget=budget))
+    else:
+        result['stock_floor_lower_wh'] = modeled_wh
     if cell['action'] == 'land-now':
         result['pad_truth_radius_plus_residual_must_be_below_m'] = (
             pad - stress.HOME_DATUM_ERROR_M - template['native']['return']['3']['value']['legs'][1]['padding_ne_m'])
@@ -273,21 +290,36 @@ PROVENANCE = {
 
 
 def review_request(scope, rows, sources, evidence_sha):
+    full_pack = scope['scenario_id'] == pins.FULL_SCENARIO
     lines = ['# SITL phase-cell review request', '',
              'Independent compute-line review requested. Hold cells with a static veto. All plans carry '
              '`needs_measurement_followup` for attainment, timing, and phase power.', '',
              f'- Scope SHA-256 `{scope["scope_sha256"]}`', f'- Evidence SHA-256 `{evidence_sha}`', '',
-             '| Plan | SHA-256 | Offline result | Rejection reasons |', '|---|---|---|---|']
+             '| Plan | SHA-256 | Offline result | Rejection reasons |'
+             + (' Package headroom (Wh) | Voltage ceiling headroom (Wh) |' if full_pack else ''),
+             '|---|---|---|---|' + ('---:|---:|' if full_pack else '')]
     for plan, _, safety, digest in rows:
         reasons = [row['reason'] for row in safety['checks'].values() if row['status'] == 'rejected']
-        lines.append(f'| `{plan["cell_id"]}` | `{digest}` | {safety["status"]} | {"; ".join(reasons)} |')
-    lines.extend(['', 'The reserve screen uses the modeled stock battery floor and zero counter consumption. '
-                  'Actual dispatch requires the live PX4 boot clock, same-frame voltage and process-bound '
-                  'consumption counter.', '', '## Sources', '', '| Source | Path | SHA-256 |', '|---|---|---|'])
+        row = f'| `{plan["cell_id"]}` | `{digest}` | {safety["status"]} | {"; ".join(reasons)} |'
+        if full_pack:
+            row += f' {safety["package_headroom_wh"]:.3f} | {safety["voltage_ceiling_headroom_wh"]:.3f} |'
+        lines.append(row)
+    battery_basis = ('The full-pack reserve screen uses the pinned 97.68 Wh package budget and zero counter '
+                     'consumption. The voltage producer’s 95.0 Wh maximum wire lower bound is shown separately. '
+                     'Stage depletion and counter consumption reduce the runtime headroom. The RTL cells are '
+                     'blocked at runtime under this voltage model and quote.' if full_pack else
+                     'The reserve screen uses the modeled stock battery floor and zero counter consumption.')
+    lines.extend(['', battery_basis, 'Actual dispatch requires the live PX4 boot clock, same-frame voltage '
+                  'and process-bound consumption counter.', '', '## Sources', '', '| Source | Path | SHA-256 |', '|---|---|---|'])
     for name, source in sorted(sources.items()):
         lines.append(f'| {name} | `{source["path"]}` | `{source["sha256"]}` |')
     lines.extend(['', '## Numeric provenance', '', '| Field | Derivation |', '|---|---|'])
     lines.extend(f'| `{name}` | {source} |' for name, source in PROVENANCE.items())
+    if full_pack:
+        lines.extend(['| `initial_package_wh` | Pinned mission package `budget.energy_wh`, zero consumption |',
+                      '| `package_headroom_wh` | Collector formula at the package ceiling and zero counter use |',
+                      '| `voltage_lower_bound_ceiling_wh` | 95.04 Wh voltage producer capacity rounded down to wire precision |',
+                      '| `voltage_ceiling_headroom_wh` | Collector formula at the maximum voltage-derived lower bound and zero counter use |'])
     field_names = list(PROVENANCE)
     lines.extend(['', '| Cell | ' + ' | '.join(f'`{name.split(".")[1]}`' for name in field_names) + ' |',
                   '|---|' + '---|' * len(field_names)])
@@ -303,7 +335,9 @@ def review_request(scope, rows, sources, evidence_sha):
 
 
 def generate(args):
-    scope = pins.checked_scope()
+    scenario_id = getattr(args, 'scenario_id', pins.SCENARIO)
+    scope = pins.checked_scope(scenario_id=scenario_id)
+    full_pack = scenario_id == pins.FULL_SCENARIO
     physical = scope['inherited_physical_inputs']
     scenario = pins.ROOT / ('configs/scenarios/realworld/delta_tailsitter_gimbal_cam/'
                             f'{scope["world"]}.scenario.json')
@@ -316,13 +350,13 @@ def generate(args):
         world_sha256=site.world_sha256, dem_sha256=site.terrain.source_sha256,
         models_root=args.models_root or provenance['models_root'], rtf_model_root=args.rtf_model_root)
     sources = {name: receipt(path, expected) for name, path, expected in (
-        ('scope', pins.SCOPE_PATH, None), ('counter manifest', pins.COUNTER_PATH, None), ('phase report', args.model_report, scope['source_report_sha256']),
+        ('scope', pins.SCOPE_PATHS[scenario_id], None), ('counter manifest', pins.COUNTER_PATHS[scenario_id], pins.digest(pins.manifest_bytes(pins.generate_counter(scope)))), ('phase report', args.model_report, scope['source_report_sha256']),
         ('scenario', scenario, physical['scenario_sha256']), ('runtime', runtime, physical['runtime_sha256']),
         ('truth channel', truth, physical['truth_sha256']),
         ('site profile', long_range.sidecar_path(scenario), physical['site_profile_sha256']),
         ('world', site.world_sdf, scope['world_sha256']), ('DEM', site.dem_path, scope['dem_sha256']),
         ('package', pins.ROOT / pins.LEGACY.package, physical['package_sha256']),
-        ('schedule', pins.ROOT / pins.LEGACY.schedule, physical['schedule_sha256']),
+        ('schedule', pins.schedule_path(scope), physical['schedule_sha256']),
         ('long57-template', pins.ROOT / pins.LEGACY.template, physical['long57_template_sha256']),
         ('airframe', pins.AIRFRAME_PATH, scope['airframe_profile_sha256']),
         ('survey', site_bounds, provenance['bounds_sha256']), ('survey receipt', survey_receipt, None),
@@ -383,13 +417,15 @@ def generate(args):
                                     ack_timeout_s=ACK_TIMEOUT_S, confirm_timeout_s=CONFIRM_TIMEOUT_S),
                    legacy_entry_speed_mps=stress.ENTRY_SPEED_MPS, land_entry_speed_mps=stress.LAND_ENTRY_SPEED_MPS,
                    home_datum_error_m=stress.HOME_DATUM_ERROR_M, entry_agl_max_m=stress.MAX_ENTRY_AGL_M,
-                   fault_floor_pct=scope['fault_floor_pct'], capacity_wh=float(_CAPACITY),
+                   **({'initial_battery': scope['initial_battery']} if full_pack else {'fault_floor_pct': scope['fault_floor_pct']}),
+                   capacity_wh=float(_CAPACITY),
                    budget=package_doc['budget']),
         measurement_status=FOLLOWUP,
         unresolved=['OFFBOARD-to-LOITER attainment, speed retention and runout at the proposed points',
-                    '57% same-frame voltage and nonnegative process-bound ESC consumption',
+                    ('nominal same-frame voltage and nonnegative process-bound ESC consumption' if full_pack else
+                     '57% same-frame voltage and nonnegative process-bound ESC consumption'),
                     'native phase boundaries, progress, braking, no-climb branch, descent and settle power',
-                    'the 59% transit and its raw collection logs supply no 57% phase power bound'])
+                    'the archived 59% transit supplies tracking evidence and has no reviewed phase power bound'])
     candidate_rows = []
     for cell in scope['cells'] + scope['land_controls']:
         plan, details = make_plan(scope, cell, tracking_max, speeds, phase, boot_origin, fault_seen)
@@ -416,6 +452,7 @@ def generate(args):
 def main(argv=None):
 
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--scenario-id', choices=pins.SCOPE_PATHS, default=pins.SCENARIO)
     parser.add_argument('--model-report', required=True, type=Path)
     parser.add_argument('--witness-attempt', required=True, type=Path)
     parser.add_argument('--transit', required=True, type=Path, help='archived long57 transit audit JSON')

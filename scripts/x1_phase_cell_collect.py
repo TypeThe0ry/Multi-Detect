@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from multidetect.autonomy.serialization import strict_json_loads
 from scripts import x1_phase_cell_scope as scope_api
-from scripts.x1_phase_cell_scope import AIRFRAME_PATH, COUNTER_PATH, ROOT, SCENARIO, SCOPE_PATH, manifest_bytes
+from scripts.x1_phase_cell_scope import AIRFRAME_PATH, ROOT, SCENARIO, manifest_bytes
 
 RESULT_SCHEMA = 'x1.phase-cell-result.v1'
 
@@ -124,7 +124,7 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
              'site.json': (long_range.sidecar_path(scenario_path), pins['site_profile_sha256']),
              'world.sdf': (site.world_sdf, scope['world_sha256']), 'dem.json': (site.dem_path, scope['dem_sha256']),
              'package.json': (ROOT / legacy.package, pins['package_sha256']),
-             'schedule.json': (ROOT / legacy.schedule, pins['schedule_sha256']),
+             'schedule.json': (scope_api.schedule_path(scope), pins['schedule_sha256']),
              'long57-template.json': (ROOT / legacy.template, pins['long57_template_sha256']),
              'airframe.json': (AIRFRAME_PATH, scope['airframe_profile_sha256'])}
     copies = {}
@@ -168,9 +168,11 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
     (output / 'inputs/source.json').write_bytes(manifest_bytes(source))
     provider = MeasurementReadbacks(scope, copies['long57-template.json'].read_bytes(),
                                    copies['airframe.json'].read_bytes(), counter, site.terrain, uuid4().hex)
+    faults = (() if scope['scenario_id'] == scope_api.FULL_SCENARIO
+              else load_schedule(copies['schedule.json'], ('battery_drop',)))
     scenario = PhaseCellScenario(scenario_id=args.scenario_id, opt_in=args.enable_sitl_phase_cell,
                                  scope=scope, plan=plan, cell=cell, provider=provider, site=site, package=package,
-                                 faults=load_schedule(copies['schedule.json'], ('battery_drop',)))
+                                 faults=faults)
     policy = demo.MissionPolicy((), -45, nominal_mc=True)
     return collector_plan, mission, policy, scenario
 
@@ -238,7 +240,7 @@ def finalize(output, scope, cell, landing, failure, *, requested_cell_id=None):
     failure = failure or (None if contact['state'] == 'certified' and set(raw) == {'esc', 'truth'} else contact['reason']
                           or 'raw_artifact_unavailable')
     phase_state = ('awaiting_reviewed_hrt_brackets' if len(ulogs) == 1 else 'single_ulog_unavailable')
-    result = dict(schema=RESULT_SCHEMA, basis='ASSUMED_SIM', scope='SITL-only', scenario_id=SCENARIO,
+    result = dict(schema=RESULT_SCHEMA, basis='ASSUMED_SIM', scope='SITL-only', scenario_id=scope['scenario_id'],
                   scope_sha256=scope['scope_sha256'], cell_id=cell['cell_id'] if cell else requested_cell_id,
                   retries=0, status='aborted' if failure else 'collected', reason=failure,
                   action=cell['action'] if cell else None, landing=landing, contact=contact,
@@ -267,14 +269,16 @@ def collect(args):
     output.mkdir(parents=True, exist_ok=False)
     (output / 'flight').mkdir()
     (output / 'inputs').mkdir()
-    scope, cell, landing, failure = scope_api.expected_scope(), None, None, None
+    if args.enable_sitl_phase_cell is not True or args.scenario_id not in scope_api.SCOPE_PATHS:
+        raise ValueError('phase_cell_explicit_scenario_opt_in_required')
+    scenario_id = args.scenario_id
+    scope, cell, landing, failure = scope_api.expected_scope(scenario_id), None, None, None
     try:
-        scope_path = archive_input(SCOPE_PATH, output, 'scope.json')
-        scope_api.checked_scope(scope_path)
-        if args.enable_sitl_phase_cell is not True or args.scenario_id != SCENARIO:
-            raise ValueError('phase_cell_explicit_scenario_opt_in_required')
-        counter_path = archive_input(args.counter, output, 'counter.json')
-        review = args.counter.with_suffix('.validation.json')
+        scope_path = archive_input(scope_api.SCOPE_PATHS[scenario_id], output, 'scope.json')
+        scope_api.checked_scope(scope_path, scenario_id=scenario_id)
+        source_counter = args.counter or scope_api.COUNTER_PATHS[scenario_id]
+        counter_path = archive_input(source_counter, output, 'counter.json')
+        review = source_counter.with_suffix('.validation.json')
         if review.is_file():
             archive_input(review, output, 'counter.validation.json')
         counter = scope_api.check_counter(counter_path, scope)
@@ -297,21 +301,21 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--list-cells', action='store_true')
     parser.add_argument('--enable-sitl-phase-cell', action='store_true')
-    parser.add_argument('--scenario-id')
+    parser.add_argument('--scenario-id', choices=scope_api.SCOPE_PATHS)
     parser.add_argument('--cell-id')
     for field in ('plan', 'review', 'evidence', 'output', 'world-root', 'site-bounds'):
         parser.add_argument(f'--{field}', type=Path)
-    parser.add_argument('--counter', type=Path, default=COUNTER_PATH)
+    parser.add_argument('--counter', type=Path)
     parser.add_argument('--slot', choices=range(8), type=int)
     args = parser.parse_args(argv)
     if args.list_cells:
         if args.enable_sitl_phase_cell:
             parser.error('--list-cells is offline')
-        scope = scope_api.checked_scope()
-        sys.stdout.buffer.write(manifest_bytes({'scenario_id': SCENARIO, 'scope_sha256': scope['scope_sha256'],
+        scope = scope_api.checked_scope(scenario_id=args.scenario_id or SCENARIO)
+        sys.stdout.buffer.write(manifest_bytes({'scenario_id': scope['scenario_id'], 'scope_sha256': scope['scope_sha256'],
                                                'cells': scope['cells'], 'land_controls': scope['land_controls']}))
         return 0
-    if not (args.enable_sitl_phase_cell and args.scenario_id == SCENARIO and args.slot is not None
+    if not (args.enable_sitl_phase_cell and args.scenario_id in scope_api.SCOPE_PATHS and args.slot is not None
             and all((args.cell_id, args.plan, args.review, args.evidence, args.output, args.world_root, args.site_bounds))):
         parser.error('requires --enable-sitl-phase-cell, exact --scenario-id, --cell-id, --plan, --review, '
                      '--evidence, --output, --world-root, --site-bounds and --slot')
