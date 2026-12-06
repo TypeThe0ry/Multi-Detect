@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 TOOL_SCHEMA = "x1.contingency.tool.v1"
 TOOLS = ("look", "target_status", "gimbal_state", "terrain_ahead", "route_status", "battery_status")
+RETASK_PREFETCH_TOOLS = ("look", "target_status")
 _DETECT_TOOLS = (*TOOLS, "detect")
 _DETECT_SOURCE = "rgb_detector"
 _DETECT_WINDOW_CALLS = 3
@@ -569,6 +570,7 @@ class ToolReply:
     observations_valid_through_ms: int | None
     injected_results: tuple[dict, ...] = ()
     visible_turn: dict | None = None
+    host_prefetch_sha256: str | None = None
 
     def check_fresh(self, now_ms):
         if now_ms >= self.deadline_ms:
@@ -578,7 +580,11 @@ class ToolReply:
 
 
 class ToolRunner:
-    """Await backend -> read one tool -> await backend, until action or rejection."""
+    """Run a bounded tool window for one ticket.
+
+    Supplying host_prefetch_audit opts scoped v2 offers into two host reads
+    before the backend. The sink receives the transcript before the model call.
+    """
 
     def __init__(
         self,
@@ -594,11 +600,16 @@ class ToolRunner:
         clock_ms=_now_ms,
         detector_config: DetectorConfig | None = None,
         detector_provider: DetectorProvider | None = None,
+        host_prefetch_audit: Callable[[dict], None] | None = None,
     ):
         from .x1_sitl_policy import FL17_CPU_DECISION_MS, RETASK_CPU_DECISION_MS
 
         if fl17_cpu_decision and retask_cpu_decision:
             raise ValueError("CPU decision budgets are mutually exclusive")
+        if host_prefetch_audit is not None and (
+            not callable(host_prefetch_audit) or max_calls != len(RETASK_PREFETCH_TOOLS) or detector_config is not None
+        ):
+            raise ValueError("host retask prefetch requires two ordinary decision tool calls and an audit sink")
         max_total_ms = FL17_CPU_DECISION_MS if fl17_cpu_decision and max_calls <= 1 else 3_000
         if retask_cpu_decision and max_calls <= 2:
             from .x1_sitl_policy import RETASK_DEFERRED_DECISION_MS
@@ -625,6 +636,7 @@ class ToolRunner:
             max_age_ms,
         )
         self._clock = clock_ms
+        self._host_prefetch_audit = host_prefetch_audit
         self._tool, self._backend = _TimedSlot(), _TimedSlot()
         self._window = Lock()
 
@@ -666,12 +678,24 @@ class ToolRunner:
         }
         capabilities = frozenset(request.get("capabilities", ()))
         results = []
+        prefetch_reads = []
+        prefetch_sha = None
+        recovery = request.get("recovery")
+        if (self._host_prefetch_audit is not None and request.get("wire_v") == 2
+                and isinstance(recovery, Mapping) and "r" in recovery and "retask_menu" in request):
+            for tool in RETASK_PREFETCH_TOOLS:
+                require_active()
+                read_start = self._clock()
+                if read_start >= deadline:
+                    raise ToolProtocolError("window_timeout")
+                results.append(self._read_tool(tool, deadline, state))
+                prefetch_reads.append((read_start, self._clock()))
         while True:
             require_active()
             now = self._clock()
             if now >= deadline:
                 raise ToolProtocolError("window_timeout")
-            if deferred and results:
+            if deferred and results and not prefetch_reads:
                 # A slow model resends earlier tool results many seconds later. The injected stationary target
                 # is looked at again (same identity, angles for the current pose, source=fault) instead of
                 # letting a 1 s age turn the earlier look/target_status into ok=false.
@@ -687,6 +711,29 @@ class ToolRunner:
                 "tools": list(self._tools) if index < self._max_calls else [],
                 "results": [result.wire(now, self._max_age_ms) for result in results],
             }
+            if prefetch_reads:
+                record = {
+                    "kind": "host_prefetch", "host_prefetch": True, "model_called": False,
+                    "request_id": identity["request_id"], "rendered_ms": now,
+                    "request_sha256": sha256(frozen.encode("utf-8")).hexdigest(),
+                    "perception_sha256": canonical_sha256(message["perception"]),
+                    "reads": [
+                        {"call_index": i, "tool": row["tool"], "started_ms": start, "completed_ms": end,
+                         "captured_ms": min(result.stamps) if result.stamps else None,
+                         "result_sha256": canonical_sha256(row)}
+                        for i, (row, result, (start, end)) in enumerate(zip(
+                            message["perception"]["results"], results, prefetch_reads, strict=True))
+                    ],
+                }
+                prefetch_sha = canonical_sha256(record)
+                self._host_prefetch_audit(record)
+                require_active()
+                send_ms = self._clock()
+                if send_ms >= deadline:
+                    raise ToolProtocolError("window_timeout")
+                if any(row["ok"] and result.status(send_ms, self._max_age_ms)[1] is not None
+                       for row, result in zip(message["perception"]["results"], results, strict=True)):
+                    raise ToolProtocolError("tool_result_expired")
             sent_ok = tuple(row["ok"] for row in message["perception"]["results"])
             injected = tuple(deepcopy(row) for row in message["perception"]["results"]
                              if row["ok"] and row["source"] == "fault")
@@ -736,7 +783,7 @@ class ToolRunner:
                     # the moment the results were shown to the model. Every other action keeps the check.
                     valid_through = None
                 final = ToolReply(raw, deadline, valid_through, injected,
-                                  message if request.get('wire_v') == 2 else None)
+                                  message if request.get('wire_v') == 2 else None, prefetch_sha)
                 final.check_fresh(self._clock())
                 return final
             if reply.get("schema") != TOOL_SCHEMA:

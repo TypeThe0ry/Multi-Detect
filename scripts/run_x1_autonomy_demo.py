@@ -763,7 +763,8 @@ def bounded_battery_reading(package, snapshot):
 
 
 def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decision=False,
-                    retask_cpu_decision=False, retask_deferred=False, retask_deferred_gpu=False):
+                    retask_cpu_decision=False, retask_deferred=False, retask_deferred_gpu=False,
+                    host_prefetch_audit=None):
     """Publish readbacks and labelled SIM fixtures, never collector vehicle ports."""
     if retask_deferred_gpu and (retask_cpu_decision or retask_deferred or fl17_cpu_decision):
         raise ValueError("retask_deferred_gpu is mutually exclusive with CPU decision flags")
@@ -822,7 +823,7 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decis
                                          battery_from_snapshot=lambda state: bounded_battery_reading(package, state),
                                          dem=dem, profile=profile,
                                          injected_target=lambda: current.injected_target), max_calls=max_calls,
-                       **tool_timing), publish)
+                       host_prefetch_audit=host_prefetch_audit, **tool_timing), publish)
 
 
 def evidence_follow_backend(path, *, cadence=False):
@@ -1004,6 +1005,10 @@ def make_scenario(args, mission, steps, record):
         if getattr(args, "perception_tools", False) or fixture is not None:
             tool_options = ({"max_calls": args.decision_tool_budget}
                             if getattr(args, "decision_tool_budget", None) is not None else {})
+            if getattr(args, "decision_host_prefetch", False):
+                if audit_sink is None or not retask_event or not visible_wire:
+                    raise ValueError("host prefetch requires the scoped retask profile and decision audit")
+                tool_options["host_prefetch_audit"] = audit_sink
             extra["tool_runner"], perception_tick = demo_perception(
                 package, profile, mission["terrain"], steps,
                 **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}),
@@ -1850,6 +1855,8 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
     parser.add_argument("--retask-deferred-gpu", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--decision-constrained-json", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--decision-audit", type=Path, help="append exact decision turns and receipts to JSONL")
+    parser.add_argument("--decision-host-prefetch", action="store_true",
+                        help="SITL-only: fetch both scoped retask readings before the model turn")
     parser.add_argument("--decision-tool-budget", type=int, choices=range(4),
                         help="cap perception calls without extending the decision deadline")
     parser.add_argument("--decision-cadence-s", type=float, default=0, metavar="SECONDS",
@@ -1955,6 +1962,15 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
         parser.error("--decision-port must be between 1 and 65535")
     if args.decision_audit is not None and (args.decision_port is None or args.decision_audit.exists()):
         parser.error("--decision-audit requires --decision-port and a fresh JSONL path")
+    if args.decision_host_prefetch and not (
+        not args.plan_only and args.decision_audit is not None and args.decision_port is not None
+        and args.decision_wire_v2 and args.decision_session_wire_version == 2
+        and args.assumed_sim_bounds is not None and args.mission_first_profile == assumptions.RETASK_EVENT_PROFILE_ID
+        and args.perception_tools and args.decision_tool_budget == 2 and args.inject_fault == ["target_found"]
+        and args.decision_cadence_s == 0 and args.recorded_retask is None
+    ):
+        parser.error("--decision-host-prefetch requires live evidence-follow-event-v2 wire-v2 SITL, "
+                     "two perception calls and --decision-audit")
     if args.target_cadence_only and not (shared_post is not None and args.decision_cadence_s
                                          and args.inject_fault == ["target_found"]):
         parser.error("--target-cadence-only requires the suite's cadence and target_found case")

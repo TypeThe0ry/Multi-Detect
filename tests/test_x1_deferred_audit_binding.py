@@ -1,6 +1,7 @@
 # ruff: noqa: F811 -- pytest resolves imported fixtures by name.
 """Deferred retask wire-v2 audit binding and GPU-deferred vs CPU-deferred timing tests."""
 import json
+from copy import deepcopy
 from dataclasses import replace
 from time import monotonic_ns
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from multidetect.sim_teacher.x1_scenario import DEFERRED_OPEN_WITHIN_M, Collecto
 from multidetect.sim_teacher.x1_scenario_decision import DecisionTick
 from multidetect.sim_teacher.x1_scenario_observation import injected_target_reading, project_target_found
 from multidetect.sim_teacher.x1_visible_retask import forecast_retask, preview_retask
+from scripts.x1_mission_first_audit import passed, summarize_receipts, verify_receipts
 from scripts.x1_wire_parity import parity_report, scoped_retask_chain
 
 pytest.importorskip("tokenizers")
@@ -41,7 +43,7 @@ def _with_frame_id(frame, frame_id):
     return replace(frame, frame_id=frame_id, mission_first_inputs=replace(mfi, visible_proof=replace(vp, capture=cap)))
 
 
-def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, tamper=False):
+def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, tamper=False, prefetch=False):
     live, frame, _, finding, context = event_boundary
     proof = frame.mission_first_inputs.visible_proof
     proof = replace(
@@ -118,7 +120,7 @@ def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, 
         plan = recipe(SURVEY_RECIPE_ID)
         if tamper:
             plan["steps"][0]["params"]["radius_m"] = 57
-        return json.dumps(
+        raw = json.dumps(
             dict(
                 schema="x1.contingency.decision.v1",
                 request_id=rid,
@@ -129,6 +131,9 @@ def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, 
                 params={"plan": plan},
             )
         )
+        if prefetch:
+            trace.append(dict(kind="turn_result", request_id=rid, call_index=index, model_output=raw))
+        return raw
 
     backend.x1_wire_version = 2
     backend.x1_task = AUTHORIZED_TASK
@@ -182,7 +187,7 @@ def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, 
         now_ms=now,
         replace_remaining=slot.replace_remaining,
         mission_first_policy=live._visible_capability,
-        mission_first_event=lambda _: True,
+        mission_first_event=lambda event: events.append(event) is None,
         scoped_retask_task=AUTHORIZED_TASK,
         visible_wire=True,
         sitl_transport=True,
@@ -194,6 +199,7 @@ def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, 
             retask_deferred=True,
             max_calls=2,
             total_ms=policy.RETASK_DEFERRED_DECISION_MS,
+            host_prefetch_audit=trace.append if prefetch else None,
         ),
         **mode_kwargs,
     )
@@ -201,10 +207,11 @@ def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, 
 
 
 @pytest.mark.parametrize("mode", ["gpu", "cpu"])
-def test_deferred_boundary_install_parity_match_and_positive_chain(event_boundary, mode):
+@pytest.mark.parametrize("prefetch", [False, True], ids=["model-tools", "host-prefetch"])
+def test_deferred_boundary_install_parity_match_and_positive_chain(event_boundary, mode, prefetch):
     (
         runtime, live, frame, report, visible_ticket, produce, forecast, slot, events, trace, _clk,
-    ) = _build_event_deferred(event_boundary, mode=mode)
+    ) = _build_event_deferred(event_boundary, mode=mode, prefetch=prefetch)
     t0 = _with_frame_id(replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=True), 9001)
     try:
         runtime.tick(
@@ -247,6 +254,22 @@ def test_deferred_boundary_install_parity_match_and_positive_chain(event_boundar
         assert "live_veto" not in row
         assert row["builder"] == row["gate"] == row["executor"] == ["retask", SURVEY_RECIPE_ID]
         assert row["frame_id"] == frame.frame_id
+        assert [r["call_index"] for r in trace if r["kind"] == "turn_sent"] == ([2] if prefetch else [0, 1, 2])
+        if prefetch:
+            durable, = (r for r in events if r.get("status") == "installed" and "message_type" not in r)
+            logged, = (r for r in trace if r["kind"] == "receipt")
+            verify_receipts([durable], [logged])
+            assert passed(summarize_receipts(trace, case_id="evidence-follow-event-v2",
+                                             policy_enabled=True, events=[durable]))
+            with pytest.raises(ValueError, match="receipts disagree"):
+                verify_receipts([durable], [{**logged, "host_prefetch_sha256": "0" * 64}])
+            for field in ("result_sha256", "captured_ms", "started_ms", "tool"):
+                bad = deepcopy(trace)
+                host, = (r for r in bad if r["kind"] == "host_prefetch")
+                host["reads"][0][field] = "tampered"
+                assert not parity_report(bad)["passed"], field
+            for kind in ("host_prefetch", "turn_result", "receipt"):
+                assert not parity_report([r for r in trace if r["kind"] != kind])["passed"], kind
 
         route = slot.installed_at(len(live.corridor.legs) + 1)
         assert route is not None
