@@ -25,6 +25,8 @@ OFFBOARD = (6, 0)
 STREAM_PERIOD_S = 0.05  # Existing SetpointStreamer default cadence.
 PRESTREAM_S = 1.0  # PX4's OFFBOARD entry requirement, also used by the collector.
 MAV_CMD_DO_SET_MODE = 176
+MAV_CMD_SET_MESSAGE_INTERVAL = 511
+HEARTBEAT_INTERVAL_US = 100_000
 STAGING_DATUM_BOUND_M = 1.0  # Max horizontal translation norm and absolute vertical translation.
 STAGING_POSITION_SKEW_MS = 50  # One stream period, as in the plan tracking replay.
 # Bounded integral correction for OFFBOARD staging setpoints on the gate's own measured errors.
@@ -847,6 +849,12 @@ class PhaseCellScenario(CollectorScenario):
         if origin is None:
             self.abort('staging_clock_missing')
         self.mark('scenario_clock_started', origin_boot_ms=origin)
+        # The mode-confirm latency of the AUTO.LOITER hand-over is the HEARTBEAT period (~1.2 s at 1 Hz), which makes the
+        # radius at the command frame of moving cells random (land-h85-moving: 1.03 s, land-h83-moving: 0.36 s). Ask PX4 for a
+        # 10 Hz HEARTBEAT (MAV_CMD_SET_MESSAGE_INTERVAL); the request and the observed rate are recorded either way.
+        self.route.mav.command_long_send(*self.target_peer, MAV_CMD_SET_MESSAGE_INTERVAL, 0, 0, HEARTBEAT_INTERVAL_US,
+                                         0, 0, 0, 0, 0)
+        self.mark('phase_cell_heartbeat_interval_request', message_id=0, interval_us=HEARTBEAT_INTERVAL_US)
         stage, target = self.stage, self.plan['target']
         start, trigger, speed = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'command_speed_mps'))
         deadline = time.monotonic() + stage['stage_deadline_s']
