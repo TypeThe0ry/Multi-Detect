@@ -35,12 +35,25 @@ class ConsoleMessage:
 
 
 @dataclasses.dataclass
+class Dropout:
+    byte_offset: int
+    duration_ms: int
+    before_hrt_us: int | None
+    after_hrt_us: int | None = None
+
+    @property
+    def warning(self) -> str:
+        return f"dropout message at {self.byte_offset}: {self.duration_ms} ms"
+
+
+@dataclasses.dataclass
 class ParsedLog:
     path: Path | None
     topics: dict[str, Topic]
     console: list[ConsoleMessage]
     warnings: list[str]
     used_pyulog: bool = False
+    dropouts: list[Dropout] = dataclasses.field(default_factory=list)
 
     @property
     def last_timestamp_us(self) -> int | None:
@@ -126,6 +139,9 @@ def _parse_internal(raw: bytes, path: Path | None = None) -> ParsedLog:
     format_defs: dict[str, list[tuple[str, str]]] = {}
     ids: dict[int, str] = {}
     console: list[ConsoleMessage] = []
+    dropouts: list[Dropout] = []
+    pending_dropouts: list[Dropout] = []
+    last_hrt_us = None
     offset = HEADER_SIZE
     while offset + 3 <= len(raw):
         size = struct.unpack_from("<H", raw, offset)[0]
@@ -170,7 +186,14 @@ def _parse_internal(raw: bytes, path: Path | None = None) -> ParsedLog:
                 msg_id = struct.unpack_from("<H", payload)[0]
                 name = ids.get(msg_id)
                 if name in topics:
-                    topics[name].rows.append(_decode_row(payload[2:], topics[name].fields))
+                    row = _decode_row(payload[2:], topics[name].fields)
+                    topics[name].rows.append(row)
+                    timestamp = row.get("timestamp")
+                    if type(timestamp) is int and timestamp > 0:
+                        for dropout in pending_dropouts:
+                            dropout.after_hrt_us = timestamp
+                        pending_dropouts.clear()
+                        last_hrt_us = timestamp
             elif kind in {"L", "C"}:
                 header_size = 11 if kind == "C" else 9
                 if len(payload) >= header_size:
@@ -183,11 +206,14 @@ def _parse_internal(raw: bytes, path: Path | None = None) -> ParsedLog:
                         text = f"[{tag}] {text}"
                     console.append(ConsoleMessage(timestamp, level, text))
             elif kind == "O":
-                duration_ms = struct.unpack_from("<H", payload)[0]
-                warnings.append(f"dropout message at {offset - size - 3}: {duration_ms} ms")
+                duration_ms, = struct.unpack("<H", payload)
+                dropout = Dropout(payload_start - 3, duration_ms, last_hrt_us)
+                warnings.append(dropout.warning)
+                dropouts.append(dropout)
+                pending_dropouts.append(dropout)
         except (struct.error, UnicodeError, ValueError) as exc:
             warnings.append(f"could not decode {kind!r} at offset {offset}: {exc}")
-    return ParsedLog(path, topics, console, warnings)
+    return ParsedLog(path, topics, console, warnings, dropouts=dropouts)
 
 
 def parse_ulog(path: str | Path) -> ParsedLog:

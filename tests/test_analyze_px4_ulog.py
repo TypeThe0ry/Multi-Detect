@@ -68,3 +68,5 @@ def test_minimal_parser_distinguishes_flag_bits_dropouts_and_tagged_logging():
     ]
     assert len(parsed.warnings) == 1
     assert parsed.warnings[0].endswith(": 250 ms")
+    assert parsed.dropouts[0].before_hrt_us is None  # Console records are not topic samples.
+    assert parsed.dropouts[0].after_hrt_us is None

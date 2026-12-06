@@ -17,7 +17,6 @@ import json
 from math import hypot, isfinite
 from pathlib import Path
 from statistics import median
-import struct
 import sys
 from typing import Any
 
@@ -31,7 +30,7 @@ from multidetect.sim_teacher.x1_mc_stress import (
 )
 from scripts import x1_phase_cell_audit as phase_audit
 from scripts import x1_phase_cell_scope as scope_api
-from scripts.analyze_px4_ulog import HEADER_SIZE, MAGIC, _field_parts, _type_info
+from scripts.analyze_px4_ulog import _parse_internal
 from scripts.x1_mc_native_energy import audit_native_energy
 
 ANNOTATOR_LABEL = "automatic, review pending"
@@ -374,144 +373,51 @@ def _inspect_ulog(
     ulog_path: Path,
     *,
     required_endpoints: set[int] | None = None,
-    native_window_hrt_us: tuple[int, int] | None = None,
+    evidence_window_hrt_us: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
-    """Inspect a PX4 ULog with the exact topic/warning/timestamp semantics of
-    ``x1_phase_cell_audit._phase_annotations`` without decoding unused fields."""
+    """Use the same topic, timestamp and warning rules as the RTL audit."""
     raw = ulog_path.read_bytes()
-    ulog_sha = scope_api.digest(raw)
-    if len(raw) < HEADER_SIZE or raw[:7] != MAGIC:
-        return {
-            "path": str(ulog_path),
-            "sha256": ulog_sha,
-            "bytes": len(raw),
-            "parse_error": "not a ULog file (bad magic or truncated header)",
-            "missing_topics": sorted(phase_audit.ULOG_TOPICS),
-            "warnings": [],
-            "dropouts": [],
-            "dropouts_in_native_window": [],
-            "dropouts_outside_native_window": [],
-            "topic_row_counts": {},
-            "endpoints_in_phase_topics": {},
-            "audit_ulog_ready": False,
-            "audit_blocker": "not a ULog file (bad magic or truncated header)",
-        }
-
-    # Compute exact byte offset & struct format for the `timestamp` field of each topic.
-    format_defs: dict[str, list[tuple[str, str]]] = {}
-    ts_specs: dict[str, tuple[int, str, int] | None] = {}
-
-    def _compute_ts_spec(fields: list[tuple[str, str]]) -> tuple[int, str, int] | None:
-        pos = 0
-        for type_name, name in fields:
-            code, count, fmt = _type_info(type_name)
-            size = struct.calcsize(fmt) * count
-            if name == "timestamp" and count == 1 and code in "bBhHiIqQ":
-                return (pos, fmt, size)
-            pos += size
-        return None
-
-    ids: dict[int, str] = {}
-    row_counts: dict[str, int] = {name: 0 for name in phase_audit.ULOG_TOPICS}
-    warnings: list[str] = []
-    dropouts: list[dict[str, Any]] = []
     endpoint_topics: dict[int, set[str]] = {t: set() for t in (required_endpoints or set())}
-    last_gt_ts: int | None = None
-
-    offset = HEADER_SIZE
-    raw_len = len(raw)
-    while offset + 3 <= raw_len:
-        size = struct.unpack_from("<H", raw, offset)[0]
-        kind = chr(raw[offset + 2])
-        payload_start = offset + 3
-        payload_end = payload_start + size
-        if payload_end > raw_len:
-            warnings.append(f"truncated message {kind!r} at offset {offset}")
-            break
-        payload = raw[payload_start:payload_end]
-        rec_offset = offset
-        offset = payload_end
-        try:
-            if kind == "F":
-                text = payload.decode("utf-8", "replace")
-                type_name, _, field_text = text.partition(":")
-                fields = [_field_parts(item) for item in field_text.split(";")]
-                fields = [(t, n) for t, n in fields if t and n]
-                key = type_name.strip()
-                format_defs[key] = fields
-                ts_specs[key] = _compute_ts_spec(fields)
-            elif kind == "A":
-                if len(payload) < 3:
-                    continue
-                _, msg_id = struct.unpack_from("<BH", payload)
-                text = payload[3:].decode("utf-8", "replace")
-                name, separator, field_text = text.partition(":")
-                name = name.strip()
-                if separator:
-                    fields = [_field_parts(item) for item in field_text.split(";")]
-                    fields = [(t, n) for t, n in fields if t and n]
-                    format_defs[name] = fields
-                    ts_specs[name] = _compute_ts_spec(fields)
-                ids[msg_id] = name
-            elif kind == "D":
-                if len(payload) < 2:
-                    continue
-                msg_id = struct.unpack_from("<H", payload)[0]
-                name = ids.get(msg_id)
-                if name in phase_audit.ULOG_TOPICS:
-                    row_counts[name] += 1
-                    spec = ts_specs.get(name)
-                    if spec is not None and 2 + spec[0] + spec[2] <= len(payload):
-                        ts = struct.unpack_from(spec[1], payload, 2 + spec[0])[0]
-                        if name == "vehicle_local_position_groundtruth":
-                            last_gt_ts = ts
-                        if name in phase_audit.PHASE_EVIDENCE_TOPICS and ts in endpoint_topics:
-                            endpoint_topics[ts].add(name)
-            elif kind == "O":
-                duration_ms = struct.unpack_from("<H", payload)[0]
-                warnings.append(f"dropout message at {rec_offset}: {duration_ms} ms")
-                dropouts.append({
-                    "byte_offset": rec_offset,
-                    "duration_ms": duration_ms,
-                    "last_groundtruth_hrt_us": last_gt_ts,
-                })
-        except (struct.error, UnicodeError, ValueError) as exc:
-            warnings.append(f"could not decode {kind!r} at offset {offset}: {exc}")
-
-    missing_topics = sorted(name for name, count in row_counts.items() if count == 0)
-    in_native = []
-    outside_native = []
-    if native_window_hrt_us is not None:
-        lo, hi = native_window_hrt_us
-        for d in dropouts:
-            ts = d["last_groundtruth_hrt_us"]
-            if ts is not None and lo <= ts <= hi:
-                in_native.append(d)
-            else:
-                outside_native.append(d)
+    row_counts = dict.fromkeys(sorted(phase_audit.ULOG_TOPICS), 0)
+    parse_error = None
+    warnings, dropouts, blocking_warnings = [], [], []
+    try:
+        parsed = _parse_internal(raw, ulog_path)
+    except ValueError as exc:
+        parse_error = str(exc)
     else:
-        outside_native = list(dropouts)
+        warnings = parsed.warnings
+        dropouts, blocking_warnings = phase_audit._ulog_dropouts(parsed, evidence_window_hrt_us)
+        for name in row_counts.keys() & parsed.topics.keys():
+            rows = parsed.topics[name].rows
+            row_counts[name] = len(rows)
+            if name in phase_audit.PHASE_EVIDENCE_TOPICS and endpoint_topics:
+                for row in rows:
+                    timestamp = row.get("timestamp")
+                    if type(timestamp) is int and timestamp in endpoint_topics:
+                        endpoint_topics[timestamp].add(name)
 
+    missing_topics = [name for name, count in row_counts.items() if count == 0]
     missing_endpoints = sorted(t for t, topics in endpoint_topics.items() if not topics)
-    audit_blocker = None
-    if missing_topics or warnings:
-        audit_blocker = (
-            f"phase_cell_ulog_evidence_incomplete: missing={missing_topics}, warnings={warnings}"
-        )
-    elif missing_endpoints:
-        audit_blocker = f"phase_cell_annotation_needs_ulog_hrt_bracket: missing_endpoints={missing_endpoints}"
+    audit_blocker = parse_error
+    if parse_error is None:
+        if missing_topics or blocking_warnings:
+            audit_blocker = (
+                f"phase_cell_ulog_evidence_incomplete: missing={missing_topics}, warnings={blocking_warnings}"
+            )
+        elif missing_endpoints:
+            audit_blocker = f"phase_cell_annotation_needs_ulog_hrt_bracket: missing_endpoints={missing_endpoints}"
 
     return {
         "path": str(ulog_path),
-        "sha256": ulog_sha,
+        "sha256": scope_api.digest(raw),
         "bytes": len(raw),
-        "parse_error": None,
+        "parse_error": parse_error,
         "missing_topics": missing_topics,
         "warnings": warnings,
         "dropouts": dropouts,
-        "dropouts_in_native_window": in_native,
-        "dropouts_outside_native_window": outside_native,
-        "topic_row_counts": {k: row_counts[k] for k in sorted(row_counts)},
+        "evidence_window_hrt_us": evidence_window_hrt_us,
+        "topic_row_counts": row_counts,
         "endpoints_in_phase_topics": {str(t): sorted(v) for t, v in sorted(endpoint_topics.items())},
         "missing_endpoints": missing_endpoints,
         "audit_ulog_ready": audit_blocker is None,
@@ -565,6 +471,7 @@ def annotate_attempt(attempt: Path, *, esc_override: Path | None = None) -> dict
     td_sample = contact["touchdown_sample"]
     start_hrt_us = before_cmd["hrt_us"] if before_cmd is not None else None
     end_hrt_us = td_sample["hrt_us"]
+    evidence_window = phase_audit._ulog_evidence_window(trace, truth, contact)
 
     ulogs = result.get("ulogs") or []
     ulog_entry = ulogs[0] if len(ulogs) == 1 else None
@@ -585,7 +492,7 @@ def annotate_attempt(attempt: Path, *, esc_override: Path | None = None) -> dict
         ulog_check = (
             _inspect_ulog(
                 ulog_path,
-                native_window_hrt_us=(start_hrt_us, end_hrt_us) if start_hrt_us is not None else None,
+                evidence_window_hrt_us=evidence_window,
             )
             if ulog_path is not None and ulog_path.is_file()
             else {
@@ -635,7 +542,7 @@ def annotate_attempt(attempt: Path, *, esc_override: Path | None = None) -> dict
         ulog_check = _inspect_ulog(
             ulog_path,
             required_endpoints=required_endpoints,
-            native_window_hrt_us=(start_hrt_us, end_hrt_us) if start_hrt_us is not None else None,
+            evidence_window_hrt_us=evidence_window,
         )
         ulog_check["ulog_count"] = len(ulogs)
         ulog_sha = ulog_check["sha256"]
@@ -647,8 +554,7 @@ def annotate_attempt(attempt: Path, *, esc_override: Path | None = None) -> dict
             "missing_topics": sorted(phase_audit.ULOG_TOPICS),
             "warnings": [],
             "dropouts": [],
-            "dropouts_in_native_window": [],
-            "dropouts_outside_native_window": [],
+            "evidence_window_hrt_us": evidence_window,
             "endpoints_in_phase_topics": {},
             "missing_endpoints": sorted(required_endpoints),
             "audit_ulog_ready": False,
@@ -791,20 +697,16 @@ def render_review_sheet(proposal: dict[str, Any]) -> str:
     lines.append(f"- **ULog SHA-256**: `{ulog.get('sha256')}`")
     lines.append(f"- **Missing required ULog topics**: `{ulog.get('missing_topics')}`")
     lines.append(f"- **ULog parser warnings count**: `{len(ulog.get('warnings') or [])}`")
-    lines.append(f"- **Dropouts inside native window**: `{len(ulog.get('dropouts_in_native_window') or [])}`")
-    lines.append(f"- **Dropouts outside native window**: `{len(ulog.get('dropouts_outside_native_window') or [])}`")
+    lines.append(f"- **ULog evidence window HRT (us)**: `{ulog.get('evidence_window_hrt_us')}`")
     lines.append(f"- **Audit `_phase_annotations` ready**: `{ulog.get('audit_ulog_ready')}`")
     if ulog.get("audit_blocker"):
         lines.append(f"- **Audit blocker**: `{ulog['audit_blocker']}`")
     if ulog.get("dropouts"):
         lines.append("")
-        lines.append("| Byte Offset | Dropout (ms) | Preceding Groundtruth Record HRT (us) | Preceding Record vs Native Start (s) |")
-        lines.append("| ---: | ---: | ---: | ---: |")
-        start_hrt = (proposal.get("native_window_hrt_us") or [None])[0]
+        lines.append("| Byte Offset | Dropout (ms) | Neighbor HRT Bracket (us) | Outside Evidence Window |")
+        lines.append("| ---: | ---: | ---: | --- |")
         for d in ulog["dropouts"]:
-            ts = d["last_groundtruth_hrt_us"]
-            rel = f"{(ts - start_hrt) / 1e6:+.3f}" if ts is not None and start_hrt is not None else "n/a"
-            lines.append(f"| {d['byte_offset']} | {d['duration_ms']} | {ts} | {rel} |")
+            lines.append(f"| {d['byte_offset']} | {d['duration_ms']} | {d['bracket_hrt_us']} | {d['outside_evidence_window']} |")
     lines.append("")
 
     if proposal["action"] != "return":
@@ -915,6 +817,7 @@ def render_review_sheet(proposal: dict[str, Any]) -> str:
     lines.append("## Compute-Line Review Gate")
     lines.append("")
     lines.append("- This sheet was generated automatically (`annotator: automatic, review pending`).")
+    lines.append("- Use `--phase-windows-unreviewed` when replaying this proposal before review.")
     lines.append("- Do **not** copy proposed brackets into `<attempt>/phase-windows.json` or invoke `--record-phase-observations` until an independent compute-line reviewer verifies every transition bracket against the ULog and resolves any ULog blocker.")
     lines.append("")
     return "\n".join(lines)

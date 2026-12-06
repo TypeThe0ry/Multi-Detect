@@ -151,6 +151,8 @@ def main(argv=None):
     parser.add_argument('--truth', type=Path, action='append', default=[], help='inventory an unjoined truth archive')
     parser.add_argument('--esc-override', type=Path, help='relocated copy of the attempt’s hash-bound ESC log')
     parser.add_argument('--phase-windows', type=Path, help='annotated HRT transition brackets from the ULog')
+    parser.add_argument('--phase-windows-unreviewed', action='store_true',
+                        help='replay an automatic phase-cell proposal with coverage held at unknown')
     parser.add_argument('--ulog', type=Path)
     parser.add_argument('--record-phase-observations', type=Path,
                         help='archive a reviewer-marked JSON object of ULog HRT pairs for one phase-cell RTL')
@@ -158,10 +160,14 @@ def main(argv=None):
     if not (args.attempt or args.esc or args.truth):
         parser.error('supply an attempt, ESC archive or truth archive')
     annotations = args.phase_windows or args.record_phase_observations
-    if bool(annotations) != bool(args.ulog) or ((annotations or args.esc_override) and len(args.attempt) != 1):
-        parser.error('use --ulog with windows or observations, and use overrides with exactly one attempt')
+    if (annotations and not args.ulog) or (args.ulog and not (annotations or args.phase_cell)):
+        parser.error('use --ulog with phase-cell mode, windows or observations')
+    if (args.ulog or args.esc_override) and len(args.attempt) != 1:
+        parser.error('use --ulog and overrides with exactly one attempt')
     if args.record_phase_observations and (not args.phase_cell or args.phase_windows):
         parser.error('--record-phase-observations requires --phase-cell and excludes --phase-windows')
+    if args.phase_windows_unreviewed and not (args.phase_cell and args.phase_windows):
+        parser.error('--phase-windows-unreviewed requires --phase-cell and --phase-windows')
     try:
         if args.phase_cell:
             from scripts.x1_phase_cell_audit import audit_attempt as audit_phase_cell, record_phase_windows
@@ -171,7 +177,8 @@ def main(argv=None):
                                                         ulog=args.ulog)
         else:
             audit = audit_attempt
-        result = dict(attempts=[audit(attempt, phase_windows=args.phase_windows, ulog=args.ulog,
+        review = {'phase_windows_unreviewed': True} if args.phase_windows_unreviewed else {}
+        result = dict(attempts=[audit(attempt, phase_windows=args.phase_windows, ulog=args.ulog, **review,
                                              esc_override=args.esc_override) for attempt in args.attempt],
                       raw=[inventory(path, kind) for kind, paths in (('esc', args.esc), ('truth', args.truth))
                            for path in paths])
