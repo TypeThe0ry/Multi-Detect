@@ -26,6 +26,7 @@ from multidetect.px4_mission import PX4_AUTOPILOT_COMPONENT_ID
 
 from .x1_live_clearance import MOTION_SAMPLE_MAX_AGE_MS
 from .x1_native_handoff import AUTO_LOITER, NativeHandoffPort, RouteWriteGate, px4_mode
+from .x1_orin_emu import DEVICE as ORIN_EMU_DEVICE
 from .x1_retask import AirborneRouteSlot
 from .x1_scenario_observation import project_target_found
 
@@ -294,6 +295,19 @@ def wind_baseline(world_sdf):
 # most this much of the route is left before the retask boundary, so cruise reaches that boundary inside the
 # ticket window (RETASK_DEFERRED_DECISION_MS).
 DEFERRED_OPEN_WITHIN_M = 460.0
+DEFERRED_OPEN_ROUTE_WINDOW = "remaining_route_window"
+DEFERRED_OPEN_FINAL_FW_LEG = "final_fw_leg_start"
+
+
+def deferred_open_timing(*, retask_deferred_gpu, decision_device):
+    """Plain GPU keeps PR 226 timing; Orin emulation and deferred CPU use the original window."""
+    return (DEFERRED_OPEN_FINAL_FW_LEG if retask_deferred_gpu and decision_device != ORIN_EMU_DEVICE
+            else DEFERRED_OPEN_ROUTE_WINDOW)
+
+
+def deferred_open_ready(legs, index, position_ne, *, open_timing):
+    return (remaining_route_m(legs, index, position_ne) <= DEFERRED_OPEN_WITHIN_M
+            and (open_timing != DEFERRED_OPEN_FINAL_FW_LEG or index == len(legs)))
 
 
 def remaining_route_m(legs, index, position_ne):
@@ -1030,6 +1044,10 @@ class CollectorScenario:
         scoped_retask = getattr(self.decision, "scoped_retask_task", None)
         detection_ready = any(f.kind == "target_found" for f in self.faults)
         deferred = bool(scoped_retask is not None and getattr(self.decision, "retask_deferred", False))
+        open_timing = deferred_open_timing(
+            retask_deferred_gpu=getattr(self.decision, "retask_deferred_gpu", False),
+            decision_device=getattr(self.decision, "decision_device", None),
+        ) if deferred else None
         if retask_enabled:
             # Take the one synthetic camera sample at the serial boundary at the
             # end of the admitted FW leg, within the active fault window. Early/late
@@ -1047,12 +1065,8 @@ class CollectorScenario:
             if deferred and step_boundary and vtol.get("vtol_state") == 4 and position is not None:
                 # From where the rest of the route to the retask boundary is short enough for one ticket
                 # window, the finding is looked at, not only at the boundary.
-                # GPU-deferred decisions finish in ~1-2 s rather than ~30-50 s, so open only at the
-                # start of the final FW leg instead of two legs early (CPU deferred remains unchanged).
-                within_open = remaining_route_m(scoped_corridor.legs, index, position[:2]) <= DEFERRED_OPEN_WITHIN_M
-                if getattr(self.decision, "retask_deferred_gpu", False):
-                    within_open = within_open and index == len(scoped_corridor.legs)
-                detection_ready |= within_open
+                detection_ready |= deferred_open_ready(scoped_corridor.legs, index, position[:2],
+                                                       open_timing=open_timing)
         pose, sampled = None, None
         if deferred and detection_ready:
             row = self._fresh_sample("GLOBAL_POSITION_INT", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
@@ -1077,7 +1091,7 @@ class CollectorScenario:
             if reason != self._deferred_look_reason:
                 self._deferred_look_reason = reason
                 self.record({"message_type": "scenario_deferred_look", "basis": "ASSUMED_SIM", "step": index,
-                             "step_boundary": step_boundary, "boot_ms": boot_ms,
+                             "step_boundary": step_boundary, "boot_ms": boot_ms, "open_timing": open_timing,
                              **(getattr(self.transport, "last_look", None) or {}), "receive_monotonic_ns": time.monotonic_ns()})
         events = (self._new_events(samples, observations, wind, perception=perception)
                   if timeline is not None else [])

@@ -18,7 +18,9 @@ from multidetect.autonomy.x1_mission_first import Bounds
 from multidetect.autonomy.x1_perception_tools import PerceptionSources, ToolRunner
 from multidetect.autonomy.x1_request_wire import VisibleTicketFacts, render_x1_request
 from multidetect.autonomy.x1_retask_menu import AUTHORIZED_TASK, SURVEY_RECIPE_ID, recipe
-from multidetect.sim_teacher.x1_scenario import DEFERRED_OPEN_WITHIN_M, CollectorScenario
+from multidetect.sim_teacher.x1_scenario import (
+    DEFERRED_OPEN_WITHIN_M, CollectorScenario, deferred_open_ready, deferred_open_timing,
+)
 from multidetect.sim_teacher.x1_scenario_decision import DecisionTick
 from multidetect.sim_teacher.x1_scenario_observation import injected_target_reading, project_target_found
 from multidetect.sim_teacher.x1_visible_retask import forecast_retask, preview_retask
@@ -41,7 +43,8 @@ def _with_frame_id(frame, frame_id):
     return replace(frame, frame_id=frame_id, mission_first_inputs=replace(mfi, visible_proof=replace(vp, capture=cap)))
 
 
-def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, tamper=False):
+def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, tamper=False,
+                          fresh_dispatch=True):
     live, frame, _, finding, context = event_boundary
     proof = frame.mission_first_inputs.visible_proof
     proof = replace(
@@ -62,6 +65,11 @@ def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, 
         9002,
     )
     slot = context["route_slot"]
+    if mode == "orin-emu":
+        collector = CollectorScenario((), clearance=None, motion_evidence=live)
+        collector.retask = slot
+        collector._fresh_retask_dispatch_frame = lambda _index, admitted, **_: (
+            (admitted, context["custom_mode"]) if fresh_dispatch else None)
     clk = {"t": 9000}
     now = lambda: clk["t"]  # noqa: E731
     report = project_target_found(
@@ -150,6 +158,12 @@ def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, 
         candidate = preview_retask(live, f, request, reading, offered=offered, **context)
         if candidate is None or decision is None:
             return candidate
+        if mode == "orin-emu":
+            assert collector.deferred_gpu_boundary(f.active_motion_index)
+            assert slot.prepared is None and slot.end is None
+            assert trace[-1]["kind"] == "wire_v2_source" and trace[-1]["frame_id"] == f.frame_id
+            collector._deferred_gpu_commit_check(
+                f.active_motion_index, decision, f, candidate, expected_mode=(128, context["custom_mode"], 2))
         assert slot.stage_scoped(decision.plan, f.revision, candidate)
         return candidate.build_motion_proof(live, decision, f)
 
@@ -167,8 +181,8 @@ def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, 
         return offer
 
     mode_kwargs = (
-        dict(retask_deferred_gpu=True)
-        if mode == "gpu"
+        dict(retask_deferred_gpu=True, decision_device=mode)
+        if mode in ("gpu", "orin-emu")
         else dict(retask_cpu_decision=True, retask_deferred=True)
     )
     runtime = DecisionTick(
@@ -197,15 +211,31 @@ def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, 
         ),
         **mode_kwargs,
     )
+    if mode == "orin-emu":
+        collector.decision = runtime
+        collector.record = events.append
     return runtime, live, frame, report, visible_ticket, produce, forecast, slot, events, trace, clk
 
 
-@pytest.mark.parametrize("mode", ["gpu", "cpu"])
-def test_deferred_boundary_install_parity_match_and_positive_chain(event_boundary, mode):
+@pytest.mark.parametrize("mode,fresh_dispatch", [("gpu", True), ("cpu", True), ("orin-emu", True),
+                                                ("orin-emu", False)])
+def test_deferred_boundary_install_parity_match_and_positive_chain(event_boundary, mode, fresh_dispatch):
     (
         runtime, live, frame, report, visible_ticket, produce, forecast, slot, events, trace, _clk,
-    ) = _build_event_deferred(event_boundary, mode=mode)
-    t0 = _with_frame_id(replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=True), 9001)
+    ) = _build_event_deferred(event_boundary, mode=mode, fresh_dispatch=fresh_dispatch)
+    final_leg = len(live.corridor.legs)
+    open_index = final_leg
+    boundary_report = report
+    if mode == "orin-emu":
+        open_timing = deferred_open_timing(retask_deferred_gpu=True, decision_device=runtime.decision_device)
+        open_index -= 1
+        assert deferred_open_ready(live.corridor.legs, open_index, live.corridor.legs[open_index - 1].start_ne,
+                                   open_timing=open_timing)
+    t0 = _with_frame_id(replace(frame, active_motion_index=open_index, retask_boundary=True), 9001)
+    if mode == "orin-emu":
+        # Keep the first-seen identity, but bind the decision and dispatch check to a new boundary look.
+        frame = replace(frame, t_ms=t0.t_ms + 44_000)
+        boundary_report = {**report, "t_ms": frame.t_ms}
     try:
         runtime.tick(
             t0,
@@ -224,21 +254,34 @@ def test_deferred_boundary_install_parity_match_and_positive_chain(event_boundar
         assert [row for row in trace if row.get("kind") == "request_opened"]
 
         runtime.future.result(timeout=5)
+        if mode == "orin-emu":
+            # Crossing the final-leg start must not rebind, audit, or dispatch this early ticket.
+            intermediate = replace(t0, active_motion_index=final_leg, t_ms=t0.t_ms + 22_000)
+            _clk["t"] = intermediate.t_ms
+            runtime.tick(intermediate, step_boundary=True, visible_retask=produce)
+            assert runtime.pending_deferred and runtime.deferred_boundary == final_leg + 1
+        else:
+            intermediate = t0
         # Held mid-leg before boundary: no source audit or receipt yet.
-        runtime.tick(t0, step_boundary=False, perception=report, visible_retask=produce)
+        runtime.tick(intermediate, step_boundary=False, visible_retask=produce)
         assert runtime.pending is not None and not runtime.recent_receipts
         assert not [row for row in trace if row.get("kind") == "wire_v2_source"]
 
         # Decided and installed at the boundary frame.
-        runtime.tick(frame, step_boundary=True, perception=report, visible_retask=produce)
+        _clk["t"] = frame.t_ms
+        runtime.tick(frame, step_boundary=True, perception=boundary_report, visible_retask=produce)
         receipt = runtime.recent_receipts[-1]
-        assert receipt["status"] == "installed" and receipt["reason"] == "mission_plan_replaced"
-
         source_rows = [row for row in trace if row.get("kind") == "wire_v2_source"]
         assert len(source_rows) == 1
         assert source_rows[0]["frame_id"] == frame.frame_id
         assert source_rows[0]["effective"] == ["retask", SURVEY_RECIPE_ID]
         assert source_rows[0]["reason"] == "envelope_passed"
+        if not fresh_dispatch:
+            assert (receipt["status"], receipt["reason"]) == ("rejected", "retask_entry_changed")
+            assert slot.prepared is None and slot.end is None
+            assert any(row.get("message_type") == "scenario_deferred_gpu_commit_blocked" for row in events)
+            return
+        assert receipt["status"] == "installed" and receipt["reason"] == "mission_plan_replaced"
 
         parity = parity_report(trace)
         assert parity["passed"] is True, parity
@@ -418,7 +461,7 @@ def test_preview_visible_admission_rejects_explicit_frame_for_non_deferred(event
         runtime.close()
 
 
-def _run_scenario_detection_probe(*, retask_deferred_gpu: bool, step_index: int):
+def _run_scenario_detection_probe(*, decision_device, step_index, step_boundary=True, vtol_state=4):
     """Exercise X1Scenario.tick()'s deferred detection_ready gate at step_index on a 3-leg corridor."""
     # 3 legs: 250 m, 200 m, 230 m -> at step 2 remaining=430 m (<= 460 m); at step 3 remaining=230 m (<= 460 m).
     legs = (
@@ -446,7 +489,7 @@ def _run_scenario_detection_probe(*, retask_deferred_gpu: bool, step_index: int)
     now_ns = monotonic_ns()
     gpi = {"lat": 420138400, "lon": -937072400, "alt": 399000, "receive_monotonic_ns": now_ns - 10_000_000}
     att = {"roll": 0.0, "pitch": 0.0, "yaw": 1.0, "receive_monotonic_ns": now_ns - 10_000_000}
-    ext = {"vtol_state": 4, "landed_state": 2, "receive_monotonic_ns": now_ns - 10_000_000}
+    ext = {"vtol_state": vtol_state, "landed_state": 2, "receive_monotonic_ns": now_ns - 10_000_000}
     hb = {"system_status": 4, "base_mode": 145, "custom_mode": 393216, "receive_monotonic_ns": now_ns - 10_000_000}
     sample_map = {"GLOBAL_POSITION_INT": gpi, "ATTITUDE": att, "EXTENDED_SYS_STATE": ext, "HEARTBEAT": hb}
 
@@ -474,7 +517,8 @@ def _run_scenario_detection_probe(*, retask_deferred_gpu: bool, step_index: int)
     scenario.decision = SimpleNamespace(
         scoped_retask_task=AUTHORIZED_TASK,
         retask_deferred=True,
-        retask_deferred_gpu=retask_deferred_gpu,
+        retask_deferred_gpu=decision_device != "cpu",
+        decision_device=decision_device,
     )
     scenario._observed_detection_ms = None
     scenario._deferred_look_reason = None
@@ -496,7 +540,7 @@ def _run_scenario_detection_probe(*, retask_deferred_gpu: bool, step_index: int)
 
         scenario._continue_motion_context = lambda *_a, **_k: (_ for _ in ()).throw(_ReachedDecision())
         try:
-            scenario.tick(step_index, None, step_boundary=True)
+            scenario.tick(step_index, None, step_boundary=step_boundary)
         except _ReachedDecision:
             pass
 
@@ -504,20 +548,12 @@ def _run_scenario_detection_probe(*, retask_deferred_gpu: bool, step_index: int)
     return look_calls
 
 
-def test_deferred_gpu_opens_only_on_final_fw_leg_while_cpu_deferred_unchanged():
-    # Step 1 (680 m > 460 m): neither mode opens.
-    assert _run_scenario_detection_probe(retask_deferred_gpu=True, step_index=1) == []
-    assert _run_scenario_detection_probe(retask_deferred_gpu=False, step_index=1) == []
-
-    # Step 2 (430 m <= 460 m, two legs before boundary):
-    # - GPU-deferred waits for the final FW leg (step 3) so the reply is not held for 44-60 s.
-    # - CPU-deferred stays unchanged and opens at step 2 (Orin-latency control).
-    assert _run_scenario_detection_probe(retask_deferred_gpu=True, step_index=2) == []
-    assert len(_run_scenario_detection_probe(retask_deferred_gpu=False, step_index=2)) == 1
-
-    # Step 3 (230 m <= 460 m, start of final FW leg): both modes open.
-    assert len(_run_scenario_detection_probe(retask_deferred_gpu=True, step_index=3)) == 1
-    assert len(_run_scenario_detection_probe(retask_deferred_gpu=False, step_index=3)) == 1
+@pytest.mark.parametrize("device,allowed_steps", [("gpu", {3}), ("orin-emu", {2, 3}), ("cpu", {2, 3})])
+def test_deferred_opens_only_in_mode_specific_fw_boundary_window(device, allowed_steps):
+    for step in (1, 2, 3):
+        assert bool(_run_scenario_detection_probe(decision_device=device, step_index=step)) == (step in allowed_steps)
+    assert not _run_scenario_detection_probe(decision_device=device, step_index=3, step_boundary=False)
+    assert not _run_scenario_detection_probe(decision_device=device, step_index=3, vtol_state=3)
 
 
 @pytest.mark.parametrize(("north_offset", "available_s", "sample_age_ms", "reason"), [

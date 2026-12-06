@@ -1,5 +1,7 @@
 {
   "schema": "x1-orin-emu-throughput-v1",
+  "prefill_charge": "computed",
+  "prefix_cache_assumption": "assumed_pending_on_device_confirmation",
   "prefill": {
     "tokens_per_s": 120.0,
     "status": "to_be_calibrated_on_device",
