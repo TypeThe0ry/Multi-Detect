@@ -8,7 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, replace
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 from urllib.request import Request, urlopen
 
@@ -98,8 +98,22 @@ def constrained_json_schema(tools, menu_plan=None):
 
 
 def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_decision=False,
-                    retask_cpu_decision=False, retask_deferred=False, constrained_json=False):
+                    retask_cpu_decision=False, retask_deferred=False, retask_deferred_gpu=False,
+                    constrained_json=False, decision_device=None):
     """Return a backend that can synchronously audit each outbound model turn."""
+    if retask_deferred_gpu and (retask_cpu_decision or retask_deferred or fl17_cpu_decision):
+        raise ValueError("retask_deferred_gpu is mutually exclusive with CPU decision flags")
+    if decision_device is not None and decision_device not in ("cpu", "gpu"):
+        raise ValueError("decision_device must be 'cpu' or 'gpu'")
+    if retask_deferred_gpu:
+        if decision_device == "cpu":
+            raise ValueError("retask_deferred_gpu requires GPU decision device")
+        decision_device = "gpu"
+    retask_budget = retask_cpu_decision or retask_deferred_gpu
+    deferred = retask_deferred or retask_deferred_gpu
+    latencies_lock = Lock()
+    latencies_by_request: dict[str, list[float]] = {}
+
     def post(request):
         rendered = render_x1_request(task=sentence, base_request=request)
         tools = ""
@@ -125,7 +139,7 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
         # A retask reply carries a whole plan (~520 tokens); 512 cut the closing brace off the real model's right answer.
         perception = request.get("perception")
         offered_tools = perception.get("tools", []) if isinstance(perception, dict) else []
-        body = {"model": "local", "temperature": 0, "max_tokens": 1024 if retask_cpu_decision else 512,
+        body = {"model": "local", "temperature": 0, "max_tokens": 1024 if retask_budget else 512,
                 **({"response_format": {"type": "json_schema", "json_schema": {
                     "name": "x1_turn", "strict": True, "schema": constrained_json_schema(
                         offered_tools, (request.get("retask_menu") or {}).get("plan"))}}}
@@ -141,14 +155,14 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
         req = Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
                       {"Content-Type": "application/json"})
         timeout_s = 2.5
-        if fl17_cpu_decision or retask_cpu_decision:
+        if fl17_cpu_decision or retask_budget:
             # Leave time to parse and return the decision before the absolute ticket deadline.
             remaining_s = (request["deadline_ms"] - time.monotonic_ns() // 1_000_000) / 1000
             from multidetect.autonomy.x1_sitl_policy import (
                 FL17_CPU_DECISION_MS, RETASK_CPU_DECISION_MS, RETASK_DEFERRED_DECISION_MS)
 
-            budget_ms = ((RETASK_DEFERRED_DECISION_MS if retask_deferred else RETASK_CPU_DECISION_MS)
-                         if retask_cpu_decision else FL17_CPU_DECISION_MS)
+            budget_ms = ((RETASK_DEFERRED_DECISION_MS if deferred else RETASK_CPU_DECISION_MS)
+                         if retask_budget else FL17_CPU_DECISION_MS)
             timeout_s = min(budget_ms / 1000, remaining_s) - 0.25
             if timeout_s <= 0:
                 raise TimeoutError("no HTTP budget remains on the ticket")
@@ -158,8 +172,9 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
             identity = {"request_id": request.get("request_id"), "call_index": call_index}
             _emit_audit(audit, kind="turn_sent", **identity, request=request,
                         messages=body["messages"], body=body, body_json=req.data.decode("utf-8"),
-                        **({"sent_monotonic_ns": time.monotonic_ns()} if fl17_cpu_decision or retask_cpu_decision else {}))
-            started_ns = time.monotonic_ns()
+                        **({"sent_monotonic_ns": time.monotonic_ns()} if fl17_cpu_decision or retask_budget else {}),
+                        **({"decision_device": decision_device} if decision_device is not None else {}))
+        started_ns = time.monotonic_ns()
         wire = None
         backend_error = None
         try:
@@ -170,14 +185,29 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
                 backend_error = {"type": type(exc).__name__, "message": str(exc)}
             raise
         finally:
+            latency_ms = (time.monotonic_ns() - started_ns) / 1_000_000
+            request_id = request.get("request_id")
+            if isinstance(request_id, str):
+                with latencies_lock:
+                    if request_id not in latencies_by_request and len(latencies_by_request) >= 64:
+                        latencies_by_request.pop(next(iter(latencies_by_request)))
+                    latencies_by_request.setdefault(request_id, []).append(latency_ms)
             if audit is not None:
                 _emit_audit(audit, kind="turn_result", **identity,
-                            latency_ms=(time.monotonic_ns() - started_ns) / 1_000_000,
-                            **({"http_timeout_s": timeout_s} if fl17_cpu_decision or retask_cpu_decision else {}),
+                            latency_ms=latency_ms,
+                            **({"http_timeout_s": timeout_s} if fl17_cpu_decision or retask_budget else {}),
+                            **({"decision_device": decision_device} if decision_device is not None else {}),
                             model_output=wire if backend_error is None else None, backend_error=backend_error)
         return wire
+
+    def pop_turn_latencies_ms(request_id):
+        with latencies_lock:
+            return list(latencies_by_request.pop(request_id, ()))
+
     post.x1_wire_version = wire_version
     post.x1_task = sentence
+    post.x1_decision_device = decision_device
+    post.x1_pop_turn_latencies_ms = pop_turn_latencies_ms
     return post
 
 
@@ -271,13 +301,24 @@ class DecisionTick:
                  replace_remaining=None, recorded_cadence_followup=False, audit=None, target_cadence_only=False,
                  mission_first_policy=None, mission_first_event=None, scoped_retask_task=None,
                  visible_wire=False, sitl_transport=False, fl17_cpu_decision=False,
-                 retask_cpu_decision=False, retask_deferred=False):
+                 retask_cpu_decision=False, retask_deferred=False, retask_deferred_gpu=False,
+                 decision_device=None):
         if not math.isfinite(decision_cadence_s) or decision_cadence_s < 0:
             raise ValueError("decision cadence must be finite and nonnegative")
         if cpu_replay and (gimbal_port is not None or native_port is not None):
             raise ValueError("CPU replay cannot take a live port")
         if mission_first_policy is not None and not callable(mission_first_event):
             raise ValueError("mission-first requires a durable event sink")
+        if retask_deferred_gpu and (retask_cpu_decision or retask_deferred or fl17_cpu_decision):
+            raise ValueError("retask_deferred_gpu is mutually exclusive with CPU decision flags")
+        if decision_device is not None and decision_device not in ("cpu", "gpu"):
+            raise ValueError("decision_device must be 'cpu' or 'gpu'")
+        if retask_deferred_gpu:
+            if decision_device == "cpu":
+                raise ValueError("retask_deferred_gpu requires GPU decision device")
+            decision_device = "gpu"
+        retask_budget = retask_cpu_decision or retask_deferred_gpu
+        deferred = retask_deferred or retask_deferred_gpu
         self._mission_first_event = mission_first_event
         self._policy_configured = mission_first_policy is not None
         self.scoped_retask_task = scoped_retask_task if self._policy_configured else None
@@ -285,7 +326,8 @@ class DecisionTick:
         self.pending_deferred = False
         self.deferred_base = None
         self.deferred_boundary = None
-        self.retask_deferred = retask_deferred
+        self.retask_deferred = deferred
+        self.decision_device = decision_device
         self.installed_visible_retask = None
         if self._policy_configured:
             self._policy_identity = {
@@ -309,8 +351,8 @@ class DecisionTick:
             capabilities=frozenset(package.document["capabilities"]),
             sitl_transport=sitl_transport is True and not cpu_replay,
             session_wire_version=getattr(backend, 'x1_wire_version', 1) if visible_wire is True else 1,
-            fl17_cpu_decision=fl17_cpu_decision, retask_cpu_decision=retask_cpu_decision,
-            retask_deferred=retask_deferred,
+            fl17_cpu_decision=fl17_cpu_decision, retask_cpu_decision=retask_budget,
+            retask_deferred=deferred,
         )
         if self.executor.visible_wire_enabled and self.native is not None:
             self.native.audit_wire_v2 = True
@@ -926,6 +968,13 @@ class DecisionTick:
             if progress is not None:
                 trace.update(phase=progress["phase"], step_index=progress["step_index"])
             event = {**receipt, "latency_ms": latency_ms, **self.provenance, **trace}
+            if self.decision_device is not None:
+                event["decision_device"] = self.decision_device
+                pop_latencies = getattr(self.backend, "x1_pop_turn_latencies_ms", None)
+                if callable(pop_latencies):
+                    model_latencies = pop_latencies(request["request_id"])
+                    if model_latencies:
+                        event["model_latency_ms"] = round(sum(model_latencies), 3)
             if self._policy_configured:
                 try:
                     event.update(run_id=self.run_id, mission_first_policy=self._policy_identity,
