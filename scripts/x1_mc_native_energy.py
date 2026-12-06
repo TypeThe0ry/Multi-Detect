@@ -13,7 +13,56 @@ from multidetect.sim_teacher.x1_sitl_electrical_counter import (
 )
 
 
-def audit_native_energy(certification, truth_rows, *, action, sent_ns, esc_log, counter_meta):
+RTL_PHASES = ("capture", "cruise", "braking", "terminal")
+RTL_CLIMB_PHASES = ("capture", "climb", *RTL_PHASES[1:])
+
+
+def _energy_hj(intervals):
+    integral = 0.0
+    for start, end, power in intervals:
+        integral = nextafter(integral + power * (end - start), inf)
+    return ceil(nextafter(integral / 100_000_000, inf))
+
+
+def _audit_rtl_phases(intervals, start, end, boundaries):
+    """Bill both sides of each uncertain PX4 phase transition in full."""
+    if (
+        not isinstance(boundaries, dict)
+        or not boundaries.keys() in (
+            set(RTL_PHASES[1:]), set(RTL_CLIMB_PHASES[1:]),
+        )
+    ):
+        return {"state": "unknown", "reason": "rtl_phase_boundaries_missing"}
+    phases = RTL_CLIMB_PHASES if "climb" in boundaries else RTL_PHASES
+    edges = [(start, start)]
+    for name in phases[1:]:
+        edge = boundaries[name]
+        if (
+            not isinstance(edge, (tuple, list)) or len(edge) != 2
+            or any(type(t) is not int for t in edge)
+            or not edges[-1][1] < edge[0] <= edge[1] < end
+        ):
+            return {"state": "unknown", "reason": "rtl_phase_boundary_clock_invalid"}
+        edges.append(tuple(edge))
+    edges.append((end, end))
+    measurements = {}
+    for name, ((lo, _), (_, hi)) in zip(phases, pairwise(edges), strict=True):
+        billed = [row for row in intervals if row[0] < hi and lo < row[1]]
+        billed_lo, billed_hi = billed[0][0], billed[-1][1]
+        measurements[name] = {
+            "window_hrt_us": [lo, hi],
+            "billed_interval_hrt_us": [billed_lo, billed_hi],
+            "duration_upper_us": billed_hi - billed_lo,
+            "interval_count": len(billed),
+            "peak_pack_power_upper_w": ceil(max(row[2] for row in billed)),
+            "energy_upper_hj": _energy_hj(billed),
+        }
+    return {"state": "observed_path_only", "measurements": measurements}
+
+
+def audit_native_energy(
+    certification, truth_rows, *, action, sent_ns, esc_log, counter_meta, rtl_boundaries=None,
+):
     """Bill whole native command-to-contact intervals with the existing counter model.
 
     RTL includes capture and translation. AUTO.LAND measures the local descent.
@@ -153,9 +202,8 @@ def audit_native_energy(certification, truth_rows, *, action, sent_ns, esc_log, 
     if not matched_counter_frame:
         return unknown("esc_replay_does_not_match_counter_frame")
     lo, hi = intervals[0][0], intervals[-1][1]
-    integral = 0.0
-    for a, b, power in intervals:
-        integral = nextafter(integral + power * (b - a), inf)
+    if rtl_boundaries is not None and action == "return":
+        result["rtl_phases"] = _audit_rtl_phases(intervals, start, end, rtl_boundaries)
     return {
         **result,
         "state": "covered",
@@ -164,5 +212,5 @@ def audit_native_energy(certification, truth_rows, *, action, sent_ns, esc_log, 
         "duration_upper_us": hi - lo,
         "interval_count": len(intervals),
         "peak_pack_power_upper_w": ceil(max(row[2] for row in intervals)),
-        "energy_upper_hj": ceil(nextafter(integral / 100_000_000, inf)),
+        "energy_upper_hj": _energy_hj(intervals),
     }

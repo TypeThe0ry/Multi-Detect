@@ -1,6 +1,5 @@
 import json
 from hashlib import sha256
-import json
 from pathlib import Path
 
 import pytest
@@ -27,6 +26,9 @@ def test_long57_counter_companion_is_bound_to_its_independent_review():
     "change, expected",
     [
         (None, None),
+        ("rtl_phases", None),
+        ("rtl_climb_phases", None),
+        ("rtl_overlapping_brackets", None),
         ("no_voltage", "same_frame_voltage_unbound"),
         ("no_contact", "touchdown_not_certified"),
         ("wrong_truth_boot", "truth_process_epoch_unbound"),
@@ -100,13 +102,22 @@ def test_native_energy_audit_bills_observed_intervals_or_keeps_unknown(tmp_path,
         if change == "different_digest"
         else sha256(path.read_bytes()).hexdigest(),
     }
+    boundaries = None
+    if change and change.startswith("rtl_"):
+        boundaries = {"cruise": [49_000, 51_000], "braking": [61_000, 62_000],
+                      "terminal": [69_000, 71_000]}
+        if change == "rtl_climb_phases":
+            boundaries["climb"] = [47_000, 48_000]
+        elif change == "rtl_overlapping_brackets":
+            boundaries["braking"] = [50_000, 52_000]
     out = audit_native_energy(
         calibration,
         [approach, contact],
-        action="land-now",
+        action="return" if boundaries else "land-now",
         sent_ns=107_000_000,
         esc_log=log,
         counter_meta=meta,
+        rtl_boundaries=boundaries,
     )
     if expected:
         assert out["state"] == "unknown" and out["reason"] == expected
@@ -117,3 +128,18 @@ def test_native_energy_audit_bills_observed_intervals_or_keeps_unknown(tmp_path,
         assert out["billed_interval_hrt_us"] == [30_000, 90_000]
         assert out["duration_upper_us"] == 60_000 and out["interval_count"] == 3
         assert out["peak_pack_power_upper_w"] > 0 and out["energy_upper_hj"] > 0
+
+        if boundaries is None:
+            assert "rtl_phases" not in out
+        elif change == "rtl_overlapping_brackets":
+            assert out["rtl_phases"] == {"state": "unknown", "reason": "rtl_phase_boundary_clock_invalid"}
+        else:
+            phases = out["rtl_phases"]
+            assert phases["state"] == "observed_path_only"
+            metrics = phases["measurements"]
+            assert ("climb" in metrics) == (change == "rtl_climb_phases")
+            assert metrics["cruise"]["window_hrt_us"] == [49_000, 62_000]
+            assert metrics["cruise"]["billed_interval_hrt_us"] == [30_000, 70_000]
+            assert metrics["braking"]["billed_interval_hrt_us"] == [50_000, 90_000]
+            assert metrics["terminal"]["billed_interval_hrt_us"] == [50_000, 90_000]
+            assert sum(m["energy_upper_hj"] for m in metrics.values()) >= out["energy_upper_hj"]
