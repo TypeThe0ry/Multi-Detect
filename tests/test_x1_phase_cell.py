@@ -236,7 +236,7 @@ def test_staging_rejects_unbounded_correction(monkeypatch, kwargs, reason):
         driver.start()
     assert not sent
     assert [row['message_type'] for row in rows] == [
-        'scenario_clock_started', 'phase_cell_stage_datum_rejected', 'phase_cell_abort',
+        'scenario_clock_started', 'phase_cell_heartbeat_interval_request', 'phase_cell_stage_datum_rejected', 'phase_cell_abort',
     ]
     assert rows[-2]['reason'] == rows[-1]['reason'] == reason
 
