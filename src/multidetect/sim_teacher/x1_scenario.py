@@ -25,10 +25,11 @@ from multidetect.autonomy.x1_wind_estimate import WindEstimator, WindReading
 from multidetect.px4_mission import PX4_AUTOPILOT_COMPONENT_ID
 
 from .x1_live_clearance import MOTION_SAMPLE_MAX_AGE_MS
-from .x1_native_handoff import AUTO_LOITER, NativeHandoffPort, RouteWriteGate, px4_mode
+from .x1_native_handoff import AUTO_LOITER, AUTO_RTL, NativeHandoffPort, RouteWriteGate, px4_mode
 from .x1_orin_emu import DEVICE as ORIN_EMU_DEVICE
 from .x1_retask import AirborneRouteSlot
 from .x1_scenario_observation import project_target_found
+from .x1_sitl_fence import GF_ACTION_RTL, SitlFenceMission
 
 # A hold re-request must reach Altair and come back within the 3 s decision
 # deadline before the proven residence bound runs out.
@@ -36,15 +37,19 @@ HOLD_REVALIDATION_LEAD_MS = 10_000
 NATIVE_LANDING_TIMEOUT_S = 900.0
 _DISPATCHED = frozenset({"accepted_unconfirmed", "sent_unconfirmed"})
 
-SUPPORTED = frozenset({"wind_step", "battery_drop", "link_loss", "target_lost", "target_found", "terrain_conflict"})
+SUPPORTED = frozenset({"wind_step", "battery_drop", "link_loss", "target_lost", "target_found", "terrain_conflict", "no_fly"})
 MECHANISM = {
     "wind_step": "gazebo_wind_cmd", "battery_drop": "px4_battery_simulator",
     "link_loss": "collector_gcs_heartbeat_gate", "target_lost": "target_observation_mask",
     "target_found": "injected_target_detection", "terrain_conflict": "forward_dem_offset",
+    "no_fly": "px4_exclusion_geofence",
 }
 
 
 HOME_RECORD_HEARTBEAT_MAX_AGE_MS = 1500
+# --goal-mode only: how long the X1 executor may take to send its own native return before the goal backstop does.
+GOAL_RETURN_GRACE_S = 8.0
+GOAL_OBSERVATION_RADIUS_DEFAULT_M = 65.0  # the loiter_observe radius in the retask menu example; used when the menu gives none
 
 
 def heartbeat_max_age_ms(motion, scoped_retask, step_boundary=False):
@@ -60,10 +65,13 @@ def heartbeat_max_age_ms(motion, scoped_retask, step_boundary=False):
 
 
 def load_schedule(path: Path, kinds=()) -> tuple[Fault, ...]:
-    faults = load_faults(path)
-    selected = set(kinds) if kinds else {fault.kind for fault in faults}
+    requested = set(kinds)
+    faults = load_faults(path, allow_sitl=True)
+    selected = requested if requested else {fault.kind for fault in faults}
     if not selected or selected - SUPPORTED:
         raise ValueError(f"select supported SITL faults explicitly: {sorted(selected - SUPPORTED)}")
+    if "no_fly" in selected and "no_fly" not in requested:
+        raise ValueError("select no_fly explicitly with --inject-fault no_fly")
     if selected - {fault.kind for fault in faults}:
         raise ValueError("requested SITL fault is absent from scenario JSON")
     result = tuple(fault for fault in faults if fault.kind in selected)
@@ -174,7 +182,8 @@ class ScenarioTimeline:
                     if applied_stamp is None or applied_stamp < stamp or applied_stamp - self.origin >= fault.end_ms:
                         self._mark(fault, index, "missed", offset, applied=dict(details))
                         raise RuntimeError(f"X1 scenario apply exceeded its window: {fault.kind}")
-                    self._mark(fault, index, "injected", offset, applied=dict(details))
+                    witness = {"fence_sent_ns": details["fence_sent_ns"]} if fault.kind == "no_fly" else {}
+                    self._mark(fault, index, "injected", offset, applied=dict(details), **witness)
                 else:
                     if self.wind_ramp is not None and self.wind_ramp.index == index:
                         ramp = self.wind_ramp
@@ -318,13 +327,59 @@ def remaining_route_m(legs, index, position_ne):
             + sum(math.dist(leg.start_ne, leg.end_ne) for leg in legs[index:]))
 
 
+def _no_fly_centre(values, points):
+    """Distance follows the remaining waypoint polyline, not a straight ray to the last point."""
+    if "along_route_m" in values:
+        remaining = values["along_route_m"]
+        for start, end in zip(points, points[1:]):
+            length = math.dist(start, end)
+            if length > 0 and remaining <= length:
+                return tuple(a + (b - a) * (remaining / length) for a, b in zip(start, end, strict=True))
+            remaining -= length
+    else:
+        centre = tuple(values["centre_ne"])
+        for start, end in zip(points, points[1:]):
+            dn, de = end[0] - start[0], end[1] - start[1]
+            length_sq = dn * dn + de * de
+            if length_sq:
+                fraction = ((centre[0] - start[0]) * dn + (centre[1] - start[1]) * de) / length_sq
+                if 0 <= fraction <= 1 and math.dist(centre, (start[0] + dn * fraction,
+                                                              start[1] + de * fraction)) <= 1.0:
+                    return centre
+    raise RuntimeError("no_fly centre is not on the remaining route")
+
+
+def _no_fly_observation(samples, since_ns):
+    def post_apply(name):
+        row = samples.get(name) or {}
+        stamp = row.get("receive_monotonic_ns")
+        return row if type(stamp) is int and stamp >= since_ns else {}
+
+    fence = post_apply("FENCE_STATUS")
+    status = post_apply("STATUSTEXT")
+    text = status.get("text")
+    if (type(fence.get("breach_status")) is int and fence["breach_status"] == 1
+            and fence.get("breach_type") not in (1, 2)):  # Not a min/max altitude breach.
+        value = {"message_type": "FENCE_STATUS", "breach_status": 1,
+                 "breach_type": fence.get("breach_type"), "breach_count": fence.get("breach_count")}
+    elif isinstance(text, str) and re.match(
+            r"^\s*geo[ -]?fence(?:\s+(?:violation|breach)\b|: approaching or outside geofence\b)", text, re.I):
+        value = {"message_type": "STATUSTEXT", "text": text}
+    else:
+        return None  # An unrelated RTL, ACK, or scheduled fence is not breach evidence.
+    heartbeat = post_apply("HEARTBEAT")
+    if px4_mode(heartbeat.get("custom_mode")) == AUTO_RTL:
+        value["custom_mode"] = heartbeat["custom_mode"]
+    return value
+
+
 class SitlScenarioTransport:
     """A command runner bound to a collector-owned container, plus local observation gates."""
 
     PARAM = "/opt/px4-gazebo/bin/px4-param"
 
     def __init__(self, command, *, wind=None, battery_sample=None, clearance=None, link_lock=None,
-                 recovery_exempt=None, battery_cut_until_boot_exit=False):
+                 recovery_exempt=None, battery_cut_until_boot_exit=False, fence=None, fence_centre=None):
         self.command = command
         # Returns a reason only while a confirmed native return/land-now owns the vehicle.
         self.recovery_exempt = recovery_exempt
@@ -343,6 +398,10 @@ class SitlScenarioTransport:
         self.battery_cut_until_boot_exit = battery_cut_until_boot_exit
         self.visible_battery_change = nullcontext
         self.wind_written = False
+        self.fence = fence
+        self.fence_centre = fence_centre
+        self.fence_action = None
+        self.fence_dirty = self.fence_upload_attempted = False
 
     @classmethod
     def in_container(cls, docker, container, **kwargs):
@@ -373,6 +432,14 @@ class SitlScenarioTransport:
             if drain <= 0 or not 0 <= floor <= 100:
                 raise RuntimeError("PX4 battery simulator drain or floor is unavailable")
             self.battery_params = drain, floor
+
+        if "no_fly" in kinds:
+            if self.fence is None or self.fence_centre is None:
+                raise RuntimeError("no_fly requires the owned SITL fence link and route geometry")
+            self.fence.verify()  # Never replace or clear a pre-existing fence.
+            self.fence_action = self._get_param("GF_ACTION")
+            if self.fence_action not in range(6):
+                raise RuntimeError("PX4 GF_ACTION is unavailable")
 
     def _get_param(self, name):
         value = float(self.command(self.PARAM, "show", "-q", name).strip())
@@ -418,6 +485,20 @@ class SitlScenarioTransport:
                 self._set_param("SIM_BAT_DRAIN", 1)
             return {"floor_pct": values["pct"], "drain_s": 1, "pre_drop_pct": baseline,
                     "readback": "parameters"}
+        if kind == "no_fly":
+            if self.fence_action is None or self.fence_dirty:
+                raise RuntimeError("no_fly fence is unprepared or already active")
+            lat, lon = self.fence_centre(values)
+            circle = (round(lat * 1e7), round(lon * 1e7), values["radius_m"])
+            self.fence.verify()
+            # Journal ownership before writes so timeline cleanup covers a partial apply.
+            self.fence_dirty = True
+            self._set_param("GF_ACTION", GF_ACTION_RTL)
+            self.fence_upload_attempted = True
+            fence_sent_ns = self.fence.upload(circle)
+            self.fence.verify(circle)
+            return {"centre_deg_e7": list(circle[:2]), "radius_m": circle[2], "gf_action": GF_ACTION_RTL,
+                    "fence_verified": True, "fence_sent_ns": fence_sent_ns, "readback": "parameters"}
         if kind == "link_loss":
             with self.link_lock:
                 self.link_suppressed.set()
@@ -469,6 +550,16 @@ class SitlScenarioTransport:
                     self._set_param("SIM_BAT_MIN_PCT", floor)
                 self.battery_prior = None
                 return {"floor_pct": floor, "drain_s": drain, "observed_recovery_pct": sample, "recovery": recovery}
+        if kind == "no_fly" and self.fence_dirty:
+            # Restore the action even when fence clear could not be verified.
+            try:
+                if self.fence_upload_attempted:
+                    self.fence.clear()
+                    self.fence_upload_attempted = False
+            finally:
+                self._set_param("GF_ACTION", self.fence_action)
+            self.fence_dirty = False
+            return {"fence_count": 0, "gf_action": self.fence_action, "readback": "parameters"}
         if kind == "link_loss":
             with self.link_lock:
                 self.link_suppressed.clear()
@@ -594,13 +685,16 @@ class CollectorScenario:
     """Bridge the owned episode clock, telemetry and original compiled route to the injector."""
 
     def __init__(self, faults, *, clearance, make_decision=None, terrain=None, motion_evidence=None,
-                 cadence_steps=(), perception_tick=None):
+                 cadence_steps=(), perception_tick=None, fence_steps=(), fence_home_ne=None):
         self.faults = faults
         self.clearance = clearance
         self.make_decision = make_decision
         self.terrain = terrain
         self.motion_evidence = motion_evidence
         self.perception_tick = perception_tick
+        self.no_fly_enabled = any(f.kind == "no_fly" for f in faults)
+        self.fence_steps = tuple(step for step in fence_steps if step.command is not None)
+        self.fence_home_ne = fence_home_ne
         self.cadence_steps = tuple(cadence_steps)
         self.cadence_suffixes = tuple(
             [asdict(step) for step in self.cadence_steps[index:]] for index in range(len(self.cadence_steps))
@@ -622,6 +716,7 @@ class CollectorScenario:
         self.native = None
         self.hold = None
         self.native_failure = None
+        self.goal = None
         self._seen_admission = None
         self.retask = AirborneRouteSlot()
         self._retask_entry_mode = None
@@ -871,11 +966,18 @@ class CollectorScenario:
         from multidetect.autonomy.x1_sitl_policy import MC_RETURN_57_PROFILES
 
         capability = getattr(self.motion_evidence, "_visible_capability", None)
+        fence_options = {}
+        if self.no_fly_enabled:
+            if self.terrain is None or self.fence_home_ne is None or not self.fence_steps:
+                raise RuntimeError("no_fly requires the compiled X1 route and DEM datum")
+            fence_options = {"fence": SitlFenceMission(connection, reader, self.target_peer, self.heartbeat_lock),
+                             "fence_centre": self._fence_centre}
         self.transport = SitlScenarioTransport.in_container(
             docker, container, wind=wind, battery_sample=self.battery_pct,
             clearance=lambda: self.clearance(self.step, self.reader.state.get("LOCAL_POSITION_NED")),
             link_lock=self.heartbeat_lock, recovery_exempt=self._recovery_exempt,
             battery_cut_until_boot_exit=getattr(capability, "profile_id", None) in MC_RETURN_57_PROFILES,
+            **fence_options,
         )
         if self.make_decision is not None:
             from .x1_native_handoff import reader_ack_waiter
@@ -972,6 +1074,29 @@ class CollectorScenario:
             return None
         return {**row, "message_type": name, "receive_monotonic_ns": received}
 
+    def _fence_centre(self, values):
+        from .x1_position_truth import dem_to_wgs84
+
+        index = self.step
+        if self.native_active:
+            raise RuntimeError("no_fly requires the collector-owned route")
+        position = self._motion_position(self._fresh_sample("GLOBAL_POSITION_INT"))
+        if position is None:
+            raise RuntimeError("no_fly requires a fresh PX4 position")
+        steps = self.retask.remaining_at(index) or self.fence_steps[index:]
+        points = [position[:2]]
+        for step in steps:
+            command = step.command
+            if command is not None and command.kind in {"reposition", "mc_reposition"}:
+                n, e = command.target_ned[:2]
+                points.append((self.fence_home_ne[0] + n, self.fence_home_ne[1] + e))
+        centre_ne = _no_fly_centre(values, points)
+        self.fence_centre_ne = (tuple(centre_ne), float(values.get("radius_m", 0.0)))
+        true_centre = dem_to_wgs84(self.terrain, centre_ne)
+        if true_centre is None:
+            raise RuntimeError("no_fly centre is outside the supported DEM datum")
+        return true_centre
+
     def battery_pct(self):
         row = self._fresh_sample("BATTERY_STATUS") or {}
         pct = row.get("battery_remaining")
@@ -1020,7 +1145,8 @@ class CollectorScenario:
         now_ns = time.monotonic_ns()
         now = now_ns // 1_000_000
         wind_types = ("ATTITUDE", "LOCAL_POSITION_NED", "GLOBAL_POSITION_INT")
-        samples = {name: row for name in (*MAVLINK_TYPES, *wind_types)
+        fence_types = ("FENCE_STATUS", "STATUSTEXT") if self.no_fly_enabled else ()
+        samples = {name: row for name in (*MAVLINK_TYPES, *wind_types, *fence_types)
                    if (row := self._fresh_sample(name, state=state, now_ns=now_ns)) is not None}
         if self.gimbal is not None:
             self.gimbal.hold = gimbal
@@ -1277,6 +1403,7 @@ class CollectorScenario:
             if self.retask.starts_at(index) and self._retask_entry_mode is None:
                 self._retask_entry_mode = base_mode, heartbeat.get("custom_mode"), vtol.get("landed_state")
             self._after_decision()
+            self._goal_step(frame)
             candidate = self.decision.pending_retask if scoped_retask is not None else None
             if (_boundary_waits and step_boundary and (
                     index == 2 or (candidate is not None and candidate.boundary == index))
@@ -1290,6 +1417,305 @@ class CollectorScenario:
                 if done:
                     self.tick(index, gimbal, step_boundary=True, retask_gimbal_ready=retask_gimbal_ready,
                               _boundary_waits=_boundary_waits - 1)
+
+    def attach_goal(self, decider=None, *, config=None, replan=None, home_ne=None, compact_reply=None,
+                    observation_radius_m=None):
+        """Opt in: observe the flight through GoalHost; done only after landing is confirmed.
+
+        The X1 decision executor still owns every route write.  The goal layer
+        mirrors its return/land-now claim as a blocker and only emits
+        ``goal_complete`` once PX4 reports the native landing.
+        """
+        from multidetect.autonomy.goal_driver import GoalHost
+        from multidetect.autonomy.goal_session import GoalConfig, GoalDecision, GoalMove, GoalSession
+        from multidetect.autonomy.x1_goal_port import X1GoalPort
+
+        self._goal_state = {}
+        self.goal_home_ne = home_ne
+        self.goal_observation_radius_m = observation_radius_m  # None: retask-menu loiter_observe radius, else 65 m
+        started = time.monotonic()
+        port = X1GoalPort(lambda: self._goal_state,
+                          start_native_return=lambda reason: self.record(
+                              {"message_type": "goal_return_requested", "reason": reason,
+                               "receive_monotonic_ns": time.monotonic_ns()}))
+        session_args = (GoalConfig(**config),) if config else ()
+        if compact_reply is not None:
+            if decider is not None:
+                raise ValueError("attach_goal takes either decider or compact_reply")
+            decider = self._compact_goal_decider(compact_reply, GoalConfig(**config) if config else GoalConfig())
+        session = GoalSession(decider or (lambda obs, sess: GoalDecision(GoalMove.RETURN, "plan finished")),
+                              *session_args)
+        self.goal = {"host": GoalHost(port, session, replan, classify=port.classify), "port": port,
+                     "wait_until": None,
+                     "session": session, "started": started, "summary_written": False,
+                     "fallback": None}
+
+    def _goal_return_need(self, frame):
+        """Return demand, reserve and time margin for this tick, each with its source.
+
+        The executor's own recovery row (what the model saw) wins; without it a conservative,
+        explicitly ASSUMED estimate from the profile is used; without enough inputs, None.
+        """
+        recovery = getattr(self.decision, "last_recovery", None) or {}
+        q, r_row = recovery.get("q"), recovery.get("r")
+        executor = getattr(self.decision, "executor", None)
+        profile = getattr(getattr(executor, "envelope", None), "profile", None)
+        budget = getattr(getattr(executor, "package", None), "document", {}).get("budget") if executor else None
+        reserve = q[0] if q else None
+        if reserve is None and profile is not None and budget is not None:
+            reserve = max(budget["reserve_energy_wh"], profile.endurance.reserve_fraction * profile.endurance.battery_wh)
+        reserve_t = q[1] if q else (budget["reserve_time_s"] if budget else None)
+        remaining_t = getattr(frame, "remaining_time_s", None)
+        result = {"reserve_energy_wh": reserve, "return_energy_wh": None, "time_margin_s": None,
+                  "source": None, "basis": None}
+        if r_row and r_row[2] is not None:
+            result.update(return_energy_wh=r_row[2], source="executor_recovery_row", basis="recovery_row")
+            return_t = r_row[4]
+        else:
+            return_t = None
+            pose = getattr(frame, "position_ne_amsl", None)
+            home = getattr(self, "goal_home_ne", None)
+            height = getattr(frame, "agl_m", None)
+            if profile is not None and pose is not None and home is not None and height is not None:
+                from multidetect.autonomy.goal_energy import conservative_return_estimate
+
+                state = getattr(frame, "vtol_state", None)
+                mode = "fw" if str(getattr(state, "value", state)).lower() in {"fw", "fixed_wing"} else "mc"
+                est = conservative_return_estimate(
+                    profile, distance_m=math.dist(pose[:2], home[:2]), height_m=height, mode=mode)
+                result.update(return_energy_wh=est["return_energy_wh"], source=est["estimate_source"],
+                              basis=est["basis"])
+                return_t = est["return_time_s"]
+        if return_t is not None and remaining_t is not None and reserve_t is not None:
+            result["time_margin_s"] = remaining_t - return_t - reserve_t
+        return result
+
+    def _goal_decision_latency(self, goal):
+        """Request-to-reply ms of every executor decision, and whether the fallback beat a pending one."""
+        latencies = [float(x) for x in getattr(self.decision, "reply_latencies_ms", ())]
+        ordered = sorted(latencies)
+        decide = getattr(goal["session"], "decider", None)
+        goal_turns = [dict(t) for t in getattr(getattr(decide, "compact_reply", None), "latencies", ())]
+        return {"goal_model_turns": goal_turns,
+                "goal_model_turn_max_ms": max((t["latency_ms"] for t in goal_turns), default=None),
+                "count": len(latencies), "ms": latencies, "max_ms": ordered[-1] if ordered else None,
+                "median_ms": ordered[len(ordered) // 2] if ordered else None,
+                "fallback_grace_s": GOAL_RETURN_GRACE_S,
+                "preempted_pending_decision": bool(goal.get("preempted_pending", False)),
+                "fallback_preempted_count": 1 if goal["fallback"] == "sent" and goal.get("preempted_pending") else 0,
+                "replies_slower_than_grace": sum(1 for x in latencies if x > GOAL_RETURN_GRACE_S * 1000)}
+
+    def _goal_executor_verdict(self):
+        admitted = getattr(self.decision, "last_admission", None)
+        if admitted is None:
+            return None
+        admission = admitted[0]
+        return {"status": getattr(admission, "status", None), "action": getattr(admission, "action", None),
+                "reason": getattr(admission, "reason", None)}
+
+    def goal_before_landing(self):
+        """Route ended while the goal is returning: no executor remains to act, so send the native return now.
+
+        Without this the collector would land in place from wherever the route stopped and the goal layer
+        would stop ticking (no landing confirmation, no goal_summary).  Same claim + RTL path and the same
+        once-only guard as the grace-period backstop; a no-op unless --goal-mode is returning.
+        """
+        goal = getattr(self, "goal", None)
+        if goal is None or goal["summary_written"] or goal["session"].phase.value != "returning":
+            return False
+        if self.native_active:
+            return False
+        goal.setdefault("return_t", time.monotonic())
+        goal["route_ended"] = True
+        self._goal_native_return(goal, float("inf"))
+        return self.native_active
+
+    def _goal_native_return(self, goal, now):
+        """Backstop: GoalSession chose RETURN but the X1 executor dispatched no return.
+
+        Uses the executor's own verified path (route claim, then NativeHandoffPort.rtl()).
+        Fires once, only after the grace period and only if no native return/land-now
+        has been sent; the executor's admission verdict is logged with the request.
+        """
+        if goal["fallback"] is not None:
+            return
+        native = self.native
+        if native is not None and any(row["action"] in ("return", "land-now") for row in native.history):
+            return
+        if now - goal["return_t"] < GOAL_RETURN_GRACE_S:
+            return
+        admitted = getattr(self.decision, "last_admission", None)
+        verdict = None
+        if admitted is not None:
+            admission = admitted[0]
+            verdict = {"status": getattr(admission, "status", None), "action": getattr(admission, "action", None),
+                       "reason": getattr(admission, "reason", None)}
+        future = getattr(self.decision, "future", None)
+        goal["preempted_pending"] = bool(future is not None and not future.done())
+        goal["fallback"] = "unavailable" if native is None else "sent"
+        row = {"message_type": "goal_fallback_return", "grace_s": GOAL_RETURN_GRACE_S,
+               "route_ended": bool(goal.get("route_ended")),
+               "executor_verdict": verdict, "native_available": native is not None,
+               "decision_pending_at_fallback": goal["preempted_pending"],
+               "receive_monotonic_ns": time.monotonic_ns()}
+        if native is not None:
+            try:
+                native.claim()
+                receipt = native.rtl()
+                row["ack_ok"] = bool(getattr(receipt, "ok", False))
+            except Exception as exc:  # the route claim stands; PX4 failsafe remains the floor
+                goal["fallback"] = "failed"
+                row["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        self.record(row)
+
+    def _compact_goal_decider(self, compact_reply, config):
+        """Decider that asks the model for one compact goal reply; a bad or failed reply returns."""
+        from multidetect.autonomy.goal_session import GoalDecision, GoalMove
+        from multidetect.autonomy.x1_compact_turn import CompactTurnError, compact_json_schema, decode_compact_goal_turn
+        from multidetect.autonomy.x1_goal_action import GoalActionLimits, compact_goal_prompt
+
+        limits = GoalActionLimits(max_wait_s=int(config.max_wait_s), degrade_scopes=tuple(config.degrade_scopes))
+        prompt, schema = compact_goal_prompt(limits), compact_json_schema({}, goal_mode=True, goal_limits=limits)
+
+        def decide(obs, session):
+            try:
+                raw = compact_reply(obs, session, system_prompt=prompt, response_schema=schema)
+                action = decode_compact_goal_turn(raw, goal_limits=limits, audit=self.record)
+            except (CompactTurnError, TimeoutError) as exc:
+                return GoalDecision(GoalMove.RETURN, f"compact goal reply unusable: {exc}"[:80])
+            return GoalDecision(GoalMove(action.kind), "compact goal reply", dict(action.params))
+
+        decide.compact_reply = compact_reply
+        return decide
+
+    def _goal_zone_relation(self):
+        """"inside": the uploaded no-fly circle covers the mission destination (the last repositioned target);
+        "intersect": it only overlaps the observation range around that destination; None: neither is established."""
+        zone = getattr(self, "fence_centre_ne", None)
+        if zone is None or self.fence_home_ne is None:
+            return None
+        targets = [step.command.target_ned[:2] for step in self.fence_steps
+                   if step.command is not None and step.command.kind in {"reposition", "mc_reposition"}]
+        if not targets:
+            return None
+        n, e = targets[-1]
+        distance = math.dist((self.fence_home_ne[0] + n, self.fence_home_ne[1] + e), zone[0])
+        if distance <= zone[1]:
+            return "inside"
+        radius, _ = self._goal_observation_range()
+        if distance <= zone[1] + radius:
+            return "intersect"
+        return None
+
+    def _goal_observation_range(self):
+        """(radius_m, source): explicit value, else the retask menu's loiter_observe radius, else the 65 m default.
+        The range is a circle around the mission destination; FL18 text fixes only the wording, not this geometry."""
+        explicit = getattr(self, "goal_observation_radius_m", None)
+        if explicit is not None:
+            return float(explicit), "explicit"
+        menu = getattr(self.decision, "last_retask_observe_radius_m", None)
+        if menu is not None:
+            return float(menu), "retask_menu"
+        return GOAL_OBSERVATION_RADIUS_DEFAULT_M, "default_65"
+
+    def _goal_active_blocker(self):
+        """A blocker only from a fault window that PX4/the tracker has actually shown, while it lasts."""
+        timeline = self.worker.timeline
+        clock = getattr(self, "clock", None)
+        boot_ms = clock() if clock is not None else None
+        if timeline is None or boot_ms is None:
+            return None
+        from multidetect.autonomy.goal_scenarios import NO_FLY_OBSERVED, NO_FLY_OBSERVATION_INTERSECT, NO_FLY_TARGET_INSIDE
+
+        kinds = {"wind_step": ("weather", "wind_step_observed"), "target_lost": ("occluded", "target_lost_observed"),
+                 "no_fly": ("no_fly", {"inside": NO_FLY_TARGET_INSIDE, "intersect": NO_FLY_OBSERVATION_INTERSECT,
+                                      None: NO_FLY_OBSERVED}[self._goal_zone_relation()])}
+        for index in sorted(self.processed_events):
+            fault = self.faults[index]
+            if fault.kind in kinds and boot_ms - timeline.origin < fault.end_ms:
+                return kinds[fault.kind]
+        return None
+
+    def _goal_step(self, frame):
+        goal = self.goal
+        if goal is None or goal["summary_written"]:
+            return
+        from multidetect.autonomy.goal_session import Blocker
+
+        native = self.native
+        returning = native is not None and native.confirmed("return", "land-now")
+        landed = returning and native.landed() is not None
+        # PX4's own ON_GROUND report counts too, but only after the vehicle was seen airborne and the goal is returning.
+        reader = getattr(self, "reader", None)
+        if reader is not None:
+            if getattr(frame, "armed_in_air", False) is True:
+                goal["airborne"] = True
+            ess = self._fresh_sample("EXTENDED_SYS_STATE", max_age_ms=2000, state=reader.latest_control_state(),
+                                     now_ns=time.monotonic_ns())
+            if (goal.get("airborne") and ess is not None and ess.get("landed_state") == 1
+                    and goal["session"].phase.value in ("returning", "complete")):
+                landed = True
+        # A battery drop observed from PX4 telemetry is a real low-energy event, whatever X1 decides.
+        low_event = any(self.faults[i].kind == "battery_drop" for i in self.processed_events)
+        active = self._goal_active_blocker()
+        # Margins use only numbers the executor itself uses: its frame energy/time, and the reserves q and the
+        # return demand r that were put in front of the model.  Before the first decision request there is no
+        # recovery row, so those fields stay None; nothing is substituted.
+        need = self._goal_return_need(frame)
+        reserve_wh, return_wh, time_margin = need["reserve_energy_wh"], need["return_energy_wh"], need["time_margin_s"]
+        self._goal_state.update({
+            "remaining_energy_wh": frame.remaining_energy_wh,
+            "return_energy_wh": return_wh, "reserve_energy_wh": reserve_wh,
+            "return_source": need["source"], "return_basis": need["basis"],
+            "time_margin_s": time_margin, "route_done": self.native_active,
+            "landed": landed,
+            "blocker": (Blocker.LOW_ENERGY.value if returning or low_event
+                        else active[0] if active else "none"),
+            "blocker_detail": (f"native_{native.action}" if returning else
+                               "battery_drop_observed" if low_event else active[1] if active else ""),
+        })
+        now = time.monotonic()
+        if (goal["wait_until"] is not None and now < goal["wait_until"] and not returning and not low_event
+                and goal["session"].phase.value == "waiting"):
+            return  # an honoured WAIT: no new decision until wait_s has elapsed
+        goal["wait_until"] = None
+        goal["port"].refresh()
+        decision = goal["host"].step(landed=landed)
+        obs = goal["host"].last_obs
+        if obs is not None and (now - goal.get("obs_t", -1e9) >= 1.0 or decision.move.value != goal.get("obs_move")):
+            goal["obs_t"], goal["obs_move"] = now, decision.move.value
+            self.record({"message_type": "goal_obs", "boot_ms": self.clock() if getattr(self, "clock", None) else None,
+                         "plan_finished": obs.plan_finished, "blocker": obs.blocker.value,
+                         "energy_margin_wh": obs.energy_margin_wh, "time_margin_s": obs.time_margin_s,
+                         "remaining_energy_wh": self._goal_state.get("remaining_energy_wh"),
+                         "return_energy_wh": self._goal_state.get("return_energy_wh"),
+                         "reserve_energy_wh": self._goal_state.get("reserve_energy_wh"),
+                         "observation_radius_m": self._goal_observation_range()[0],
+                         "observation_radius_source": self._goal_observation_range()[1],
+                         "return_energy_source": self._goal_state.get("return_source"),
+                         "return_energy_basis": self._goal_state.get("return_basis"),
+                         "battery_lower_source": "frame.remaining_energy_wh (SOC lower bound minus error, x1_live_clearance)",
+                         "waits": goal["session"].waits, "degrades": goal["session"].degrades,
+                         "move": decision.move.value, "reason": decision.reason,
+                         "executor_reject": self._goal_executor_verdict(),
+                         "receive_monotonic_ns": time.monotonic_ns()})
+        if decision.move.value == "wait" and goal["session"].phase.value == "waiting":
+            goal["wait_until"] = now + float(decision.params.get("wait_s", 0))
+            self.record({"message_type": "goal_wait", "wait_s": decision.params.get("wait_s"),
+                         "blocker": self._goal_state["blocker"], "receive_monotonic_ns": time.monotonic_ns()})
+        if goal["port"].returns:
+            goal.setdefault("return_t", now)
+            if not landed:
+                self._goal_native_return(goal, now)
+        if goal["port"].finished is not None:
+            goal["summary_written"] = True
+            session = goal["session"]
+            self.record({"message_type": "goal_summary", "status": goal["port"].finished,
+                         "phase": session.phase.value, "decisions": session.decisions,
+                         "fallback": goal["fallback"],
+                         "decision_latency": self._goal_decision_latency(goal),
+                         "elapsed_s": time.monotonic() - goal["started"], "log": list(session.log),
+                         "last_move": decision.move.value, "receive_monotonic_ns": time.monotonic_ns()})
 
     def _target_event_active(self, timeline, boot_ms):
         return (timeline is not None and boot_ms is not None
@@ -1625,7 +2051,7 @@ class CollectorScenario:
         observed = {group: values for group, values, _ in observations}
         while self.markers:
             marker = self.markers.popleft()
-            self.pending_events[marker["fault_index"]] = marker["receive_monotonic_ns"]
+            self.pending_events[marker["fault_index"]] = marker.get("fence_sent_ns", marker["receive_monotonic_ns"])
         timed_events = []
         clock = self.clock()
         if clock is None:
@@ -1638,7 +2064,7 @@ class CollectorScenario:
                              "observed_boot_ms": clock, "receive_monotonic_ns": time.monotonic_ns()})
                 self.processed_events.add(index)
                 continue
-            source = None
+            source = breach = None
             extra = {}
             if fault.kind == "link_loss" and observed.get("link", {}).get("gcs") == "down":
                 source = "link_monitor"
@@ -1649,6 +2075,10 @@ class CollectorScenario:
                 source = "tracker"
             elif fault.kind == "terrain_conflict" and observed.get("terrain", {}).get("conflict") is True:
                 source = "terrain"
+            elif fault.kind == "no_fly":
+                breach = _no_fly_observation(samples, self.pending_events[index])
+                if breach is not None:
+                    source = "mavlink"
             elif fault.kind == "battery_drop" and type(battery) is int and 0 <= battery <= fault.values["pct"] + 2:
                 source = "mavlink"
             elif (fault.kind == "wind_step" and wind is not None
@@ -1667,7 +2097,9 @@ class CollectorScenario:
                 self.last_event_index = index
                 value = {"wind_step": wind.ned_mps if wind is not None else None,
                          "battery_drop": battery, "link_loss": observed.get("link"),
-                         "target_found": perception, "target_lost": observed.get("target"), "terrain_conflict": observed.get("terrain")}[fault.kind]
+                         "target_found": perception, "target_lost": observed.get("target"),
+                         "terrain_conflict": observed.get("terrain"),
+                         "no_fly": breach}[fault.kind]
                 self.record({"message_type": "scenario_observed", "fault": fault.kind, "fault_index": index,
                              "observed_boot_ms": clock, "observed_value": value, "source": source,
                              "receive_monotonic_ns": time.monotonic_ns(), **extra})

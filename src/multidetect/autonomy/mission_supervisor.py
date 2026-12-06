@@ -261,6 +261,8 @@ class MissionSupervisor:
         if self.recovery_policy is None:
             self.recovery_policy = RecoveryPolicy(category=self.energy_estimator.params.category)
         self.energy_estimate: dict[str, Any] | None = None
+        # Opt-in: a goal-level host owns completion and calls finish() itself.
+        self.goal_mode = False
         executor.home = tuple(package.document["home"])
         if executor.airframe_adapter is not None:
             executor.airframe_adapter.safety.set_home(executor.home)
@@ -1227,7 +1229,7 @@ class MissionSupervisor:
                 self._record("checkpoint_error", reason_zh=f"检查点写入失败：{exc}")
         for event in self.executor.drain_protocol_events():
             self._record(event.pop("kind", "finding"), **event)
-        if self.done and not self._finished:
+        if self.done and not self._finished and not self.goal_mode:
             self.finish("completed" if self._terminal is None else "recovery_finished")
         return action, info
 

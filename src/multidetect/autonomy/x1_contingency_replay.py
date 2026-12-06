@@ -11,7 +11,7 @@ from heapq import merge
 from itertools import chain
 from pathlib import Path
 
-from .serialization import strict_json_loads
+from .serialization import require_real, strict_json_loads
 from .x1_contingency_state import GROUPS, SOURCES, X1StateBuilder, sample_value
 
 # The injection timestamp is also the event timestamp; end is exclusive.
@@ -42,7 +42,22 @@ def _nonnegative_int(n) -> bool:
     return type(n) is int and n >= 0
 
 
-def load_faults(path: Path) -> tuple[Fault, ...]:
+def _no_fly_values(values):
+    if not isinstance(values, dict) or set(values) not in (
+            {"radius_m", "along_route_m"}, {"radius_m", "centre_ne"}):
+        raise ValueError("no_fly requires radius_m and exactly one of along_route_m or centre_ne")
+    result = {"radius_m": require_real(values["radius_m"], "no_fly.radius_m", minimum=0.01, maximum=100_000)}
+    if "along_route_m" in values:
+        result["along_route_m"] = require_real(values["along_route_m"], "no_fly.along_route_m", minimum=0.01)
+    else:
+        centre = values["centre_ne"]
+        if not isinstance(centre, list) or len(centre) != 2:
+            raise ValueError("no_fly.centre_ne requires two DEM-local coordinates [north_m, east_m]")
+        result["centre_ne"] = [require_real(v, "no_fly.centre_ne") for v in centre]
+    return result
+
+
+def load_faults(path: Path, *, allow_sitl=False) -> tuple[Fault, ...]:
     doc = strict_json_loads(path.read_bytes(), name="X1 faults")
     if (not isinstance(doc, dict) or set(doc) != {"schema", "faults"} or doc["schema"] != "x1.contingency.faults.v1"
             or not isinstance(doc["faults"], list) or len(doc["faults"]) > 128):
@@ -52,6 +67,11 @@ def load_faults(path: Path) -> tuple[Fault, ...]:
         if not isinstance(item, dict) or set(item) != {"at_ms", "duration_ms", "type", "values"}:
             raise ValueError("invalid fault entry")
         start, duration, kind, values = (item[k] for k in ("at_ms", "duration_ms", "type", "values"))
+        if kind == "no_fly" and allow_sitl:
+            if not _nonnegative_int(start) or not _nonnegative_int(duration) or not duration:
+                raise ValueError("invalid fault parameters")
+            faults.append(Fault(start, start + duration, kind, "no_fly", _no_fly_values(values)))
+            continue
         required = _REQUIRED_VALUES.get(kind, set()) if isinstance(kind, str) else set()
         optional = {"ramp_ms"} if kind == "wind_step" else set()
         if kind == "target_found" and isinstance(values, dict):
@@ -131,6 +151,8 @@ def replay_states(mavlink: Path, *, mission_id: str, revision: int = 1, every_ms
     """Stream regular ticks and exact event/fault boundaries; do not read future observations."""
     if not _nonnegative_int(every_ms) or not every_ms or (until_ms is not None and not _nonnegative_int(until_ms)):
         raise ValueError("invalid replay interval")
+    if any(f.kind == "no_fly" for f in faults):
+        raise ValueError("no_fly requires a live SITL fence; it cannot be a replay overlay")
     builder = X1StateBuilder(vehicle_system=vehicle_system, vehicle_component=vehicle_component)
     boundaries = {f.at_ms for f in faults} | {f.end_ms for f in faults}
     starts: dict[int, list[Fault]] = {}

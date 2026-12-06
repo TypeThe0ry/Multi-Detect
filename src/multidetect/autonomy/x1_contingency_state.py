@@ -10,7 +10,7 @@ from collections.abc import Mapping
 STATE_SCHEMA = "x1.contingency.state.v1"
 EVENT_KINDS = frozenset({
     "wind_step", "battery_drop", "link_loss", "link_restored", "target_lost",
-    "target_found",
+    "target_found", "no_fly",
     "target_reacquired", "obstacle_conflict", "terrain_conflict", "gps_degraded",
     "health_degraded", "transition_problem",
     # Host-raised before an admitted native hold reaches its proven residence bound.
@@ -150,7 +150,7 @@ class X1StateBuilder:
 
     def event(self, t_ms: int, kind: str, *, source: str, confidence: float | None = None,
               severity: str | None = None) -> None:
-        if kind not in EVENT_KINDS or source not in SOURCES:
+        if kind not in EVENT_KINDS or source not in SOURCES or (kind == "no_fly" and source != "mavlink"):
             raise ValueError("unknown event kind or source")
         confidence = sample_value("target", "identity_confidence", confidence)
         if severity not in (None, "info", "warning", "critical"):
