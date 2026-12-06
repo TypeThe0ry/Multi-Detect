@@ -166,7 +166,26 @@ def test_full_pack_quote_provenance_and_radius_monotonicity(inputs):
 
 def test_full_scope_and_counter_pin_battery_sufficiency():
     scope = pins.checked_scope(scenario_id=pins.FULL_SCENARIO)
-    assert scope['scope_sha256'] == 'f11dd05659a5a1e45e8492fb9045c7ed96829cdac0531405dda399eb36c2c1a9'
-    assert pins.digest(pins.FULL_SCOPE_PATH.read_bytes()) == '15c567ffa1d92d91edfbb7403f04d0fdd75417e6b4b0216b928f07666572a521'
-    assert pins.check_counter(pins.FULL_COUNTER_PATH, scope).sha256 == '4fc2a28fa287c2dbe9036f104339cf88b997fb180295b2b536a2e93762a9d3b7'
+    legacy = pins.checked_scope()
+    assert scope['initial_battery']['staging_not_before_ms'] == pins.FULL_STAGING_NOT_BEFORE_MS == 20_000
+    assert legacy['inherited_physical_inputs']['at_ms'] == 40_000
+    assert scope['scope_sha256'] == 'e569bf3c1f6bc74c135285464c647f096c1f68e1c5c3a74731f71d967cb63bf2'
+    assert pins.digest(pins.FULL_SCOPE_PATH.read_bytes()) == '55aeef07e885260e51a7db173c9eb58696636cced9a6b5a6e95f0601aff723d8'
+    counter = pins.check_counter(pins.FULL_COUNTER_PATH, scope)
+    assert counter.sha256 == '30a5cbee13c9d281d9fd89dc95a74356120156a8f024ab72a6b0e9a5d5810114'
+    assert counter.review_sha256 is None
+    assert not pins.FULL_COUNTER_PATH.with_suffix('.validation.json').exists()
     assert pins.digest(pins.FULL_SCHEDULE_PATH.read_bytes()) == '6bfb093ba742925d2b56a9ab0eb3fb976fd436ebf58c4e1b5b5fff691fd23625'
+
+
+def test_full_pack_staging_timing_propagates_to_plans_and_time_gate(inputs):
+    legacy, *derivation = inputs
+    scope = pins.checked_scope(scenario_id=pins.FULL_SCENARIO)
+    for cell in scope['cells'] + scope['land_controls']:
+        plan, details = plans.make_plan(scope, cell, *derivation, 72.624, 44.66)
+        old_plan, old_details = plans.make_plan(legacy, cell, *derivation, 72.624, 44.66)
+        assert details['fault_earliest_boot_s'] == 20.0
+        assert old_details['fault_earliest_boot_s'] == 40.0
+        assert plan['staging']['stage_deadline_s'] == old_plan['staging']['stage_deadline_s']
+        assert plan['staging']['stage_deadline_s'] > details['fault_earliest_boot_s']
+        assert details['stage_deadline_boot_quote_s'] + plan['staging']['native_time_upper_s'] + 120 <= 1000

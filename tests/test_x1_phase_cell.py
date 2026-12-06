@@ -893,10 +893,13 @@ def test_exact_full_pack_scope_counter_and_legacy_bytes():
     assert physical['seed'] == legacy['inherited_physical_inputs']['seed']
     assert scope_api.schedule_path(scope).read_bytes() == scope_api.EMPTY_SCHEDULE
     assert scope_api.digest(scope_api.EMPTY_SCHEDULE) == physical['schedule_sha256']
+    assert scope['initial_battery']['staging_not_before_ms'] == scope_api.FULL_STAGING_NOT_BEFORE_MS == 20_000
+    assert legacy['inherited_physical_inputs']['at_ms'] == 40_000
     counter = scope_api.check_counter(scope_api.FULL_COUNTER_PATH, scope)
     assert counter.scope_sha256 == scope['scope_sha256']
     assert counter.template_sha256 == scope_api.digest(scope_api.FULL_SCOPE_PATH.read_bytes())
-    assert counter.review_sha256 is not None  # compute line approval record for the exact manifest bytes (4fc2a28f...)
+    assert counter.review_sha256 is None  # review pending for the regenerated manifest bytes (30a5cbee...)
+    assert not scope_api.FULL_COUNTER_PATH.with_suffix('.validation.json').exists()
     with pytest.raises(ValueError, match='differ from the generated'):
         scope_api.check_counter(scope_api.COUNTER_PATH, scope)
     with pytest.raises(ValueError, match='explicit_scenario_opt_in'):
@@ -1770,3 +1773,69 @@ def test_loiter_trigger_leads_by_the_handover_latency(speed):
     else:
         assert not crossed(trigger + lead + 0.01) and crossed(trigger + lead)
     assert scenario_api.LOITER_HANDOVER_LEAD_S == 0.4
+
+
+def test_full_pack_staging_not_before_ms_enforced_by_scenario_and_audit(tmp_path, monkeypatch):
+    scope = scope_api.checked_scope(scenario_id=scope_api.FULL_SCENARIO)
+    wait_ms = scope['initial_battery']['staging_not_before_ms']
+    assert wait_ms == 20_000
+
+    # 1. Scenario staging honors the pinned full-pack staging_not_before_ms (20000 ms),
+    # holding through 19999 ms and dispatching once elapsed >= 20000 ms.
+    dispatched_at = []
+    driver, rows, *_ = _stage_closed_loop_model(
+        monkeypatch,
+        z_sag_fn=lambda _t: 0.0,
+        initial_height_err_m=0.0,
+        start_along_m=0.0,
+        loiter_along_m=0.0,
+        limit_along_m=0.0,
+        command_speed_mps=0.0,
+        stage_deadline_s=72.0,
+        staging_not_before_ms=wait_ms,
+    )
+    driver.full_pack = True
+    driver.scope = scope
+    driver.faults = ()
+    # Drive boot clock explicitly: origin=1000, stay at 19999 ms elapsed, then cross 20000 ms.
+    ticks = iter([1000, 1000 + wait_ms - 1, 1000 + wait_ms])
+    last_tick = [1000]
+
+    def clock():
+        last_tick[0] = next(ticks, 1000 + wait_ms)
+        return last_tick[0]
+
+    driver.clock = clock
+
+    def fake_dispatch(origin):
+        dispatched_at.append((origin, last_tick[0]))
+        driver.dispatched = True
+
+    driver.dispatch = fake_dispatch
+    driver.start()
+    assert driver.dispatched is True
+    assert dispatched_at == [(1000, 1000 + wait_ms)]
+    # At least one staging setpoint was sent while elapsed == 19999 ms before dispatch.
+    assert any(r.get('message_type') == 'phase_cell_stage_setpoint' for r in rows)
+
+    # 2. Offline audit enforces elapsed_s * 1000 >= origin_boot_ms + staging_not_before_ms.
+    scope_a, cell_a, landing_a = synthetic_attempt(tmp_path, full=True)
+    mavlink, = tmp_path.glob('flight/episodes/*/mavlink.jsonl')
+    orig_rows = [json.loads(line) for line in mavlink.read_text().splitlines()]
+    for row in orig_rows:
+        if row.get('message_type') == 'phase_cell_decision':
+            row['origin_boot_ms'] = 25_000
+            row['elapsed_s'] = 45.0  # exactly 20000 ms after origin_boot_ms
+        elif row.get('message_type') == 'phase_cell_precommand_reserve':
+            row['elapsed_s'] = 45.0
+    write_rows(mavlink, orig_rows)
+    _, result_ok = collect.finalize(tmp_path, scope_a, cell_a, landing_a, None)
+    assert result_ok['status'] == 'collected', result_ok['reason']
+
+    for row in orig_rows:
+        if row.get('message_type') == 'phase_cell_decision':
+            row['origin_boot_ms'] = 25_001  # elapsed_s*1000 - origin_boot_ms = 19999 ms < 20000 ms
+    write_rows(mavlink, orig_rows)
+    _, result_early = collect.finalize(tmp_path, scope_a, cell_a, landing_a, None)
+    assert result_early['status'] == 'aborted'
+    assert result_early['reason'] == 'archive_verification_failed:phase_cell_nominal_full_pack_unproven'
