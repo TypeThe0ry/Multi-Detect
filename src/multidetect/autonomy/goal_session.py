@@ -1,0 +1,137 @@
+"""Goal-level outer loop: keep deciding until the task is done and the vehicle is home.
+
+A one-sentence task is a *goal*, not a single plan.  The session is complete only
+when the task work finished (or was deliberately abandoned) AND landing at home is
+confirmed.  A finished plan with an unmet goal, a blocker (low energy, weather,
+no-fly, occlusion, unreachable target) or a rejected retask never ends the
+session: the decider (Altair) is asked again for the next move.  Deterministic
+code here only validates the decider's choice and forces a return when energy or
+the decision budget leaves no other safe option.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from enum import Enum
+
+
+class GoalPhase(str, Enum):
+    ACTIVE = "active"
+    WAITING = "waiting"
+    RETURNING = "returning"
+    COMPLETE = "complete"
+    ABORTED = "aborted"
+
+
+class Blocker(str, Enum):
+    NONE = "none"
+    LOW_ENERGY = "low_energy"
+    WEATHER = "weather"
+    NO_FLY = "no_fly"
+    OCCLUDED = "occluded"
+    TARGET_UNREACHABLE = "target_unreachable"
+    RETASK_REJECTED = "retask_rejected"
+
+
+class GoalMove(str, Enum):
+    CONTINUE = "continue"
+    RETASK = "retask"
+    WAIT = "wait"
+    DEGRADE = "degrade"
+    RETURN = "return"
+
+
+@dataclass(frozen=True, slots=True)
+class GoalObservation:
+    plan_finished: bool = False
+    goal_satisfied: bool = False
+    blocker: Blocker = Blocker.NONE
+    energy_margin_wh: float | None = None  # remaining minus return demand minus reserve
+    landed_home: bool = False
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GoalDecision:
+    move: GoalMove
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GoalConfig:
+    max_wait_s: float = 120.0
+    max_waits: int = 5
+    max_degrades: int = 3
+    max_decisions: int = 200
+
+
+Decider = Callable[[GoalObservation, "GoalSession"], GoalDecision]
+
+
+@dataclass
+class GoalSession:
+    decider: Decider
+    config: GoalConfig = field(default_factory=GoalConfig)
+    phase: GoalPhase = GoalPhase.ACTIVE
+    waits: int = 0
+    degrades: int = 0
+    decisions: int = 0
+    log: list[dict] = field(default_factory=list)
+
+    def _note(self, move: GoalMove, reason: str, forced: bool) -> GoalDecision:
+        self.log.append(
+            {"move": move.value, "reason": reason, "forced": forced, "phase": self.phase.value}
+        )
+        return GoalDecision(move, reason)
+
+    def step(self, obs: GoalObservation) -> GoalDecision:
+        """Return the next move; advances the phase.  Idempotent once terminal."""
+        if self.phase in (GoalPhase.COMPLETE, GoalPhase.ABORTED):
+            return GoalDecision(GoalMove.RETURN, "terminal")
+        if self.phase is GoalPhase.RETURNING:
+            if obs.landed_home:
+                self.phase = GoalPhase.COMPLETE
+            reason = "landed" if obs.landed_home else "returning"
+            return self._note(GoalMove.RETURN, reason, False)
+        self.decisions += 1
+        low = obs.energy_margin_wh is not None and obs.energy_margin_wh <= 0
+        if obs.blocker is Blocker.LOW_ENERGY or low:
+            self.phase = GoalPhase.RETURNING
+            return self._note(GoalMove.RETURN, "energy margin exhausted", True)
+        if self.decisions > self.config.max_decisions:
+            self.phase = GoalPhase.RETURNING
+            return self._note(GoalMove.RETURN, "decision budget exhausted", True)
+        if obs.goal_satisfied:
+            self.phase = GoalPhase.RETURNING
+            return self._note(GoalMove.RETURN, "goal satisfied", True)
+        if not obs.plan_finished and obs.blocker is Blocker.NONE:
+            self.phase = GoalPhase.ACTIVE
+            return self._note(GoalMove.CONTINUE, "plan running", True)
+        try:
+            choice = self.decider(obs, self)
+        except Exception as exc:  # decider failure must never strand the vehicle
+            self.phase = GoalPhase.RETURNING
+            return self._note(GoalMove.RETURN, f"decider failed: {type(exc).__name__}", True)
+        move = choice.move
+        if move is GoalMove.WAIT:
+            self.waits += 1
+            if self.waits > self.config.max_waits:
+                move, reason = GoalMove.RETURN, "wait budget exhausted"
+            else:
+                self.phase = GoalPhase.WAITING
+                return self._note(move, choice.reason, False)
+        elif move is GoalMove.DEGRADE:
+            self.degrades += 1
+            if self.degrades > self.config.max_degrades:
+                move, reason = GoalMove.RETURN, "degrade budget exhausted"
+            else:
+                self.phase = GoalPhase.ACTIVE
+                return self._note(move, choice.reason, False)
+        elif move is GoalMove.RETURN:
+            reason = choice.reason
+        else:
+            self.phase = GoalPhase.ACTIVE
+            return self._note(move, choice.reason, False)
+        self.phase = GoalPhase.RETURNING
+        return self._note(GoalMove.RETURN, reason, move is not GoalMove.RETURN)
