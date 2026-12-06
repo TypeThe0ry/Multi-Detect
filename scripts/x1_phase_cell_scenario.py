@@ -15,7 +15,7 @@ from multidetect.sim_teacher.x1_mc_stress import TOUCHDOWN_SETTLE_S
 from multidetect.sim_teacher.streams import MavlinkReader
 from multidetect.sim_teacher.x1_scenario import CollectorScenario, SitlScenarioTransport, wind_baseline
 from multidetect.sim_teacher.x1_visible_provider import SitlVisibleProvider, _mav
-from scripts.x1_phase_cell_scope import SCENARIO, finite
+from scripts.x1_phase_cell_scope import FULL_SCENARIO, PROFILES, finite
 PREARM_STATIONARY_MPS = 0.01  # Existing touchdown certificate stationary-spawn predicate.
 
 OFFBOARD = (6, 0)
@@ -51,7 +51,8 @@ def stage_rejection(frame, stage, cell, target, *, floor, pad_radius):
         return 'route_fence'
     if not frame.geofence_ok:
         return 'geofence'
-    if type(frame.battery_pct) is not int or frame.battery_pct != floor:
+    if (type(frame.battery_pct) is not int or not 0 <= frame.battery_pct <= 100
+            or (floor is not None and frame.battery_pct != floor)):
         return 'battery_floor'
     for attr, tol in (('radius_m', 'radius_tolerance_m'), ('height_m', 'height_tolerance_m'),
                       ('speed_upper_mps', 'speed_tolerance_mps')):
@@ -89,17 +90,24 @@ class MeasurementReadbacks(SitlVisibleProvider):
         self._init_readbacks(identity_pins, template, profile, terrain=terrain, revision=1, home=(0., 0.),
                              pad=scope['pad'], truth_seed=None, truth_diagnostics=True,
                              electrical_bounds=bounds)
-        self.fault_pct = scope['fault_floor_pct']
-        self.mc_battery = True
+        self.fault_pct = scope.get('fault_floor_pct')
+        self.mc_battery = self.fault_pct is not None
         self._truth_seed = scope['inherited_physical_inputs']['seed']
         self._trace_process_binding = True
+
+    def battery_generation_ok(self, parameters):
+        if parameters is None:
+            return False
+        if self.fault_pct is None:
+            return parameters.generation == 0 and (parameters.drain_s, parameters.floor_pct) == (1800, 50)
+        return parameters.generation == 1
 
     def evidence(self, state, now_ns, point):
         """Capture geometry, truth, raw voltage and the ESC fingerprint in one frame."""
         provider = self
         with provider.lock:
             parameters = provider.parameters
-            if parameters is None or parameters.generation != 1:
+            if not self.battery_generation_ok(parameters):
                 return None, 'battery_fault_generation_unbound'
             local, _ = _mav(state, 'LOCAL_POSITION_NED', provider.peer, now_ns)
             global_row, _ = _mav(state, 'GLOBAL_POSITION_INT', provider.peer, now_ns)
@@ -110,8 +118,8 @@ class MeasurementReadbacks(SitlVisibleProvider):
             base_hrt = local['time_boot_ms'] * 1000
             clocks = (base_hrt, global_row['time_boot_ms'] * 1000, gps['time_usec'])
             hrt = max(clock for clock in clocks if 0 <= clock - base_hrt <= MAX_AGE_US)
-            stamp = FrameStamp(provider.identity, str(now_ns), hrt, now_ns // 1000, 1,
-                               parameters.parameter_sha256, 1)
+            stamp = FrameStamp(provider.identity, str(now_ns), hrt, now_ns // 1000, parameters.generation,
+                               parameters.parameter_sha256, parameters.generation)
             raw = provider._battery(state, now_ns, stamp, hb)
             battery = provider.producer.produce(stamp, parameters, raw)
             position, path, gaps = provider._position(state, now_ns, stamp, point, hb, provider.reset_state)
@@ -128,8 +136,11 @@ class MeasurementReadbacks(SitlVisibleProvider):
 
 class PhaseCellScenario(CollectorScenario):
     def __init__(self, *, scenario_id, opt_in, scope, plan, cell, provider, site, package, faults):
-        if opt_in is not True or scenario_id != SCENARIO or scope['scenario_id'] != SCENARIO:
+        if opt_in is not True or scenario_id not in PROFILES or scope['scenario_id'] != scenario_id:
             raise ValueError('phase_cell_explicit_scenario_opt_in_required')
+        self.full_pack = scenario_id == FULL_SCENARIO
+        if self.full_pack and faults:
+            raise ValueError('phase_cell_full_pack_requires_empty_fault_schedule')
         super().__init__(faults, clearance=lambda *_: None)
         self.scope, self.plan, self.cell, self.provider = scope, plan, cell, provider
         self.site, self.package = site, package
@@ -141,6 +152,7 @@ class PhaseCellScenario(CollectorScenario):
         self.dispatched = False
         self.abort_reason = None
         self.dispatch_frame_ns = None
+        self.dispatch_origin_ms = None
         self.crossing = False
         self._closed = False
 
@@ -153,7 +165,7 @@ class PhaseCellScenario(CollectorScenario):
         self.runtime = (docker, container, world)
         self.transport = SitlScenarioTransport.in_container(
             docker, container, wind=None, battery_sample=self.battery_pct, clearance=lambda: None,
-            link_lock=self.heartbeat_lock, battery_cut_until_boot_exit=True,
+            link_lock=self.heartbeat_lock, battery_cut_until_boot_exit=not self.full_pack,
         )
         native_link = SimpleNamespace(mav=SimpleNamespace(command_long_send=self.send_native))
         self.native = NativeHandoffPort(native_link, reader, self.route_gate, record,
@@ -186,7 +198,11 @@ class PhaseCellScenario(CollectorScenario):
             self.transport.command('/opt/px4-gazebo/bin/px4-logger', 'on')
         except (OSError, RuntimeError) as exc:
             self.mark('phase_cell_ulog_unavailable', reason=str(exc))
-        self.transport.visible_battery_change = lambda: self.provider.battery_change(self.transport._get_param)
+        if self.full_pack:
+            if not self.provider.battery_generation_ok(self.provider.parameters):
+                self.abort('nominal_battery_parameters_unverified')
+        else:
+            self.transport.visible_battery_change = lambda: self.provider.battery_change(self.transport._get_param)
         deadline = time.monotonic() + CONFIRM_TIMEOUT_S
         while time.monotonic() < deadline:
             with self.provider.lock:
@@ -194,11 +210,25 @@ class PhaseCellScenario(CollectorScenario):
                 electrical = self.provider._electrical
                 if (electrical._prearm and not electrical._invalid and samples
                         and hypot(*(samples[-1].row[k] for k in ('vx', 'vy', 'vz'))) <= PREARM_STATIONARY_MPS):
-                    self.mark('phase_cell_prearm', parameters=self.provider.guards, peer=list(self.target_peer),
-                              scope_sha256=self.scope['scope_sha256'], px4_revision=self.provider.identity.px4_revision,
-                              boot_sha256=sha256(electrical._boot.encode()).hexdigest(),
-                              truth_hrt_us=samples[-1].row['timestamp'])
-                    return
+                    battery = {}
+                    if self.full_pack:
+                        state, now = self.reader.latest_control_state(), time.monotonic_ns()
+                        wire = self._fresh_sample('BATTERY_STATUS', MAX_AGE_US / 1000, state=state, now_ns=now)
+                        hb = self._fresh_sample('HEARTBEAT', state=state, now_ns=now)
+                        if not (wire and hb and not (hb['base_mode'] & 128) and wire.get('id') == 0
+                                and wire.get('fault_bitmask') == 0 and wire.get('battery_remaining') == 100):
+                            # Keep waiting for the pinned simulator's disarmed full-pack publication.
+                            battery = None
+                        else:
+                            battery = dict(initial_battery_pct=100, generation=0,
+                                           battery_readback=asdict(self.provider.parameters),
+                                           battery_wire_ns=wire['receive_monotonic_ns'])
+                    if battery is not None:
+                        self.mark('phase_cell_prearm', parameters=self.provider.guards, peer=list(self.target_peer),
+                                  scope_sha256=self.scope['scope_sha256'], px4_revision=self.provider.identity.px4_revision,
+                                  boot_sha256=sha256(electrical._boot.encode()).hexdigest(),
+                                  truth_hrt_us=samples[-1].row['timestamp'], **battery)
+                        return
             time.sleep(STREAM_PERIOD_S)
         self.abort('stationary_prearm_truth_or_esc_anchor_missing')
 
@@ -218,18 +248,47 @@ class PhaseCellScenario(CollectorScenario):
 
     def send_native(self, *args):
         # This sits directly at the one native transport write.
-        frame, _, now, _, _ = self.read_frame(require_floor=True)
+        frame, state, now, point, _ = self.read_frame(require_floor=True)
         if self.route_gate.owner != 'native' or self.dispatched or self.dispatch_frame_ns is None:
             self.abort('route_ownership_unavailable')
         if not 0 <= now - self.dispatch_frame_ns <= MAX_AGE_US * 1000:
             self.abort('entry_proof_stale_at_dispatch')
         snapshot = self.provider.parameters
-        if frame.mode != AUTO_LOITER or snapshot is None or snapshot.generation != 1:
+        generation = 0 if self.full_pack else 1
+        if frame.mode != AUTO_LOITER or snapshot is None or snapshot.generation != generation:
             self.abort('entry_mode_or_fault_generation_changed')
         reason = stage_rejection(frame, self.stage, self.cell, self.plan['target'],
-                                 floor=self.scope['fault_floor_pct'], pad_radius=self.scope['pad']['radius_m'])
+                                 floor=self.scope.get('fault_floor_pct'), pad_radius=self.scope['pad']['radius_m'])
         if reason:
             self.abort(reason)
+        if self.full_pack:
+            evidence, reason = self.provider.evidence(state, now, point)
+            if evidence is None:
+                self.mark('phase_cell_precommand_reserve', frame_id=str(now), allowed=False, reason=reason)
+                self.abort(reason or 'reserve_inputs_unverified')
+            stamp, path, truth, raw, battery, reading = evidence
+            frame = replace(frame, speed_upper_mps=path.ground_speed_upper_mps)
+            reason = stage_rejection(frame, self.stage, self.cell, self.plan['target'],
+                                     floor=None, pad_radius=self.scope['pad']['radius_m'])
+            if self.cell['action'] not in path.verified_native_actions:
+                reason = reason or 'native_action_readback_unverified'
+            if self.cell['action'] == 'land-now' and (
+                max(frame.radius_m, hypot(*truth.truth_ne_amsl[:2])) + truth.residual_m + 1 + 5
+                >= self.scope['pad']['radius_m']
+            ):
+                reason = reason or 'same_datum_pad_sweep'
+            boot_ms = self.clock()
+            elapsed_s = boot_ms / 1000 if type(boot_ms) is int and boot_ms >= self.dispatch_origin_ms else None
+            reason = reason or reserve_rejection(elapsed_s=elapsed_s, battery_lower_wh=battery.b[0],
+                counter_used_wh=reading.used_wh_upper, stage=self.stage, budget=self.package.document['budget'])
+            if time.monotonic_ns() - now > MAX_AGE_US * 1000:
+                reason = reason or 'entry_proof_stale_at_dispatch'
+            self.mark('phase_cell_precommand_reserve', frame_id=stamp.frame_id, frame=asdict(frame),
+                      frame_hrt_us=stamp.hrt_us, parameter_sha256=stamp.parameter_sha256, generation=stamp.fault_generation,
+                      battery=asdict(raw), battery_wh=battery.b, counter=asdict(reading), elapsed_s=elapsed_s,
+                      allowed=reason is None, reason=reason)
+            if reason:
+                self.abort(reason)
         self.dispatched = True
         self.connection.mav.command_long_send(*args)
 
@@ -251,10 +310,12 @@ class PhaseCellScenario(CollectorScenario):
         if wire.get('id') != 0 or wire.get('fault_bitmask') != 0:
             self.abort('battery_veto')
         pct = wire.get('battery_remaining')
-        floor = self.scope['fault_floor_pct']
+        floor = self.scope.get('fault_floor_pct')
+        minimum = self.scope['initial_battery']['nominal_floor_pct'] if self.full_pack else floor
         armed = bool(hb['base_mode'] & 128)
         settled_disarm = allow_ground and ext.get('landed_state') == 1 and not armed
-        if type(pct) is not int or not floor <= pct <= 100 or (require_floor and pct != floor and not settled_disarm):
+        if (type(pct) is not int or not minimum <= pct <= 100
+                or (floor is not None and require_floor and pct != floor and not settled_disarm)):
             self.abort('battery_floor')
         control = bool(ext.get('vtol_state') == 3 and ext.get('landed_state') == 2 and armed)
         if not control and not (allow_ground and ext.get('vtol_state') == 3 and ext.get('landed_state') == 1):
@@ -356,26 +417,30 @@ class PhaseCellScenario(CollectorScenario):
             if clock is None or clock < origin:
                 self.abort('staging_clock_reset')
             elapsed = clock - origin
-            fault = self.faults[0]
-            if elapsed >= fault.end_ms:
-                self.abort('battery_fault_window_expired')
-            if not fault_applied and elapsed >= fault.at_ms:
-                # Keep PX4's OFFBOARD stream live while the scoped parameter write runs.
-                self.start_fault(origin)
-                fault_applied = True
-            if fault_applied and not fault_observed and frame.battery_pct == self.scope['fault_floor_pct']:
-                fault_observed = self.provider.generation == 1 and self.provider.parameters is not None
-                if fault_observed:
-                    self.mark('phase_cell_fault_observed', generation=1, battery_pct=frame.battery_pct,
-                              boot_ms=clock, parameter_sha256=self.provider.parameters.parameter_sha256)
-            if fault_observed and frame.battery_pct != self.scope['fault_floor_pct']:
-                self.abort('battery_floor')
+            if self.full_pack:
+                battery_ready = elapsed >= self.scope['initial_battery']['staging_not_before_ms']
+            else:
+                fault = self.faults[0]
+                if elapsed >= fault.end_ms:
+                    self.abort('battery_fault_window_expired')
+                if not fault_applied and elapsed >= fault.at_ms:
+                    # Keep PX4's OFFBOARD stream live while the scoped parameter write runs.
+                    self.start_fault(origin)
+                    fault_applied = True
+                if fault_applied and not fault_observed and frame.battery_pct == self.scope['fault_floor_pct']:
+                    fault_observed = self.provider.generation == 1 and self.provider.parameters is not None
+                    if fault_observed:
+                        self.mark('phase_cell_fault_observed', generation=1, battery_pct=frame.battery_pct,
+                                  boot_ms=clock, parameter_sha256=self.provider.parameters.parameter_sha256)
+                if fault_observed and frame.battery_pct != self.scope['fault_floor_pct']:
+                    self.abort('battery_floor')
+                battery_ready = fault_observed
             at_start = (abs(frame.along_m - start) <= stage['radius_tolerance_m']
                         and abs(frame.height_m - target['height_m']) <= stage['height_tolerance_m'])
-            if fault_observed and at_start and speed:
+            if battery_ready and at_start and speed:
                 self.crossing = True
             crossed = frame.along_m >= trigger if speed > 0 else frame.along_m <= trigger
-            if fault_observed and ((self.crossing and crossed) or (not speed and at_start)):
+            if battery_ready and ((self.crossing and crossed) or (not speed and at_start)):
                 self.stage_mode(AUTO_LOITER, frame.mode)
                 self.dispatch(origin)
                 return
@@ -390,7 +455,7 @@ class PhaseCellScenario(CollectorScenario):
         self.worker.start(self.faults, self.clock, self.transport, record, origin_ms=origin)
 
     def dispatch(self, origin):
-        floor = self.scope['fault_floor_pct']
+        floor = self.scope.get('fault_floor_pct')
         frame, state, now, point, _ = self.read_frame(require_floor=True)
         reason = stage_rejection(frame, self.stage, self.cell, self.plan['target'],
                                  floor=floor, pad_radius=self.scope['pad']['radius_m'])
@@ -401,7 +466,7 @@ class PhaseCellScenario(CollectorScenario):
                 frame = replace(frame, speed_upper_mps=path.ground_speed_upper_mps)
                 reason = stage_rejection(frame, self.stage, self.cell, self.plan['target'],
                                          floor=floor, pad_radius=self.scope['pad']['radius_m'])
-            self.mark('scenario_sitl_electrical_counter', status='bound', applies=False, generation=1,
+            self.mark('scenario_sitl_electrical_counter', status='bound', applies=False, generation=stamp.fault_generation,
                       basis='ASSUMED_SIM', scope='SITL-only', bounds_sha256=self.provider.electrical_bounds.sha256,
                       review_sha256=self.provider.electrical_bounds.review_sha256, frame_id=stamp.frame_id,
                       frame_received_us=stamp.received_us, frame_hrt_us=stamp.hrt_us,
@@ -440,7 +505,7 @@ class PhaseCellScenario(CollectorScenario):
         self.mark('collector_route_superseded', owner=self.route_gate.owner, step_index=0, phase='phase_cell')
         if time.monotonic_ns() - now > MAX_AGE_US * 1000:
             self.abort('entry_proof_stale_at_dispatch')
-        self.dispatch_frame_ns = now
+        self.dispatch_frame_ns, self.dispatch_origin_ms = now, origin
         receipt = self.native.rtl() if self.cell['action'] == 'return' else self.native.land()
         if receipt.ack_result != 0:
             self.abort('native_ack_not_accepted')

@@ -17,6 +17,7 @@ from multidetect.domain import Detection, SensorKind
 
 from .motion_intent import camera_ray_from_profile
 from .serialization import canonical_json, canonical_sha256, strict_json_loads
+from .x1_compact_turn import CompactTurnError, TOOL_SCHEMA, compact_wire, expand_compact_turn
 from .x1_contingency_executor import (
     DECISION_SCHEMA,
     MAX_DECISION_BYTES,
@@ -34,7 +35,6 @@ if TYPE_CHECKING:
     from .airframe_profile import AirframeProfile
     from .x1_mission import X1MissionStep
 
-TOOL_SCHEMA = "x1.contingency.tool.v1"
 TOOLS = ("look", "target_status", "gimbal_state", "terrain_ahead", "route_status", "battery_status")
 RETASK_PREFETCH_TOOLS = ("look", "target_status")
 _DETECT_TOOLS = (*TOOLS, "detect")
@@ -641,7 +641,7 @@ class ToolRunner:
         self._window = Lock()
 
     def run(self, request: dict, backend: Callable, deadline: int) -> str | bytes:
-        """Return the original final decision wire, never a tool call or fallback action."""
+        """Return the final legacy decision wire, never a tool call or fallback action."""
         return self.run_window(request, backend, deadline).wire
 
     @property
@@ -759,6 +759,16 @@ class ToolRunner:
                 raise ToolProtocolError("invalid_backend_json") from exc
             if self._clock() >= deadline:
                 raise ToolProtocolError("window_timeout")
+            if {"a", "t"} & reply.keys():
+                # Bind against host-owned values, even if a custom backend mutated its input.
+                current = strict_json_loads(frozen)
+                current["perception"] = {"call_index": index,
+                                         "tools": self._tools if index < self._max_calls else ()}
+                try:
+                    reply = expand_compact_turn(reply, current)
+                    raw = wire = compact_wire(reply)
+                except CompactTurnError as exc:
+                    raise ToolProtocolError(str(exc)) from exc
             if reply.get("schema") == DECISION_SCHEMA:
                 if set(reply) != {*identity, "schema", "action", "params"} or any(
                     type(reply[key]) is not type(value) or reply[key] != value

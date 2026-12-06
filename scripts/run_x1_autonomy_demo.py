@@ -50,7 +50,7 @@ from multidetect.sim_teacher.x1_live_clearance import (  # noqa: E402
 from multidetect.sim_teacher.x1_live_evidence_builder import build_live_evidence  # noqa: E402
 from multidetect.sim_teacher.x1_fw_native_rtl import FwRtlBounds  # noqa: E402
 from multidetect.sim_teacher.x1_scenario import (  # noqa: E402
-    SUPPORTED, CollectorScenario, load_schedule, schedule_sha256, wind_server_config,
+    SUPPORTED, CollectorScenario, deferred_open_timing, load_schedule, schedule_sha256, wind_server_config,
 )
 from multidetect.sim_teacher.x1_scenario_decision import (  # noqa: E402
     QUIET_CADENCE_FLIGHT_STATE_REASONS, DecisionTick, llama_decisions, recorded_decisions,
@@ -920,7 +920,8 @@ def make_scenario(args, mission, steps, record):
                                    **({"retask_cpu_decision": True, "decision_device": "cpu"} if retask_cpu_decision else {}),
                                    **({"retask_deferred": True} if retask_deferred else {}),
                                    **({"retask_deferred_gpu": True} if retask_deferred_gpu else {}),
-                                   **({"constrained_json": True} if getattr(args, "decision_constrained_json", False) else {}))
+                                   **({"constrained_json": True} if getattr(args, "decision_constrained_json", False) else {}),
+                                   **({"compact_output": True} if getattr(args, "decision_compact_output", False) else {}))
                    if fixture is None
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
         profile = load_airframe_profile(PROFILE)
@@ -1489,6 +1490,9 @@ def run(args, *, post, launch=fly):
               "flight": {"status": "not_started", "takeoff": None, "waypoints_reached": [],
                          "return_home": None, "landing": None}, "safety": {}, "markers": []}
     result = args.output / "result.json"
+    orin_emu = getattr(args, "orin_emu", None)
+    if orin_emu is not None:
+        record.update(decision_device="orin-emu", **orin_emu.provenance())
     if getattr(args, "orin_emu_basis", None) is not None:
         record.update(decision_device="orin-emu", orin_emu_basis=args.orin_emu_basis)
     try:
@@ -1521,12 +1525,17 @@ def run(args, *, post, launch=fly):
                     "ticket_and_tool_cap_ms": RETASK_CPU_DECISION_MS,
                     "http_deadline_margin_ms": 250,
                 }
+                if getattr(args, "retask_deferred", False):
+                    record["contingency_scenario"]["decision_timing"]["open_timing"] = deferred_open_timing(
+                        retask_deferred_gpu=False, decision_device="cpu")
             elif getattr(args, "retask_deferred_gpu", False):
                 from multidetect.autonomy.x1_sitl_policy import RETASK_DEFERRED_DECISION_MS
 
+                device = "orin-emu" if orin_emu is not None else "gpu"
                 record["contingency_scenario"]["decision_timing"] = {
                     "basis": "ASSUMED_SIM", "mode": "retask_deferred_gpu",
-                    "decision_device": "orin-emu" if getattr(args, "orin_emu", None) is not None else "gpu",
+                    "decision_device": device,
+                    "open_timing": deferred_open_timing(retask_deferred_gpu=True, decision_device=device),
                     "event": "target_found", "extended_action": "retask",
                     "ticket_and_tool_cap_ms": RETASK_DEFERRED_DECISION_MS,
                     "http_deadline_margin_ms": 250,
@@ -1853,6 +1862,8 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
     parser.add_argument("--retask-cpu-decision", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--retask-deferred", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--retask-deferred-gpu", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--decision-compact-output", action="store_true", default=argparse.SUPPRESS,
+                        help="Use the compact X1 model output profile (SITL).")
     parser.add_argument("--decision-constrained-json", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--decision-audit", type=Path, help="append exact decision turns and receipts to JSONL")
     parser.add_argument("--decision-host-prefetch", action="store_true",

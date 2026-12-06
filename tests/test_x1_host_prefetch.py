@@ -88,7 +88,7 @@ def test_recorded_http_bodies_match_byte_for_byte(recorded, monkeypatch, device,
         monkeypatch.setattr(decision, 'urlopen', lambda request, **_: Response(request))
     options = dict(retask_cpu_decision=True, retask_deferred=True) if device == 'cpu' else dict(retask_deferred_gpu=True)
     if device == 'orin-emu':
-        options['orin_emu'] = object()
+        options['orin_emu'] = type('OrinStub', (), {'provenance': lambda self: {}})()
     runner = ToolRunner(PerceptionSources(injected_target=observe), max_calls=2, total_ms=90_000,
                         retask_cpu_decision=True, retask_deferred=True, clock_ms=lambda: clock,
                         host_prefetch_audit=audit.append if prefetch else None)

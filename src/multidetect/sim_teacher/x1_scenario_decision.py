@@ -13,6 +13,13 @@ from types import SimpleNamespace
 from urllib.request import Request, urlopen
 
 from multidetect.autonomy.x1_sitl_policy import RETASK_EVENT_PROFILE_ID
+from multidetect.autonomy.x1_compact_turn import (
+    COMPACT_MENU_PROMPT,
+    COMPACT_SYSTEM_PROMPT,
+    CompactTurnError,
+    compact_json_schema,
+    decode_compact_turn,
+)
 from multidetect.autonomy.x1_contingency_executor import (
     Admission,
     DECISION_SCHEMA,
@@ -99,7 +106,7 @@ def constrained_json_schema(tools, menu_plan=None):
 
 def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_decision=False,
                     retask_cpu_decision=False, retask_deferred=False, retask_deferred_gpu=False,
-                    constrained_json=False, decision_device=None, orin_emu=None):
+                    constrained_json=False, decision_device=None, orin_emu=None, compact_output=False):
     """Return a backend that can synchronously audit each outbound model turn."""
     if retask_deferred_gpu and (retask_cpu_decision or retask_deferred or fl17_cpu_decision):
         raise ValueError("retask_deferred_gpu is mutually exclusive with CPU decision flags")
@@ -109,12 +116,19 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
         if decision_device == "cpu":
             raise ValueError("retask_deferred_gpu requires GPU decision device")
         decision_device = "gpu"
+    orin_provenance = {}
     if orin_emu is not None:
         if decision_device == "cpu" or retask_cpu_decision or retask_deferred or fl17_cpu_decision:
             raise ValueError("orin-emu requires a GPU decision backend")
         from .x1_orin_emu import DEVICE, paced_completion
 
         decision_device = DEVICE
+        orin_provenance = orin_emu.provenance()
+        if retask_deferred_gpu:
+            from .x1_scenario import deferred_open_timing
+
+            orin_provenance["open_timing"] = deferred_open_timing(
+                retask_deferred_gpu=True, decision_device=decision_device)
     retask_budget = retask_cpu_decision or retask_deferred_gpu
     deferred = retask_deferred or retask_deferred_gpu
     latencies_lock = Lock()
@@ -127,7 +141,7 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
             if request.get('wire_v') != 2:
                 raise ValueError('v2 model session received an unnegotiated X1 ticket')
             tools += V2_LEGEND
-        if "perception" in request:
+        if "perception" in request and not compact_output:
             tools += (
                 f" If you need one more observation and perception.tools lists its name, you may instead "
                 f"return one {TOOL_SCHEMA} JSON object with schema, tool, args={{}}, request_id and "
@@ -136,7 +150,7 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
                 "When the evidence is sufficient or no calls remain, return an action object."
             )
         if "retask_menu" in request:
-            tools += (
+            tools += COMPACT_MENU_PROMPT if compact_output else (
                 " For retask use only retask_menu.plan unchanged as params.plan, after matching "
                 "look and target_status to retask_menu.track in this ticket. recovery.r is "
                 "[id,WhLo,WhHi,sLo,sHi,mask]; retask requires WhHi <= b[0] and sHi <= h[0] "
@@ -147,15 +161,16 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
         offered_tools = perception.get("tools", []) if isinstance(perception, dict) else []
         body = {"model": "local", "temperature": 0, "max_tokens": 1024 if retask_budget else 512,
                 **({"response_format": {"type": "json_schema", "json_schema": {
-                    "name": "x1_turn", "strict": True, "schema": constrained_json_schema(
-                        offered_tools, (request.get("retask_menu") or {}).get("plan"))}}}
+                    "name": "x1_turn", "strict": True, "schema": (
+                        compact_json_schema(request) if compact_output else constrained_json_schema(
+                            offered_tools, (request.get("retask_menu") or {}).get("plan")))}}}
                    if constrained_json else {}), "messages": [
-            {"role": "system", "content": (
+            {"role": "system", "content": (COMPACT_SYSTEM_PROMPT if compact_output else (
                 f"You are the onboard Altair planner. Return one {DECISION_SCHEMA} JSON object with "
                 "schema, request_id, event_id, mission_id, revision, action and params. Echo the current "
                 "IDs from the request and state (event_id comes from the request, not latest_event_id). Actions: continue/return/land-now/abort-transition with "
                 "empty params, loiter with hold_ref, retask with plan, gimbal-retarget with pitch_deg and "
-                "yaw_deg. Select only a defensible action given the observations and available evidence." + tools)},
+                "yaw_deg. Select only a defensible action given the observations and available evidence.")) + tools},
             {"role": "user", "content": rendered.user_content},
         ]}
         req = Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
@@ -179,11 +194,12 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
             _emit_audit(audit, kind="turn_sent", **identity, request=request,
                         messages=body["messages"], body=body, body_json=req.data.decode("utf-8"),
                         **({"sent_monotonic_ns": time.monotonic_ns()} if fl17_cpu_decision or retask_budget else {}),
-                        **({"decision_device": decision_device} if decision_device is not None else {}))
+                        **({"decision_device": decision_device} if decision_device is not None else {}),
+                        **orin_provenance)
         started_ns = time.monotonic_ns()
         wire = None
         backend_error = None
-        pacing = {}
+        pacing = dict(orin_provenance)
         try:
             if orin_emu is None:
                 with urlopen(req, timeout=timeout_s) as response:
@@ -207,7 +223,8 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
                             latency_ms=latency_ms,
                             **({"http_timeout_s": timeout_s} if fl17_cpu_decision or retask_budget else {}),
                             **({"decision_device": decision_device} if decision_device is not None else {}),
-                            model_output=wire if backend_error is None else None, backend_error=backend_error, **pacing)
+                            model_output=wire if backend_error is None else None, backend_error=backend_error,
+                            **pacing, **_compact_turn_audit(wire, request))
         return wire
 
     def pop_turn_latencies_ms(request_id):
@@ -219,6 +236,18 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
     post.x1_decision_device = decision_device
     post.x1_pop_turn_latencies_ms = pop_turn_latencies_ms
     return post
+
+
+def _compact_turn_audit(wire, request):
+    try:
+        expanded = decode_compact_turn(wire, request)
+    except CompactTurnError as exc:
+        return {"output_format": "compact", "compact_rejection": str(exc)}
+    if expanded is None:
+        return {}
+    obj = json.loads(expanded)
+    field = "expanded_decision" if obj["schema"] == DECISION_SCHEMA else "expanded_tool_call"
+    return {"output_format": "compact", field: obj}
 
 
 def recorded_decisions(decisions):
@@ -403,6 +432,12 @@ class DecisionTick:
     def _mark(self, kind, **fields):
         self.record({"message_type": f"scenario_decision_{kind}",
                      "receive_monotonic_ns": time.monotonic_ns(), **fields})
+
+    def _post_direct_decision(self, request):
+        current = deepcopy(request)
+        raw = self.backend(request)
+        expanded = decode_compact_turn(raw, current)
+        return raw if expanded is None else expanded
 
     def tick(self, frame, *, mav_rows=(), observations=(), events=(), event_current=True, wind=None,
              mission_progress=None, mode=None, cadence_active=True, step_boundary=None, perception=None,
@@ -685,7 +720,7 @@ class DecisionTick:
         self.last_submit_ms = now
         self.pending = request, holds, signature, injected_target_reading(perception)
         if self.tool_runner is None:
-            self.future = self.pool.submit(self.backend, request)
+            self.future = self.pool.submit(self._post_direct_decision, request)
         else:
             self.tool_cancel = Event()
             self.future = self.pool.submit(self.tool_runner.run_window, request, self.backend,
@@ -919,6 +954,12 @@ class DecisionTick:
                 visible_turn = getattr(reply, 'visible_turn', None)
             else:
                 wire = reply
+        except CompactTurnError as exc:
+            self._finish(request, now, Admission("rejected", "invalid_decision"),
+                         source_frame=frame if was_deferred else None)
+            self._mark("error", request_id=request["request_id"], trigger=request.get("trigger", "event"),
+                       error=type(exc).__name__, reason=str(exc))
+            return
         except ToolProtocolError as exc:
             reason = str(exc)
             receipt_reason = "decision_timeout" if reason == "window_timeout" else "tool_protocol_error"
