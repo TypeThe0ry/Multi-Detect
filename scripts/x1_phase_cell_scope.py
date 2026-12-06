@@ -205,6 +205,7 @@ def check_plan(scope, plan_path, review_path, evidence_path):
 def check_counter(path, scope):
     return load_bounds(path, generate_counter(scope))
 
-# The pinned simulator publishes BATTERY_STATUS.battery_remaining=99 before arming (the nominal drain starts at boot);
-# the energy bound always comes from raw voltage evidence, this is only the full-pack sanity check.
-PREARM_FULL_PCT_MIN = 99
+# The pinned simulator's nominal drain starts at boot (50% per 1800 s = 0.0278 %/s) and BATTERY_STATUS.battery_remaining
+# reads 99 at arm time and 98 after ~72 sim-s, so under load the pre-arm anchor can legitimately be taken at 97-98%.
+# This is only the full-pack sanity check (a drained pack is ~50%); the energy bound always comes from raw voltage evidence.
+PREARM_FULL_PCT_MIN = 95
