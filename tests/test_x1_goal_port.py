@@ -184,3 +184,50 @@ def test_goal_obs_rows_carry_margin_from_recovery_rows_and_none_without(monkeypa
     assert obs["energy_margin_wh"] == pytest.approx(60.0 - 30.0 - 19.6)
     assert obs["time_margin_s"] == pytest.approx(500.0 - 150.0 - 120)
     assert obs["return_energy_wh"] == 30.0 and obs["reserve_energy_wh"] == 19.6
+
+
+def _goal_with_profile(monkeypatch):
+    from types import SimpleNamespace
+
+    sc, rows, t, _ = _goal_scenario(monkeypatch, battery_event=False)
+    e = SimpleNamespace(wind_margin_mps=2.0, hover_power_w=360.0, cruise_power_w=400.0, descent_power_w=300.0,
+                        transition_energy_wh=1.0, reserve_fraction=0.2, battery_wh=95.04)
+    profile = SimpleNamespace(endurance=e, cruise_airspeed_mps=20.0, max_descent_rate_mps=3.0)
+    sc.decision.executor = SimpleNamespace(
+        envelope=SimpleNamespace(profile=profile),
+        package=SimpleNamespace(document={"budget": {"reserve_energy_wh": 10.0, "reserve_time_s": 60.0}}))
+    sc.goal_home_ne = (0.0, 0.0)
+    frame = SimpleNamespace(remaining_energy_wh=50.0, remaining_time_s=900.0, position_ne_amsl=(300.0, 400.0, 400.0),
+                            agl_m=60.0, vtol_state="mc")
+    return sc, rows, t, frame
+
+
+def test_goal_margin_uses_labelled_conservative_estimate_without_recovery_row(monkeypatch):
+    sc, rows, t, frame = _goal_with_profile(monkeypatch)
+    sc._goal_step(frame)
+    obs = [r for r in rows if r["message_type"] == "goal_obs"][-1]
+    assert obs["return_energy_source"] == "goal_conservative_estimate" and obs["return_energy_basis"] == "ASSUMED"
+    assert obs["reserve_energy_wh"] == pytest.approx(max(10.0, 0.2 * 95.04))  # the executor's own reserve rule
+    assert obs["energy_margin_wh"] == pytest.approx(50.0 - obs["return_energy_wh"] - obs["reserve_energy_wh"])
+    assert obs["remaining_energy_wh"] == 50.0 and "SOC lower bound" in obs["battery_lower_source"]
+    assert obs["time_margin_s"] is not None
+
+
+def test_goal_prefers_executor_recovery_row_and_names_it(monkeypatch):
+    sc, rows, t, frame = _goal_with_profile(monkeypatch)
+    sc.decision.last_recovery = {"q": [19.6, 120], "r": [1, 20.0, 12.5, 100.0, 140.0, 5]}
+    t[0] = 5.0
+    sc._goal_step(frame)
+    obs = [r for r in rows if r["message_type"] == "goal_obs"][-1]
+    assert obs["return_energy_source"] == "executor_recovery_row"
+    assert obs["return_energy_wh"] == 12.5 and obs["reserve_energy_wh"] == 19.6
+    assert obs["energy_margin_wh"] == pytest.approx(50.0 - 12.5 - 19.6)
+
+
+def test_goal_margin_stays_none_without_remaining_energy_or_profile(monkeypatch):
+    from types import SimpleNamespace
+
+    sc, rows, t, _ = _goal_scenario(monkeypatch, battery_event=False)
+    sc._goal_step(SimpleNamespace(remaining_energy_wh=None, remaining_time_s=None))
+    obs = [r for r in rows if r["message_type"] == "goal_obs"][-1]
+    assert obs["energy_margin_wh"] is None and obs["return_energy_source"] is None

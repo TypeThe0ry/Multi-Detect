@@ -1341,7 +1341,7 @@ class CollectorScenario:
                     self.tick(index, gimbal, step_boundary=True, retask_gimbal_ready=retask_gimbal_ready,
                               _boundary_waits=_boundary_waits - 1)
 
-    def attach_goal(self, decider=None, *, config=None, replan=None):
+    def attach_goal(self, decider=None, *, config=None, replan=None, home_ne=None):
         """Opt in: observe the flight through GoalHost; done only after landing is confirmed.
 
         The X1 decision executor still owns every route write.  The goal layer
@@ -1353,6 +1353,7 @@ class CollectorScenario:
         from multidetect.autonomy.x1_goal_port import X1GoalPort
 
         self._goal_state = {}
+        self.goal_home_ne = home_ne
         started = time.monotonic()
         port = X1GoalPort(lambda: self._goal_state,
                           start_native_return=lambda reason: self.record(
@@ -1365,6 +1366,46 @@ class CollectorScenario:
                      "wait_until": None,
                      "session": session, "started": started, "summary_written": False,
                      "fallback": None}
+
+    def _goal_return_need(self, frame):
+        """Return demand, reserve and time margin for this tick, each with its source.
+
+        The executor's own recovery row (what the model saw) wins; without it a conservative,
+        explicitly ASSUMED estimate from the profile is used; without enough inputs, None.
+        """
+        recovery = getattr(self.decision, "last_recovery", None) or {}
+        q, r_row = recovery.get("q"), recovery.get("r")
+        executor = getattr(self.decision, "executor", None)
+        profile = getattr(getattr(executor, "envelope", None), "profile", None)
+        budget = getattr(getattr(executor, "package", None), "document", {}).get("budget") if executor else None
+        reserve = q[0] if q else None
+        if reserve is None and profile is not None and budget is not None:
+            reserve = max(budget["reserve_energy_wh"], profile.endurance.reserve_fraction * profile.endurance.battery_wh)
+        reserve_t = q[1] if q else (budget["reserve_time_s"] if budget else None)
+        remaining_t = getattr(frame, "remaining_time_s", None)
+        result = {"reserve_energy_wh": reserve, "return_energy_wh": None, "time_margin_s": None,
+                  "source": None, "basis": None}
+        if r_row and r_row[2] is not None:
+            result.update(return_energy_wh=r_row[2], source="executor_recovery_row", basis="recovery_row")
+            return_t = r_row[4]
+        else:
+            return_t = None
+            pose = getattr(frame, "position_ne_amsl", None)
+            home = getattr(self, "goal_home_ne", None)
+            height = getattr(frame, "agl_m", None)
+            if profile is not None and pose is not None and home is not None and height is not None:
+                from multidetect.autonomy.goal_energy import conservative_return_estimate
+
+                state = getattr(frame, "vtol_state", None)
+                mode = "fw" if str(getattr(state, "value", state)).lower() in {"fw", "fixed_wing"} else "mc"
+                est = conservative_return_estimate(
+                    profile, distance_m=math.dist(pose[:2], home[:2]), height_m=height, mode=mode)
+                result.update(return_energy_wh=est["return_energy_wh"], source=est["estimate_source"],
+                              basis=est["basis"])
+                return_t = est["return_time_s"]
+        if return_t is not None and remaining_t is not None and reserve_t is not None:
+            result["time_margin_s"] = remaining_t - return_t - reserve_t
+        return result
 
     def _goal_executor_verdict(self):
         admitted = getattr(self.decision, "last_admission", None)
@@ -1437,17 +1478,12 @@ class CollectorScenario:
         # Margins use only numbers the executor itself uses: its frame energy/time, and the reserves q and the
         # return demand r that were put in front of the model.  Before the first decision request there is no
         # recovery row, so those fields stay None; nothing is substituted.
-        recovery = getattr(self.decision, "last_recovery", None) or {}
-        q, r_row = recovery.get("q"), recovery.get("r")
-        reserve_wh = q[0] if q else None
-        return_wh = r_row[2] if r_row else None
-        remaining_t = getattr(frame, "remaining_time_s", None)
-        time_margin = None
-        if q and r_row and r_row[4] is not None and remaining_t is not None:
-            time_margin = remaining_t - r_row[4] - q[1]
+        need = self._goal_return_need(frame)
+        reserve_wh, return_wh, time_margin = need["reserve_energy_wh"], need["return_energy_wh"], need["time_margin_s"]
         self._goal_state.update({
             "remaining_energy_wh": frame.remaining_energy_wh,
             "return_energy_wh": return_wh, "reserve_energy_wh": reserve_wh,
+            "return_source": need["source"], "return_basis": need["basis"],
             "time_margin_s": time_margin, "route_done": self.native_active,
             "landed": landed,
             "blocker": (Blocker.LOW_ENERGY.value if returning or low_event
@@ -1471,6 +1507,9 @@ class CollectorScenario:
                          "remaining_energy_wh": self._goal_state.get("remaining_energy_wh"),
                          "return_energy_wh": self._goal_state.get("return_energy_wh"),
                          "reserve_energy_wh": self._goal_state.get("reserve_energy_wh"),
+                         "return_energy_source": self._goal_state.get("return_source"),
+                         "return_energy_basis": self._goal_state.get("return_basis"),
+                         "battery_lower_source": "frame.remaining_energy_wh (SOC lower bound minus error, x1_live_clearance)",
                          "waits": goal["session"].waits, "degrades": goal["session"].degrades,
                          "move": decision.move.value, "reason": decision.reason,
                          "executor_reject": self._goal_executor_verdict(),

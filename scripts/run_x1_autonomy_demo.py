@@ -1023,7 +1023,8 @@ def make_scenario(args, mission, steps, record):
                           motion_evidence=motion_evidence, cadence_steps=steps if cadence_s or mc_battery else (),
                           perception_tick=perception_tick, **fence_options)
     if getattr(args, "goal_mode", False):
-        built.attach_goal()
+        home = mission["geometry"].home
+        built.attach_goal(home_ne=mission["terrain"].local_from_wgs84(home.latitude_deg, home.longitude_deg))
     return built
 
 
