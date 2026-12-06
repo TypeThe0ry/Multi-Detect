@@ -43,12 +43,8 @@ def _with_frame_id(frame, frame_id):
     return replace(frame, frame_id=frame_id, mission_first_inputs=replace(mfi, visible_proof=replace(vp, capture=cap)))
 
 
-<<<<<<< HEAD
-def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, tamper=False, compact=False):
-=======
 def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, tamper=False,
-                          fresh_dispatch=True):
->>>>>>> origin/main
+                          fresh_dispatch=True, compact=False):
     live, frame, _, finding, context = event_boundary
     proof = frame.mission_first_inputs.visible_proof
     proof = replace(
@@ -223,21 +219,13 @@ def _build_event_deferred(event_boundary, *, mode="gpu", shrink_forecast=False, 
     return runtime, live, frame, report, visible_ticket, produce, forecast, slot, events, trace, clk
 
 
-<<<<<<< HEAD
-@pytest.mark.parametrize("mode", ["gpu", "cpu"])
 @pytest.mark.parametrize("compact", [False, True], ids=["full", "compact"])
-def test_deferred_boundary_install_parity_match_and_positive_chain(event_boundary, mode, compact):
-    (
-        runtime, live, frame, report, visible_ticket, produce, forecast, slot, events, trace, _clk,
-    ) = _build_event_deferred(event_boundary, mode=mode, compact=compact)
-    t0 = _with_frame_id(replace(frame, active_motion_index=len(live.corridor.legs), retask_boundary=True), 9001)
-=======
 @pytest.mark.parametrize("mode,fresh_dispatch", [("gpu", True), ("cpu", True), ("orin-emu", True),
                                                 ("orin-emu", False)])
-def test_deferred_boundary_install_parity_match_and_positive_chain(event_boundary, mode, fresh_dispatch):
+def test_deferred_boundary_install_parity_match_and_positive_chain(event_boundary, mode, fresh_dispatch, compact):
     (
         runtime, live, frame, report, visible_ticket, produce, forecast, slot, events, trace, _clk,
-    ) = _build_event_deferred(event_boundary, mode=mode, fresh_dispatch=fresh_dispatch)
+    ) = _build_event_deferred(event_boundary, mode=mode, fresh_dispatch=fresh_dispatch, compact=compact)
     final_leg = len(live.corridor.legs)
     open_index = final_leg
     boundary_report = report
@@ -251,7 +239,6 @@ def test_deferred_boundary_install_parity_match_and_positive_chain(event_boundar
         # Keep the first-seen identity, but bind the decision and dispatch check to a new boundary look.
         frame = replace(frame, t_ms=t0.t_ms + 44_000)
         boundary_report = {**report, "t_ms": frame.t_ms}
->>>>>>> origin/main
     try:
         runtime.tick(
             t0,
