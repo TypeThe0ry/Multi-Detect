@@ -21,7 +21,7 @@ from scripts.x1_closed_loop_harvest import gate_visible_selection
 ACTIVE = {'land-now', 'return'}
 LIVE_VETO = {
     'decision_timeout', 'decision_or_frame_stale', 'superseded_mission_or_event',
-    'preempted_by_event', 'visible_v2_live_binding_changed', 'native_handoff_required',
+    'preempted_by_event', 'deferred_preempted', 'visible_v2_live_binding_changed', 'native_handoff_required',
     'native_handoff_not_available', 'px4_owns_or_flight_state_unknown', 'retask_candidate_stale',
     'cadence_step_changed', 'cadence_mode_changed', 'cadence_revision_changed',
     'cadence_flight_state_changed', 'event_step_changed', 'event_mode_changed', 'event_revision_changed',
@@ -189,11 +189,22 @@ def scoped_retask_chain(trace, markers, parity):
         plan = validate_mission_plan(public_plan, capabilities=frozenset(base['capabilities']))
         plan_sha = canonical_sha256(asdict(plan))
         wire_sha = canonical_sha256(public_plan)
+        forecasts = [row for row in markers if row.get('message_type') == 'scenario_deferred_forecast'
+                     and list(row.get('request_key', ()))[:4] == key[:4]]
+        deferred = bool(forecasts)
+        if deferred and len(forecasts) != 1:
+            raise ValueError(stage)
+        forecast = forecasts[0] if deferred else None
+        admission_key = list(admission['request_key'])
+        request_key_ok = (
+            (admission_key[:4] == key[:4] and admission_key == list(forecast['request_key']))
+            if deferred else admission_key == key
+        )
         if not (base['retask_menu'] == terminal['retask_menu'] == menu(SURVEY_RECIPE_ID)
                 and base['recovery']['r'][0] == SURVEY_RECIPE_ID and base['recovery']['r'][-1] == 15
                 and body['action'] == 'retask' and body['params']['plan'] == public_plan
                 and [body[k] for k in ('request_id', 'event_id', 'mission_id', 'revision')] == key[:4]
-                and list(admission['request_key']) == match['ticket'] == key
+                and match['ticket'] == key and request_key_ok
                 and str(admission['source_frame_id']) == str(match['frame_id'])
                 and admission['plan_sha256'] == plan_sha and admission['wire_plan_sha256'] == wire_sha
                 and receipt['basis'] == receipt['motion_proof']['basis'] == 'ASSUMED_SIM'
@@ -205,13 +216,16 @@ def scoped_retask_chain(trace, markers, parity):
                              and row['request']['request_id'] == rid)
         observation = request_marker['request']['scenario_observation']
         captured = observation['t_ms']
+        event_t_ms = observation.get('first_seen_ms') if deferred else captured
+        if deferred and type(event_t_ms) is not int:
+            raise ValueError(stage)
         snapshot = base['state']
         observed = one(row for row in markers if row.get('message_type') == 'scenario_observed'
                        and row.get('fault') == 'target_found' and row.get('source') == 'fault'
                        and _detection_identity(row['observed_value']) == _detection_identity(observation))
         if not (base.get('trigger', 'event') == 'event' and observation['source'] == 'fault'
                 and any(e['id'] == key[1] and e['type'] == 'target_found' and e['source'] == 'fault'
-                        and e['t_ms'] == captured for e in snapshot['events'])
+                        and e['t_ms'] == event_t_ms for e in snapshot['events'])
                 and 0 <= snapshot['t_ms'] - captured <= 500
                 and observed['receive_monotonic_ns'] < request_marker['receive_monotonic_ns']
                 and _tools_match(receipt, observation, scoped=True)
@@ -220,35 +234,60 @@ def scoped_retask_chain(trace, markers, parity):
             raise ValueError(stage)
 
         stage = 'install_and_readback'
-        def ticket_marker(kind):
+        def ticket_marker(kind, expected_key=key):
             return one(row for row in markers if row.get('message_type') == kind
-                       and list(row.get('request_key', ())) == key)
+                       and list(row.get('request_key', ())) == expected_key)
 
-        offer = ticket_marker('scenario_visible_pr2d')
-        cas = ticket_marker('scenario_visible_pr2d_cas')
-        readback = ticket_marker('scenario_visible_pr2d_installed_readback')
+        if deferred:
+            cas = ticket_marker('scenario_visible_pr2d_cas', admission_key)
+            readback = ticket_marker('scenario_visible_pr2d_installed_readback', admission_key)
+            offer = ticket_marker('scenario_visible_pr2d', [*key[:4], cas['previous_suffix_sha256']])
+        else:
+            offer = ticket_marker('scenario_visible_pr2d')
+            cas = ticket_marker('scenario_visible_pr2d_cas')
+            readback = ticket_marker('scenario_visible_pr2d_installed_readback')
         replaced = one(row for row in markers if row.get('message_type') == 'scenario_plan_replaced'
                        and row.get('request_id') == rid)
         suffix = admission['suffix_sha256']
         installed = offer['install_cas']
         install_fields = ('previous_revision', 'previous_suffix_sha256', 'revision', 'boundary',
                           'suffix_sha256', 'active_command', 'terminal_primitive', 'home_ne_amsl')
+        if deferred:
+            j_ok = (
+                forecast['basis'] == 'ASSUMED_SIM'
+                and list(forecast['forecast_j']) == base['recovery']['r'][1:]
+                and len(offer['j']) == 5 and offer['j'][-1] == 15
+                and offer['j'][1] <= forecast['forecast_j'][1]
+                and offer['j'][3] <= forecast['forecast_j'][3]
+            )
+            suffix_ok = isinstance(installed['previous_suffix_sha256'], str) and bool(installed['previous_suffix_sha256'])
+            order_ok = (
+                forecast['receive_monotonic_ns'] <= request_marker['receive_monotonic_ns']
+                < offer['receive_monotonic_ns'] <= cas['receive_monotonic_ns']
+                <= replaced['receive_monotonic_ns'] < readback['receive_monotonic_ns']
+            )
+        else:
+            j_ok = list(offer['j']) == base['recovery']['r'][1:]
+            suffix_ok = installed['previous_suffix_sha256'] == key[4]
+            order_ok = (
+                offer['receive_monotonic_ns'] <= request_marker['receive_monotonic_ns']
+                < cas['receive_monotonic_ns'] <= replaced['receive_monotonic_ns']
+                < readback['receive_monotonic_ns']
+            )
         if not (offer['basis'] == cas['basis'] == readback['basis'] == 'ASSUMED_SIM'
                 and offer['plan_sha256'] == replaced['plan_sha256'] == plan_sha
                 and str(offer['frame_id']) == str(match['frame_id'])
-                and list(offer['j']) == base['recovery']['r'][1:]
+                and j_ok
                 and all(cas[field] == installed[field] for field in install_fields)
                 and installed['previous_revision'] == replaced['previous_revision'] == key[3]
-                and installed['previous_suffix_sha256'] == key[4]
+                and suffix_ok
                 and installed['revision'] == replaced['revision'] == readback['revision'] == key[3] + 1
                 and installed['boundary'] == replaced['step_index']
                 and installed['suffix_sha256'] == readback['suffix_sha256'] == suffix
                 and readback['active_command'] == installed['active_command']
                 and readback['terminal_home_ne_amsl'] == installed['home_ne_amsl']
                 and cas['status'] == 'installed_slot_awaiting_readback'
-                and offer['receive_monotonic_ns'] <= request_marker['receive_monotonic_ns']
-                < cas['receive_monotonic_ns'] <= replaced['receive_monotonic_ns']
-                < readback['receive_monotonic_ns']):
+                and order_ok):
             raise ValueError(stage)
         return {'confirmed_install': True, 'basis': 'ASSUMED_SIM', 'ticket': key,
                 'candidate': expected, 'plan_sha256': plan_sha, 'wire_plan_sha256': wire_sha,

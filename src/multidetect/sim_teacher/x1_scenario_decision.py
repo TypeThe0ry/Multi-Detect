@@ -326,7 +326,9 @@ class DecisionTick:
         self.pending_deferred = False
         self.deferred_base = None
         self.deferred_boundary = None
+        self._deferred_source_audit = None
         self.retask_deferred = deferred
+        self.retask_deferred_gpu = bool(retask_deferred_gpu)
         self.decision_device = decision_device
         self.installed_visible_retask = None
         if self._policy_configured:
@@ -470,13 +472,16 @@ class DecisionTick:
             elif cadence and ((changed and not safe_boundary) or not cadence_active):
                 self._finish(request, now, Admission("rejected", f"cadence_{changed or 'flight_state'}_changed"))
             elif (self.cadence_s > 0 or retask) and changed and not safe_boundary and not deferred_wait:
-                self._finish(request, now, Admission("rejected", f"event_{changed}_changed"))
+                self._finish(request, now, Admission("rejected", f"event_{changed}_changed"),
+                             source_frame=replace(frame, event_id=request["event_id"]) if self.pending_deferred else None)
             elif self.pending_deferred and event_id != previous["event"]:
                 # A newer event owns the single worker; the held deferred ticket never starves it.
                 self._mark("deferred_preempted", request_id=request["request_id"], by_event=event_id)
-                self._finish(request, now, Admission("rejected", "deferred_preempted"))
+                self._finish(request, now, Admission("rejected", "deferred_preempted"),
+                             source_frame=replace(frame, event_id=request["event_id"]))
             elif now > request["deadline_ms"]:
-                self._finish(request, now, Admission("rejected", "decision_timeout"))
+                self._finish(request, now, Admission("rejected", "decision_timeout"),
+                             source_frame=replace(frame, event_id=request["event_id"]) if self.pending_deferred else None)
             elif self.future.done():
                 if retask and step_boundary is False and (cadence_active if cadence else event_current):
                     return
@@ -626,32 +631,38 @@ class DecisionTick:
             if self.audit is None:
                 return
             if self.executor.visible_wire_enabled:
-                energy = {}
+                request_sha = canonical_sha256({k: v for k, v in request.items() if k != 'perception'})
+                if self.pending_deferred:
+                    # Deferred tickets are decided at the boundary frame, not the leg-start ticket-open frame.
+                    # Defer wire_v2_source evaluation until apply/finalization so live boundary eligibility
+                    # (and any genuine boundary veto) is audited against the actual decision frame.
+                    self._deferred_source_audit = (request['request_id'], request_sha, evidence_gaps)
+                else:
+                    energy = {}
 
-                def source_proof(decision, source):
-                    if decision.action == 'retask':
-                        # This only checks source-frame envelope eligibility. Live
-                        # admission still requires both actual tools and a fresh CAS proof.
-                        candidate = self.pending_retask
-                        if (candidate is None or self._policy_identity["policy_id"] != RETASK_EVENT_PROFILE_ID
-                                or not candidate.matches_plan(decision.plan)):
-                            raise X1PlanError('source_retask_unverified', 'no exact scoped offer')
-                        proof = visible_retask(source, request, candidate.reading,
-                                               offered=candidate, decision=decision, source_only=True)
-                        if proof is None:
-                            raise X1PlanError('source_retask_unverified', 'no bound source motion proof')
+                    def source_proof(decision, source):
+                        if decision.action == 'retask':
+                            # This only checks source-frame envelope eligibility. Live
+                            # admission still requires both actual tools and a fresh CAS proof.
+                            candidate = self.pending_retask
+                            if (candidate is None or self._policy_identity["policy_id"] != RETASK_EVENT_PROFILE_ID
+                                    or not candidate.matches_plan(decision.plan)):
+                                raise X1PlanError('source_retask_unverified', 'no exact scoped offer')
+                            proof = visible_retask(source, request, candidate.reading,
+                                                   offered=candidate, decision=decision, source_only=True)
+                            if proof is None:
+                                raise X1PlanError('source_retask_unverified', 'no bound source motion proof')
+                            return proof
+                        proof = self.build_proof(decision, source) if self.build_proof else None
+                        if self.executor.fl17_cpu_decision and decision.action == "return" and proof is not None:
+                            energy.update(available_energy_wh=proof.available_energy_wh,
+                                          required_energy_wh=proof.required_energy_wh)
                         return proof
-                    proof = self.build_proof(decision, source) if self.build_proof else None
-                    if self.executor.fl17_cpu_decision and decision.action == "return" and proof is not None:
-                        energy.update(available_energy_wh=proof.available_energy_wh,
-                                      required_energy_wh=proof.required_energy_wh)
-                    return proof
 
-                audit = self.executor.preview_visible_admission(request, build_proof=source_proof)
-                _emit_audit(self.audit, kind='wire_v2_source', request_id=request['request_id'],
-                            request_sha256=canonical_sha256({k: v for k, v in request.items() if k != 'perception'}),
-                            evidence_gaps=evidence_gaps, **audit,
-                            **({"executor_energy": energy} if energy else {}))
+                    audit = self.executor.preview_visible_admission(request, build_proof=source_proof)
+                    _emit_audit(self.audit, kind='wire_v2_source', request_id=request['request_id'],
+                                request_sha256=request_sha, evidence_gaps=evidence_gaps, **audit,
+                                **({"executor_energy": energy} if energy else {}))
             _emit_audit(self.audit, kind="request_opened", request_id=request["request_id"], request=request)
         if event_due:
             self.last_requested = event_id
@@ -805,6 +816,24 @@ class DecisionTick:
         self.executor.bind_visible_request(rendered.user_content, replace(frame, event_id=request['event_id']))
         return dict(rendered.request)
 
+    def _emit_deferred_source_audit(self, request, eval_frame, eval_now_ms, *, source_proof=None):
+        pending = self._deferred_source_audit
+        self._deferred_source_audit = None
+        if pending is None or self.audit is None or not self.executor.visible_wire_enabled:
+            return
+        request_id, request_sha, evidence_gaps = pending
+        ticket = getattr(self.executor, "_ticket", None)
+        if ticket is None or ticket.request_id != request_id:
+            return
+        audit = self.executor.preview_visible_admission(
+            request,
+            build_proof=source_proof,
+            frame=eval_frame,
+            now_ms=eval_now_ms if eval_frame is not None else None,
+        )
+        _emit_audit(self.audit, kind='wire_v2_source', request_id=request_id,
+                    request_sha256=request_sha, evidence_gaps=evidence_gaps, **audit)
+
     def _apply_reply(self, request, offered, frame, now, *, finding, visible_retask=None):
         proof = None
         proved = None
@@ -812,6 +841,21 @@ class DecisionTick:
         visible_turn = None
         scoped = self.pending_retask
         proof_request = request
+        was_deferred = self.pending_deferred
+        deferred_candidate = None
+        deferred_candidate_ready = False
+        deferred_candidate_finding_ne = None
+
+        def resolve_deferred_candidate(current_frame):
+            nonlocal deferred_candidate, deferred_candidate_ready, deferred_candidate_finding_ne
+            if deferred_candidate_ready and current_frame.retask_finding_ne == deferred_candidate_finding_ne:
+                return deferred_candidate
+            candidate = (visible_retask(current_frame, self.deferred_base, finding)
+                         if visible_retask is not None and finding is not None else None)
+            deferred_candidate = candidate
+            deferred_candidate_ready = True
+            deferred_candidate_finding_ne = current_frame.retask_finding_ne
+            return candidate
 
         def record_proof(decision, current_frame):
             nonlocal proof, proved, scoped, proof_request
@@ -825,8 +869,7 @@ class DecisionTick:
                     from .x1_visible_retask import candidate_within_forecast
 
                     proof_request = self.deferred_base
-                    candidate = (visible_retask(current_frame, proof_request, finding)
-                                 if visible_retask is not None and finding is not None else None)
+                    candidate = resolve_deferred_candidate(current_frame)
                     if not candidate_within_forecast(candidate, scoped):
                         from .x1_visible_retask import candidate_vs_forecast
 
@@ -869,18 +912,51 @@ class DecisionTick:
         except ToolProtocolError as exc:
             reason = str(exc)
             receipt_reason = "decision_timeout" if reason == "window_timeout" else "tool_protocol_error"
-            self._finish(request, now, Admission("rejected", receipt_reason))
+            self._finish(request, now, Admission("rejected", receipt_reason),
+                         source_frame=frame if was_deferred else None)
             self._mark("error", request_id=request["request_id"], trigger=request.get("trigger", "event"),
                        error=type(exc).__name__, reason=reason)
             return
         except TimeoutError:
-            self._finish(request, now, Admission("rejected", "decision_timeout"))
+            self._finish(request, now, Admission("rejected", "decision_timeout"),
+                         source_frame=frame if was_deferred else None)
             return
         except Exception as exc:
-            self._finish(request, now, Admission("rejected", "backend_error"), error=type(exc).__name__)
+            self._finish(request, now, Admission("rejected", "backend_error"),
+                         source_frame=frame if was_deferred else None, error=type(exc).__name__)
             return
         if isinstance(wire, str) and len(wire.encode("utf-8", errors="surrogatepass")) > MAX_DECISION_BYTES:
             wire = ""
+        holds = {ref: site for ref, site in frame.hold_sites.items() if offered.get(ref) == site}
+        if was_deferred and self._deferred_source_audit is not None:
+            source_eval_frame = replace(frame, hold_sites=holds)
+
+            def deferred_source_proof(decision, current_frame):
+                if decision.action == 'retask':
+                    forecast = self.pending_retask
+                    if (forecast is None or not self._policy_configured
+                            or self._policy_identity["policy_id"] != RETASK_EVENT_PROFILE_ID
+                            or not forecast.matches_plan(decision.plan)):
+                        raise X1PlanError('source_retask_unverified', 'no exact scoped offer')
+                    from .x1_visible_retask import candidate_within_forecast
+
+                    candidate = resolve_deferred_candidate(current_frame)
+                    if not candidate_within_forecast(candidate, forecast):
+                        raise X1PlanError(
+                            'retask_candidate_stale', 'boundary candidate is not within the deferred forecast')
+                    if not candidate.resources_reachable():
+                        raise X1PlanError('retask_candidate_resources_unproven', 'physical resources not proven')
+                    if visible_retask is None:
+                        raise X1PlanError('retask_candidate_stale', 'no fresh scoped runtime evidence')
+                    source_proof = visible_retask(
+                        current_frame, self.deferred_base, candidate.reading,
+                        offered=candidate, decision=decision, source_only=True)
+                    if source_proof is None:
+                        raise X1PlanError('source_retask_unverified', 'no bound source motion proof')
+                    return source_proof
+                return self.build_proof(decision, current_frame) if self.build_proof else None
+
+            self._emit_deferred_source_audit(request, source_eval_frame, now, source_proof=deferred_source_proof)
         if _is_retask(wire) and frame.retask_finding_ne is not None and (
             finding is None or (self.tool_runner is not None and not any(
                 row["tool"] == "target_status" and (
@@ -890,7 +966,6 @@ class DecisionTick:
             ))
         ):
             frame = replace(frame, retask_finding_ne=None, retask_finding_error_m=None)
-        holds = {ref: site for ref, site in frame.hold_sites.items() if offered.get(ref) == site}
         proof_builder = record_proof if self.build_proof or self.scoped_retask_task is not None else None
         native_history = (self.native.history if self.executor.visible_wire_enabled and self.native is not None
                           else ())
@@ -931,6 +1006,19 @@ class DecisionTick:
                 from .x1_visible_retask import PRODUCER_ID
 
                 self.installed_visible_retask = scoped
+                if was_deferred:
+                    self.record({"message_type": "scenario_visible_pr2d", "producer_id": PRODUCER_ID,
+                                 "basis": "ASSUMED_SIM", "scope": "SITL-only",
+                                 "confidence": "A (fault finding)+T+D",
+                                 "request_key": (*scoped.key[:4], scoped.previous_suffix_sha256),
+                                 "receive_monotonic_ns": time.monotonic_ns(),
+                                 "frame_id": scoped.frame_stamp.frame_id,
+                                 "observation_source": "fault",
+                                 "observation": {k: v for k, v in asdict(scoped.reading).items()
+                                                 if k != "first_seen_ms" or v is not None},
+                                 "plan_sha256": scoped.plan_sha256,
+                                 "install_cas": scoped.install_template(),
+                                 "j": scoped.path.j})
                 self.record({"message_type": "scenario_visible_pr2d_cas", "basis": "ASSUMED_SIM",
                              "producer_id": PRODUCER_ID, "request_key": scoped.key,
                              "status": "installed_slot_awaiting_readback",
@@ -945,7 +1033,9 @@ class DecisionTick:
                          "step_index": frame.active_motion_index, "plan_sha256": self.plan_digest,
                          "receive_monotonic_ns": time.monotonic_ns()})
 
-    def _finish(self, request, now, admission, *, policy_audit=None, **trace):
+    def _finish(self, request, now, admission, *, policy_audit=None, source_frame=None, **trace):
+        if self._deferred_source_audit is not None:
+            self._emit_deferred_source_audit(request, source_frame, now)
         if self.tool_cancel is not None:
             self.tool_cancel.set()
             self.tool_cancel = None
@@ -955,6 +1045,7 @@ class DecisionTick:
         self.pending_deferred = False
         self.deferred_base = None
         self.deferred_boundary = None
+        self._deferred_source_audit = None
         receipt = {"request_id": request["request_id"], "event_id": request["event_id"],
                    "trigger": request.get("trigger", "event"), **asdict(admission)}
         self.recent_receipts.append(receipt)

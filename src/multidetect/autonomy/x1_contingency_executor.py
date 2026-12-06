@@ -716,16 +716,20 @@ class X1ContingencyExecutor:
             return 'visible_v2_live_binding_changed'
         return None
 
-    def preview_visible_admission(self, request, *, build_proof=None):
-        """Audit the bound source frame without consuming the ticket or claiming its writer."""
+    def preview_visible_admission(self, request, *, build_proof=None, frame=None, now_ms=None):
+        """Audit the bound source frame (or deferred decision frame) without consuming the ticket or claiming its writer."""
         from .x1_visible_evidence import select_v2, visible_selection_audit
 
         ticket = self._ticket
         if not self.visible_wire_enabled or ticket is None or ticket.source_frame is None:
             raise ValueError('visible preview requires a bound v2 ticket')
+        if frame is not None and not ticket.deferred:
+            raise ValueError('explicit preview frame is only supported for deferred tickets')
+        eval_frame = ticket.source_frame if frame is None else frame
+        eval_now_ms = eval_frame.t_ms if now_ms is None else now_ms
         selection = select_v2(request)
         result = visible_selection_audit(selection)
-        result.update(frame_id=ticket.source_frame.frame_id, effective=None, reason='oracle_abstained')
+        result.update(frame_id=eval_frame.frame_id, effective=None, reason='oracle_abstained')
         if selection.key is None:
             return result
         action, _ = selection.key
@@ -734,7 +738,7 @@ class X1ContingencyExecutor:
                                event_id=ticket.event_id, mission_id=request['state']['mission_id'],
                                revision=ticket.revision, action=action, params=params))
         shadow = copy(self)
-        admission = shadow._apply(wire, ticket.source_frame, now_ms=ticket.source_frame.t_ms,
+        admission = shadow._apply(wire, eval_frame, now_ms=eval_now_ms,
                                   build_proof=build_proof, visible_turn=request, preview=True)
         result.update(effective=list(selection.key) if admission.status == 'eligible' else None,
                       reason=admission.reason)

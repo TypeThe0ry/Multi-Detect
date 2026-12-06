@@ -996,7 +996,12 @@ class CollectorScenario:
             if deferred and step_boundary and vtol.get("vtol_state") == 4 and position is not None:
                 # From where the rest of the route to the retask boundary is short enough for one ticket
                 # window, the finding is looked at, not only at the boundary.
-                detection_ready |= remaining_route_m(scoped_corridor.legs, index, position[:2]) <= DEFERRED_OPEN_WITHIN_M
+                # GPU-deferred decisions finish in ~1-2 s rather than ~30-50 s, so open only at the
+                # start of the final FW leg instead of two legs early (CPU deferred remains unchanged).
+                within_open = remaining_route_m(scoped_corridor.legs, index, position[:2]) <= DEFERRED_OPEN_WITHIN_M
+                if getattr(self.decision, "retask_deferred_gpu", False):
+                    within_open = within_open and index == len(scoped_corridor.legs)
+                detection_ready |= within_open
         pose, sampled = None, None
         if deferred and detection_ready:
             row = self._fresh_sample("GLOBAL_POSITION_INT", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
