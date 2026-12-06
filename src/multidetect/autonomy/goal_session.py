@@ -66,6 +66,7 @@ class GoalConfig:
     max_waits: int = 5
     max_degrades: int = 3
     max_decisions: int = 200
+    max_idle: int = 3  # consecutive continues on a finished plan with the goal unmet
     degrade_scopes: tuple[str, ...] = ("shrink_radius", "shorter_dwell", "skip_leg")
 
 
@@ -80,6 +81,7 @@ class GoalSession:
     waits: int = 0
     degrades: int = 0
     decisions: int = 0
+    idle: int = 0
     log: list[dict] = field(default_factory=list)
 
     def _note(self, move: GoalMove, reason: str, forced: bool) -> GoalDecision:
@@ -147,6 +149,12 @@ class GoalSession:
             self.phase = GoalPhase.RETURNING
         else:
             self.phase = GoalPhase.ACTIVE
+        if move is GoalMove.CONTINUE and obs.plan_finished:
+            self.idle += 1
+            if self.idle > self.config.max_idle:
+                override = "idle budget exhausted"
+        elif move is not GoalMove.CONTINUE:
+            self.idle = 0
         if override is not None:
             self.phase = GoalPhase.RETURNING
             return self._note(GoalMove.RETURN, override, True)

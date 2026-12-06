@@ -12,7 +12,7 @@ def test_exact_text_with_unknown_margins():
         "goal:", "plan_finished=true", "goal_satisfied=false", "blocker=weather",
         "blocker_detail=wind 9 m/s", "energy_margin_wh=null", "time_margin_s=null",
         "battery_pct=62", "margin_source=goal_conservative_estimate", "waits_used=1/5",
-        "degrades_used=0/3", "max_wait_s=120",
+        "degrades_used=0/3", "idle_rounds=0/3", "max_wait_s=120",
         "degrade_scopes=shrink_radius,shorter_dwell,skip_leg",
         "actions=continue,wait,degrade,return",
     ])

@@ -75,10 +75,16 @@ def test_invalid_params_return_home():
 
 def test_running_plan_ticks_do_not_spend_decision_budget():
     from multidetect.autonomy.goal_session import (
-        GoalConfig, GoalDecision, GoalMove, GoalObservation, GoalSession,
+        GoalConfig,
+        GoalDecision,
+        GoalMove,
+        GoalObservation,
+        GoalSession,
     )
 
-    s = GoalSession(lambda o, x: GoalDecision(GoalMove.WAIT, "w", {"wait_s": 1}), GoalConfig(max_decisions=3))
+    s = GoalSession(
+        lambda o, x: GoalDecision(GoalMove.WAIT, "w", {"wait_s": 1}), GoalConfig(max_decisions=3)
+    )
     for _ in range(1000):
         assert s.step(GoalObservation()).move is GoalMove.CONTINUE
     assert s.decisions == 0 and len(s.log) == 1
@@ -87,7 +93,12 @@ def test_running_plan_ticks_do_not_spend_decision_budget():
 
 def test_returning_ticks_log_once_then_landed():
     from multidetect.autonomy.goal_session import (
-        Blocker, GoalDecision, GoalMove, GoalObservation, GoalPhase, GoalSession,
+        Blocker,
+        GoalDecision,
+        GoalMove,
+        GoalObservation,
+        GoalPhase,
+        GoalSession,
     )
 
     s = GoalSession(lambda o, x: GoalDecision(GoalMove.RETURN, "r"))
@@ -97,3 +108,11 @@ def test_returning_ticks_log_once_then_landed():
     s.step(GoalObservation(landed_home=True))
     assert s.phase is GoalPhase.COMPLETE
     assert [r["reason"] for r in s.log] == ["energy/time margin exhausted", "returning", "landed"]
+
+
+def test_idle_continue_on_finished_plan_is_bounded():
+    s = GoalSession(lambda o, s: GoalDecision(GoalMove.CONTINUE, "t"), GoalConfig(max_idle=2))
+    b = GoalObservation(plan_finished=True)
+    assert s.step(b).move is GoalMove.CONTINUE
+    assert s.step(b).move is GoalMove.CONTINUE
+    assert s.step(b).move is GoalMove.RETURN and s.phase is GoalPhase.RETURNING
