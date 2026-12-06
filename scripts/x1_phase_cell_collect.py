@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 from dataclasses import replace
+import fcntl
 from hashlib import file_digest
 import json
 from math import hypot
@@ -156,13 +157,13 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
                    terrain=site.terrain)
     with long_range._preview_slot(args.slot):
         collector_plan = long_range.collection_plan(scenario_path, output / 'flight', args.slot, mission)
-    collector_plan = replace(collector_plan, image=scope['image_id'], gpu_render=False, steps_per_episode=0,
+    collector_plan = replace(collector_plan, image=scope['image_id'], steps_per_episode=0,
                              capture_depth=False, keep_px4_ulog=True, video_hz=0.0, compress_mavlink=False,
                              container_prefix=f'md-rw-long-slot-{args.slot}-phase-cell',
                              px4_profile=pins['px4_profile'], extra_sim_params=tuple((k, str(v)) for k, v in prearm.items()))
-    if (collector_plan.attach_container is not None or collector_plan.gpu_render
+    if (collector_plan.attach_container is not None
             or resolve_px4_profile(collector_plan.px4_profile) != pins['px4_profile']):
-        raise ValueError('phase_cell_owned_cpu_sitl_required')
+        raise ValueError('phase_cell_owned_pinned_sitl_required')
     source = dict(revision=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
                   files={name: scope_api.digest((ROOT / name).read_bytes()) for name in scope_api.SOURCE_FILES})
     (output / 'inputs/source.json').write_bytes(manifest_bytes(source))
@@ -179,7 +180,7 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
 
 def _launch(args, output, scope, plan, cell, counter, site_bounds, survey_receipt):
     from scripts import collect_sim_teacher_episodes as collector
-    from scripts.realworld import long_range_flight as long_range, x1_resume
+    from scripts.realworld import collection_guard, long_range_flight as long_range, x1_gpu, x1_resume
     from scripts.realworld.x1_lock import LOCK, demo_flight_lock
     from scripts.sitl_lock import SITL_LOCK_HELD_ENV, SitlLock, sitl_lock_context
 
@@ -196,10 +197,21 @@ def _launch(args, output, scope, plan, cell, counter, site_bounds, survey_receip
         cfg, mission, policy, scenario = _prepare_live(args, output, scope, plan, cell, counter,
                                                         site_bounds, survey_receipt)
         stack.enter_context(demo_flight_lock(LOCK))
-        x1_resume.flight_gate((args.slot,))
         if x1_resume.image_check(scope['image_id']) != scope['image_id']:
             raise ValueError('phase_cell_runtime_image_mismatch')
-        stack.enter_context(sitl_lock_context(SitlLock(label=SCENARIO, slots=8, slot=args.slot, retry_s=0), wait=False))
+        x1_resume.flight_gate((args.slot,))
+        stack.enter_context(sitl_lock_context(
+            SitlLock(label=args.scenario_id, slots=8, slot=args.slot, retry_s=20.0), wait=False))
+        selection = x1_gpu.select(output / 'GPU-PREFLIGHT.json', skip_leased=True)
+        gpu, uuid = selection['gpu_index'], selection['gpu_uuid']
+        lock_root = Path(os.environ.get('RTF_MATRIX_GPU_LOCK_ROOT') or x1_gpu.GPU_LOCK_ROOT)
+        lock_root.mkdir(parents=True, exist_ok=True)
+        lease = stack.enter_context((lock_root / f'{uuid}.lock').open('ab'))
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        admission = collection_guard.x1_start(output, gpu, collection_guard.environment_settings(), uuid)
+        (output / 'GPU-ADMISSION.json').write_bytes(manifest_bytes(admission))
+        cfg = replace(cfg, requested_image=scope['image_id'], gpu_render=True,
+                      gpu_device=str(gpu), gpu_devices=(str(gpu),))
         with long_range.collector_overrides(collector, mission):
             episode = collector.run_episode(cfg, Path(cfg.truth), 0, land_after_route=True,
                                             policy_override=policy, x1_scenario=scenario)
@@ -248,6 +260,9 @@ def finalize(output, scope, cell, landing, failure, *, requested_cell_id=None):
                   mavlink=artifact(episodes[0], output) if len(episodes) == 1 else None,
                   raw_logs=raw, ulogs=[artifact(path, output) for path in ulogs],
                   inputs={p.name: artifact(p, output) for p in sorted((output / 'inputs').iterdir())},
+                  gpu_evidence={name: artifact(output / name, output)
+                                for name in ('GPU-PREFLIGHT.json', 'GPU-STATUS.json', 'GPU-ADMISSION.json')
+                                if (output / name).is_file()},
                   decisions=artifact(output / 'decisions.json', output))
     result_path = output / 'flight/result.json'
     result_path.write_bytes(manifest_bytes(result))
