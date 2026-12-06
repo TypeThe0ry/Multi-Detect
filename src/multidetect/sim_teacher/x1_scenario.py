@@ -46,6 +46,8 @@ MECHANISM = {
 
 
 HOME_RECORD_HEARTBEAT_MAX_AGE_MS = 1500
+# --goal-mode only: how long the X1 executor may take to send its own native return before the goal backstop does.
+GOAL_RETURN_GRACE_S = 8.0
 
 
 def heartbeat_max_age_ms(motion, scoped_retask, step_boundary=False):
@@ -1358,7 +1360,42 @@ class CollectorScenario:
                                "receive_monotonic_ns": time.monotonic_ns()}))
         session = GoalSession(decider or (lambda obs, sess: GoalDecision(GoalMove.RETURN, "plan finished")))
         self.goal = {"host": GoalHost(port, session, classify=port.classify), "port": port,
-                     "session": session, "started": started, "summary_written": False}
+                     "session": session, "started": started, "summary_written": False,
+                     "fallback": None}
+
+    def _goal_native_return(self, goal, now):
+        """Backstop: GoalSession chose RETURN but the X1 executor dispatched no return.
+
+        Uses the executor's own verified path (route claim, then NativeHandoffPort.rtl()).
+        Fires once, only after the grace period and only if no native return/land-now
+        has been sent; the executor's admission verdict is logged with the request.
+        """
+        if goal["fallback"] is not None:
+            return
+        native = self.native
+        if native is not None and any(row["action"] in ("return", "land-now") for row in native.history):
+            return
+        if now - goal["return_t"] < GOAL_RETURN_GRACE_S:
+            return
+        admitted = getattr(self.decision, "last_admission", None)
+        verdict = None
+        if admitted is not None:
+            admission = admitted[0]
+            verdict = {"status": getattr(admission, "status", None), "action": getattr(admission, "action", None),
+                       "reason": getattr(admission, "reason", None)}
+        goal["fallback"] = "unavailable" if native is None else "sent"
+        row = {"message_type": "goal_fallback_return", "grace_s": GOAL_RETURN_GRACE_S,
+               "executor_verdict": verdict, "native_available": native is not None,
+               "receive_monotonic_ns": time.monotonic_ns()}
+        if native is not None:
+            try:
+                native.claim()
+                receipt = native.rtl()
+                row["ack_ok"] = bool(getattr(receipt, "ok", False))
+            except Exception as exc:  # the route claim stands; PX4 failsafe remains the floor
+                goal["fallback"] = "failed"
+                row["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        self.record(row)
 
     def _goal_step(self, frame):
         goal = self.goal
@@ -1369,20 +1406,28 @@ class CollectorScenario:
         native = self.native
         returning = native is not None and native.confirmed("return", "land-now")
         landed = returning and native.landed() is not None
+        # A battery drop observed from PX4 telemetry is a real low-energy event, whatever X1 decides.
+        low_event = any(self.faults[i].kind == "battery_drop" for i in self.processed_events)
         self._goal_state.update({
             "remaining_energy_wh": frame.remaining_energy_wh,
             "time_margin_s": None, "route_done": self.native_active,
             "landed": landed,
-            "blocker": Blocker.LOW_ENERGY.value if returning else "none",
-            "blocker_detail": f"native_{native.action}" if returning else "",
+            "blocker": Blocker.LOW_ENERGY.value if returning or low_event else "none",
+            "blocker_detail": f"native_{native.action}" if returning else ("battery_drop_observed" if low_event else ""),
         })
         goal["port"].refresh()
         decision = goal["host"].step(landed=landed)
+        now = time.monotonic()
+        if goal["port"].returns:
+            goal.setdefault("return_t", now)
+            if not landed:
+                self._goal_native_return(goal, now)
         if goal["port"].finished is not None:
             goal["summary_written"] = True
             session = goal["session"]
             self.record({"message_type": "goal_summary", "status": goal["port"].finished,
                          "phase": session.phase.value, "decisions": session.decisions,
+                         "fallback": goal["fallback"],
                          "elapsed_s": time.monotonic() - goal["started"], "log": list(session.log),
                          "last_move": decision.move.value, "receive_monotonic_ns": time.monotonic_ns()})
 

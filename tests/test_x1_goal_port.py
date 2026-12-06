@@ -56,6 +56,7 @@ def test_collector_scenario_goal_completes_only_after_landing():
 
     class Native:
         action = "return"
+        history = [{"action": "return"}]
         def confirmed(self, *a): return True
         def landed(self): return self.l
         l = None
@@ -72,3 +73,84 @@ def test_collector_scenario_goal_completes_only_after_landing():
     summaries = [r for r in rows if r["message_type"] == "goal_summary"]
     assert len(summaries) == 1 and summaries[0]["status"] == "goal_complete"
     assert summaries[0]["elapsed_s"] >= 0
+
+
+class _Native:
+    def __init__(self):
+        self.history, self.claims, self.rtls, self.action, self.l = [], 0, 0, None, None
+
+    def claim(self):
+        self.claims += 1
+
+    def rtl(self):
+        from types import SimpleNamespace
+        self.rtls += 1
+        self.action = "return"
+        self.history.append({"action": "return"})
+        return SimpleNamespace(ok=True)
+
+    def confirmed(self, *a):
+        return self.rtls > 0
+
+    def landed(self):
+        return self.l
+
+
+def _goal_scenario(monkeypatch, *, battery_event=True):
+    from types import SimpleNamespace
+
+    from multidetect.sim_teacher import x1_scenario as mod
+    from multidetect.sim_teacher.x1_scenario import CollectorScenario
+
+    t = [0.0]
+    monkeypatch.setattr(mod.time, "monotonic", lambda: t[0])
+    fault = SimpleNamespace(kind="battery_drop")
+    sc = CollectorScenario((fault,), clearance=None)
+    rows = []
+    sc.record = rows.append
+    sc.attach_goal()
+    sc.native = _Native()
+    sc.decision = SimpleNamespace(last_admission=(SimpleNamespace(
+        status="rejected", action="land-now", reason="visible_v2_candidate_mismatch"), None, 0, ""))
+    if battery_event:
+        sc.processed_events.add(0)
+    return sc, rows, t, SimpleNamespace(remaining_energy_wh=30.0)
+
+
+def test_goal_backstop_returns_once_after_grace_and_logs_rejection(monkeypatch):
+    sc, rows, t, frame = _goal_scenario(monkeypatch)
+    sc._goal_step(frame)  # RETURN decided, executor sent nothing, inside grace
+    assert sc.native.rtls == 0
+    t[0] = 9.0
+    sc._goal_step(frame)
+    sc._goal_step(frame)
+    assert sc.native.claims == 1 and sc.native.rtls == 1
+    fallback = [r for r in rows if r["message_type"] == "goal_fallback_return"]
+    assert len(fallback) == 1
+    assert fallback[0]["executor_verdict"]["reason"] == "visible_v2_candidate_mismatch"
+    assert not any(r["message_type"] == "goal_summary" for r in rows)  # not landed yet
+    sc.native.l = {"landed_state": 1}
+    sc._goal_step(frame)
+    summary = [r for r in rows if r["message_type"] == "goal_summary"]
+    assert len(summary) == 1 and summary[0]["status"] == "goal_complete" and summary[0]["fallback"] == "sent"
+
+
+def test_goal_backstop_silent_when_executor_already_returned(monkeypatch):
+    sc, rows, t, frame = _goal_scenario(monkeypatch)
+    sc.native.history.append({"action": "return"})
+    sc.native.action = "return"
+    t[0] = 30.0
+    sc._goal_step(frame)
+    sc._goal_step(frame)
+    assert sc.native.rtls == 0 and not any(r["message_type"] == "goal_fallback_return" for r in rows)
+
+
+def test_goal_backstop_off_without_goal_mode_or_low_energy_event(monkeypatch):
+    sc, rows, t, frame = _goal_scenario(monkeypatch, battery_event=False)
+    t[0] = 60.0
+    sc._goal_step(frame)
+    assert sc.native.rtls == 0 and not rows
+    from multidetect.sim_teacher.x1_scenario import CollectorScenario
+    plain = CollectorScenario((), clearance=None)
+    plain._goal_step(frame)  # goal is None: no-op
+    assert plain.goal is None
