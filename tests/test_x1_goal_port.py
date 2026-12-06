@@ -273,3 +273,21 @@ def test_goal_before_landing_is_a_noop_without_goal_mode_or_while_active(monkeyp
     sc._goal_step(frame)
     assert sc.goal["session"].phase.value == "active" and sc.goal_before_landing() is False
     assert sc.native.rtls == 0
+
+
+def test_goal_after_landing_writes_the_summary_for_a_plan_that_landed_by_itself(monkeypatch):
+    sc, rows, t, frame = _goal_scenario(monkeypatch, battery_event=False)
+    sc._goal_step(frame)
+    assert not any(r["message_type"] == "goal_summary" for r in rows)
+    assert sc.goal_after_landing({"status": "timeout"}) is False
+    assert sc.goal_after_landing({"status": "landed"}) is True
+    assert sc.goal_after_landing({"status": "landed"}) is False  # once
+    summary = [r for r in rows if r["message_type"] == "goal_summary"]
+    assert len(summary) == 1 and summary[0]["status"] == "goal_complete" and summary[0]["completion"] == "plan_landed"
+    assert summary[0]["log"][-1]["reason"] == "plan finished and landed"
+
+
+def test_goal_after_landing_is_a_noop_without_goal_mode():
+    from multidetect.sim_teacher.x1_scenario import CollectorScenario
+
+    assert CollectorScenario((), clearance=None).goal_after_landing({"status": "landed"}) is False

@@ -10330,6 +10330,8 @@ def run_episode(
                 recorder.meta["end_reason"] = land_result["end_reason"]
             if x1_scenario is not None:
                 x1_scenario.record_visible_retask_home(land_result)
+                if hasattr(x1_scenario, "goal_after_landing"):
+                    x1_scenario.goal_after_landing(land_result)
             land_result["flight_state"] = _flight_state_snapshot(mav_reader.state)
             landing_stamp_ns = _pose_sim_stamp_ns(mav_reader.state)
             recorder.record_mavlink({"message_type": "collector_landing_complete", **land_result,
