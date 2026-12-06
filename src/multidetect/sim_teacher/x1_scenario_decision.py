@@ -116,12 +116,19 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
         if decision_device == "cpu":
             raise ValueError("retask_deferred_gpu requires GPU decision device")
         decision_device = "gpu"
+    orin_provenance = {}
     if orin_emu is not None:
         if decision_device == "cpu" or retask_cpu_decision or retask_deferred or fl17_cpu_decision:
             raise ValueError("orin-emu requires a GPU decision backend")
         from .x1_orin_emu import DEVICE, paced_completion
 
         decision_device = DEVICE
+        orin_provenance = orin_emu.provenance()
+        if retask_deferred_gpu:
+            from .x1_scenario import deferred_open_timing
+
+            orin_provenance["open_timing"] = deferred_open_timing(
+                retask_deferred_gpu=True, decision_device=decision_device)
     retask_budget = retask_cpu_decision or retask_deferred_gpu
     deferred = retask_deferred or retask_deferred_gpu
     latencies_lock = Lock()
@@ -187,11 +194,12 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
             _emit_audit(audit, kind="turn_sent", **identity, request=request,
                         messages=body["messages"], body=body, body_json=req.data.decode("utf-8"),
                         **({"sent_monotonic_ns": time.monotonic_ns()} if fl17_cpu_decision or retask_budget else {}),
-                        **({"decision_device": decision_device} if decision_device is not None else {}))
+                        **({"decision_device": decision_device} if decision_device is not None else {}),
+                        **orin_provenance)
         started_ns = time.monotonic_ns()
         wire = None
         backend_error = None
-        pacing = {}
+        pacing = dict(orin_provenance)
         try:
             if orin_emu is None:
                 with urlopen(req, timeout=timeout_s) as response:

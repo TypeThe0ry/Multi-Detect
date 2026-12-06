@@ -1,11 +1,12 @@
-"""X1 compact model replies, expanded against the exact host-owned turn."""
+"""X1 compact replies and the opt-in goal-layer hand-off."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from .serialization import canonical_json, strict_json_loads
 from .x1_contingency_executor import DECISION_SCHEMA, MAX_DECISION_BYTES
 from .x1_contingency_state import require_token
+from .x1_goal_action import DEFAULT_GOAL_LIMITS, GoalAction, GoalActionLimits
 
 TOOL_SCHEMA = "x1.contingency.tool.v1"
 _PARAM_KEYS = {
@@ -54,8 +55,27 @@ def _menu_plan(request):
     return plan if isinstance(plan, dict) else None
 
 
-def expand_compact_turn(obj, request):
-    """Return a legacy object for a compact reply, or None for legacy input."""
+def _goal_action(action, obj, limits):
+    key = "w" if action == "wait" else "s"
+    if set(obj) != {"a", key}:
+        raise CompactTurnError("compact_goal_invalid_keys")
+    value = obj[key]
+    if action == "wait":
+        if type(value) is not int:
+            raise CompactTurnError("compact_goal_invalid_wait_type")
+        if not 1 <= value <= limits.max_wait_s:
+            raise CompactTurnError("compact_goal_wait_out_of_range")
+        return GoalAction("wait", {"wait_s": value})
+    if not isinstance(value, str):
+        raise CompactTurnError("compact_goal_invalid_scope_type")
+    if value not in limits.degrade_scopes:
+        raise CompactTurnError("compact_goal_unknown_scope")
+    return GoalAction("degrade", {"scope": value})
+
+
+def expand_compact_turn(obj, request, *, goal_mode: bool = False,
+                        goal_limits: GoalActionLimits = DEFAULT_GOAL_LIMITS) -> dict | GoalAction | None:
+    """Return a legacy object, a typed goal action, or None for legacy input."""
     if not isinstance(obj, dict) or not ({"a", "t"} & obj.keys()):
         return None
     if _ID_KEYS & obj.keys():
@@ -75,6 +95,8 @@ def expand_compact_turn(obj, request):
     action = obj["a"]
     if not isinstance(action, str):
         raise CompactTurnError("compact_invalid_type")
+    if goal_mode is True and action in {"wait", "degrade"}:
+        return _goal_action(action, obj, goal_limits)
     if action not in _PARAM_KEYS:
         raise CompactTurnError("compact_unknown_action")
     keys = _PARAM_KEYS[action]
@@ -121,8 +143,9 @@ def compact_wire(obj):
     return wire
 
 
-def decode_compact_turn(raw, request):
-    """Probe a raw reply without changing legacy parsing or rejection behavior."""
+def decode_compact_turn(raw, request, *, goal_mode: bool = False,
+                        goal_limits: GoalActionLimits = DEFAULT_GOAL_LIMITS) -> str | GoalAction | None:
+    """Probe raw wire and return legacy wire, a typed goal action, or None."""
     try:
         wire = raw.encode("utf-8") if isinstance(raw, str) else raw
         if not isinstance(wire, bytes) or len(wire) > MAX_DECISION_BYTES:
@@ -130,8 +153,24 @@ def decode_compact_turn(raw, request):
         obj = strict_json_loads(wire, name="Altair response")
     except (ValueError, RecursionError):
         return None
-    expanded = expand_compact_turn(obj, request)
-    return compact_wire(expanded) if expanded is not None else None
+    expanded = expand_compact_turn(obj, request, goal_mode=goal_mode, goal_limits=goal_limits)
+    return compact_wire(expanded) if isinstance(expanded, dict) else expanded
+
+
+def decode_compact_goal_turn(raw: str | bytes, *, goal_limits: GoalActionLimits = DEFAULT_GOAL_LIMITS,
+                             audit: Callable[[dict], None]) -> GoalAction:
+    """Decode and audit one goal-only callback reply before GoalSession.step applies it."""
+    row = {"message_type": "goal_compact_turn", "output_format": "compact",
+           "model_output": raw.decode("utf-8", errors="backslashreplace") if isinstance(raw, bytes) else raw}
+    try:
+        result = decode_compact_turn(raw, {}, goal_mode=True, goal_limits=goal_limits)
+        if not isinstance(result, GoalAction):
+            raise CompactTurnError("compact_goal_expected_action")
+    except CompactTurnError as exc:
+        audit({**row, "compact_rejection": str(exc)})
+        raise
+    audit({**row, "goal_action": {"kind": result.kind, "params": dict(result.params)}})
+    return result
 
 
 def _schema_object(properties):
@@ -139,7 +178,8 @@ def _schema_object(properties):
             "additionalProperties": False}
 
 
-def compact_json_schema(request):
+def compact_json_schema(request, *, goal_mode: bool = False,
+                        goal_limits: GoalActionLimits = DEFAULT_GOAL_LIMITS):
     """Build the compact-only constrained JSON alternative for this turn."""
     branches = []
     perception = request.get("perception")
@@ -160,6 +200,13 @@ def compact_json_schema(request):
         branches.append(_schema_object({"a": {"const": "gimbal-retarget"}, "p": angle, "y": angle}))
     if "retask" in actions and _menu_plan(request) is not None:
         branches.append(_schema_object({"a": {"const": "retask"}, "p": {"const": "menu"}}))
+    if goal_mode is True:
+        if goal_limits.max_wait_s >= 1:
+            branches.append(_schema_object({"a": {"const": "wait"}, "w": {
+                "type": "integer", "minimum": 1, "maximum": goal_limits.max_wait_s}}))
+        if goal_limits.degrade_scopes:
+            branches.append(_schema_object({"a": {"const": "degrade"}, "s": {
+                "enum": list(goal_limits.degrade_scopes)}}))
     if not branches:
         raise CompactTurnError("compact_no_offered_turn")
     return {"anyOf": branches}
