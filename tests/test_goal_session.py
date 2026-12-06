@@ -8,9 +8,13 @@ from multidetect.autonomy.goal_session import (
     GoalSession,
 )
 
+PARAMS = {GoalMove.WAIT: {"wait_s": 30}, GoalMove.DEGRADE: {"scope": "skip_leg"}}
+
 
 def sess(move=GoalMove.RETASK, **cfg):
-    return GoalSession(lambda o, s: GoalDecision(move, "t"), GoalConfig(**cfg))
+    return GoalSession(
+        lambda o, s: GoalDecision(move, "t", PARAMS.get(move, {})), GoalConfig(**cfg)
+    )
 
 
 def test_runs_until_landed_home():
@@ -55,3 +59,15 @@ def test_decision_budget():
     s.step(b)
     s.step(b)
     assert s.step(b).move is GoalMove.RETURN
+
+
+def test_time_margin_forces_return():
+    s = sess(GoalMove.RETASK)
+    assert s.step(GoalObservation(plan_finished=True, time_margin_s=0)).move is GoalMove.RETURN
+
+
+def test_invalid_params_return_home():
+    s = GoalSession(lambda o, s: GoalDecision(GoalMove.WAIT, "t", {"wait_s": 999}))
+    assert s.step(GoalObservation(plan_finished=True)).move is GoalMove.RETURN
+    s = GoalSession(lambda o, s: GoalDecision(GoalMove.DEGRADE, "t", {"scope": "x"}))
+    assert s.step(GoalObservation(plan_finished=True)).move is GoalMove.RETURN

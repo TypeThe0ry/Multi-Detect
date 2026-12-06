@@ -48,6 +48,7 @@ class GoalObservation:
     goal_satisfied: bool = False
     blocker: Blocker = Blocker.NONE
     energy_margin_wh: float | None = None  # remaining minus return demand minus reserve
+    time_margin_s: float | None = None  # hard-clock margin
     landed_home: bool = False
     detail: str = ""
 
@@ -56,6 +57,7 @@ class GoalObservation:
 class GoalDecision:
     move: GoalMove
     reason: str = ""
+    params: dict = field(default_factory=dict)  # wait: {"wait_s"}; degrade: {"scope"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +66,7 @@ class GoalConfig:
     max_waits: int = 5
     max_degrades: int = 3
     max_decisions: int = 200
+    degrade_scopes: tuple[str, ...] = ("shrink_radius", "shorter_dwell", "skip_leg")
 
 
 Decider = Callable[[GoalObservation, "GoalSession"], GoalDecision]
@@ -96,9 +99,10 @@ class GoalSession:
             return self._note(GoalMove.RETURN, reason, False)
         self.decisions += 1
         low = obs.energy_margin_wh is not None and obs.energy_margin_wh <= 0
-        if obs.blocker is Blocker.LOW_ENERGY or low:
+        late = obs.time_margin_s is not None and obs.time_margin_s <= 0
+        if obs.blocker is Blocker.LOW_ENERGY or low or late:
             self.phase = GoalPhase.RETURNING
-            return self._note(GoalMove.RETURN, "energy margin exhausted", True)
+            return self._note(GoalMove.RETURN, "energy/time margin exhausted", True)
         if self.decisions > self.config.max_decisions:
             self.phase = GoalPhase.RETURNING
             return self._note(GoalMove.RETURN, "decision budget exhausted", True)
@@ -113,25 +117,31 @@ class GoalSession:
         except Exception as exc:  # decider failure must never strand the vehicle
             self.phase = GoalPhase.RETURNING
             return self._note(GoalMove.RETURN, f"decider failed: {type(exc).__name__}", True)
-        move = choice.move
+        move, reason = choice.move, choice.reason
+        override = None
         if move is GoalMove.WAIT:
-            self.waits += 1
-            if self.waits > self.config.max_waits:
-                move, reason = GoalMove.RETURN, "wait budget exhausted"
+            wait_s = choice.params.get("wait_s")
+            if not isinstance(wait_s, (int, float)) or not 0 < wait_s <= self.config.max_wait_s:
+                override = "invalid wait_s"
+            elif self.waits >= self.config.max_waits:
+                override = "wait budget exhausted"
             else:
+                self.waits += 1
                 self.phase = GoalPhase.WAITING
-                return self._note(move, choice.reason, False)
         elif move is GoalMove.DEGRADE:
-            self.degrades += 1
-            if self.degrades > self.config.max_degrades:
-                move, reason = GoalMove.RETURN, "degrade budget exhausted"
+            if choice.params.get("scope") not in self.config.degrade_scopes:
+                override = "invalid degrade scope"
+            elif self.degrades >= self.config.max_degrades:
+                override = "degrade budget exhausted"
             else:
+                self.degrades += 1
                 self.phase = GoalPhase.ACTIVE
-                return self._note(move, choice.reason, False)
         elif move is GoalMove.RETURN:
-            reason = choice.reason
+            self.phase = GoalPhase.RETURNING
         else:
             self.phase = GoalPhase.ACTIVE
-            return self._note(move, choice.reason, False)
-        self.phase = GoalPhase.RETURNING
-        return self._note(GoalMove.RETURN, reason, move is not GoalMove.RETURN)
+        if override is not None:
+            self.phase = GoalPhase.RETURNING
+            return self._note(GoalMove.RETURN, override, True)
+        self._note(move, reason, False)
+        return GoalDecision(move, reason, dict(choice.params))
