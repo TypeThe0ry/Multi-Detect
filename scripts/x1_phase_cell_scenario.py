@@ -27,6 +27,14 @@ PRESTREAM_S = 1.0  # PX4's OFFBOARD entry requirement, also used by the collecto
 MAV_CMD_DO_SET_MODE = 176
 STAGING_DATUM_BOUND_M = 1.0  # Max horizontal translation norm and absolute vertical translation.
 STAGING_POSITION_SKEW_MS = 50  # One stream period, as in the plan tracking replay.
+# Bounded integral correction for OFFBOARD staging setpoints on the gate's own measured errors.
+# For PX4's observed first-order Z lag (~1.0 s), Ki = 0.25 s^-1 is critically damped (zeta = 1.0):
+# a 0.25 m sag enters +-0.16 m tolerance in ~2.6 s, settles to <0.02 m within 10 s with zero
+# overshoot, and holds <0.007 m steady-state tracking error under 0.05 m / 30 s drift.
+STAGING_INTEGRAL_KI_PER_S = 0.25
+STAGING_INTEGRAL_BOUND_M = 1.0  # Anti-windup clamp: max |height| and horizontal norm integral correction.
+STAGING_INTEGRAL_MAX_DT_S = 0.25  # Cap single-step dt after transient stale gaps or host pauses.
+STAGING_HORIZONTAL_INTEGRAL_SPEED_MAX_MPS = 0.5  # Gate XY integral while slewing to avoid transit windup.
 # Existing per-stream freshness bounds (unchanged): 500 ms for fast pose/battery streams,
 # 3000 ms for HOME_POSITION, and 1500 ms (CollectorScenario._fresh_sample default) for
 # HEARTBEAT / EXTENDED_SYS_STATE.
@@ -54,6 +62,22 @@ DISPATCH_MAX_ATTEMPTS = 5
 
 class PhaseAbort(RuntimeError):
     pass
+
+
+@dataclass
+class StagingIntegralState:
+    """Bounded integral correction state for OFFBOARD staging only (never after AUTO.LOITER)."""
+
+    height_z_m: float = 0.0  # NED-down correction added to position_ned_m[2] (negative commands higher altitude).
+    along_m: float = 0.0  # Along-track correction added to target along_m while speed == 0.
+    cross_m: float = 0.0  # Cross-track correction added to target cross_m while speed == 0.
+    last_monotonic_s: float | None = None
+    last_dt_s: float = 0.0
+    last_mode: tuple | None = None
+    last_speed_mps: float | None = None
+    resets: int = 0
+    last_reset_reason: str | None = None
+    clamped: bool = False
 
 
 @dataclass(frozen=True)
@@ -197,6 +221,7 @@ class PhaseCellScenario(CollectorScenario):
         self._dispatch_timings = None
         self._dispatch_supersede_ns = None
         self._dispatch_attempt = None
+        self._staging_integral = StagingIntegralState()
 
     def bind(self, docker, container, world, reader, connection, record, episode_id, *, clock):
         self.reader, self.clock, self.record = reader, clock, record
@@ -563,29 +588,215 @@ class PhaseCellScenario(CollectorScenario):
     def read_staging_frame(self):
         return self._read_staging_frame(abort_on_stale=True)
 
+    def _integral_state(self):
+        state = getattr(self, '_staging_integral', None)
+        if state is None:
+            state = StagingIntegralState()
+            self._staging_integral = state
+        return state
+
+    def _integral_snapshot(self):
+        state = self._integral_state()
+        return dict(
+            height_z_m=state.height_z_m,
+            height_m=-state.height_z_m,
+            along_m=state.along_m,
+            cross_m=state.cross_m,
+            bound_m=STAGING_INTEGRAL_BOUND_M,
+            ki_per_s=STAGING_INTEGRAL_KI_PER_S,
+            clamped=state.clamped,
+            resets=state.resets,
+            last_reset_reason=state.last_reset_reason,
+        )
+
+    def _reset_staging_integral(self, *, reason, axes='all', mode=None, previous_mode=None,
+                                command_speed_mps=None, emit=True):
+        state = self._integral_state()
+        before = dict(height_z_m=state.height_z_m, along_m=state.along_m, cross_m=state.cross_m)
+        if axes == 'all':
+            state.height_z_m = 0.0
+            state.along_m = 0.0
+            state.cross_m = 0.0
+            state.last_monotonic_s = None
+            state.last_dt_s = 0.0
+            state.clamped = False
+            if mode is not None:
+                state.last_mode = tuple(mode)
+            state.last_speed_mps = command_speed_mps
+        elif axes == 'horizontal':
+            state.along_m = 0.0
+            state.cross_m = 0.0
+            state.clamped = abs(state.height_z_m) >= STAGING_INTEGRAL_BOUND_M
+            if mode is not None:
+                state.last_mode = tuple(mode)
+            state.last_speed_mps = command_speed_mps
+        else:
+            raise ValueError(f'unknown staging integral axes: {axes}')
+        state.resets += 1
+        state.last_reset_reason = reason
+        if emit:
+            after = dict(height_z_m=state.height_z_m, along_m=state.along_m, cross_m=state.cross_m)
+            self.mark(
+                'phase_cell_stage_integral_reset',
+                reason=reason,
+                axes=axes,
+                before=before,
+                after=after,
+                target_mode=list(mode) if mode is not None else None,
+                previous_mode=list(previous_mode) if previous_mode is not None else None,
+                command_speed_mps=command_speed_mps,
+                resets=state.resets,
+            )
+        return state
+
+    def _update_staging_integral(self, frame, *, target_along_m, target_height_m, command_speed_mps):
+        state = self._integral_state()
+        now_s = time.monotonic()
+        if frame.mode != OFFBOARD:
+            return self._reset_staging_integral(
+                reason=f'mode_not_offboard:{list(frame.mode)}',
+                axes='all',
+                mode=frame.mode,
+                previous_mode=state.last_mode,
+                command_speed_mps=command_speed_mps,
+            )
+        if state.last_mode is not None and state.last_mode != frame.mode:
+            self._reset_staging_integral(
+                reason=f'mode_change:{list(state.last_mode)}->{list(frame.mode)}',
+                axes='all',
+                mode=frame.mode,
+                previous_mode=state.last_mode,
+                command_speed_mps=command_speed_mps,
+            )
+        state.last_mode = frame.mode
+
+        # Reset horizontal (along/cross) integral whenever commanded speed changes (e.g. XY position
+        # hold 0 -> XY velocity crossing). Keep height integral active across 0 -> speed because Z
+        # remains position-controlled continuously during crossing; zeroing Z integral at crossing
+        # start would inject a ~0.25 m downward step over a ~1 s crossing and breach +-0.16 m.
+        if state.last_speed_mps is not None and state.last_speed_mps != command_speed_mps:
+            self._reset_staging_integral(
+                reason=f'speed_change:{state.last_speed_mps}->{command_speed_mps}',
+                axes='horizontal',
+                mode=frame.mode,
+                command_speed_mps=command_speed_mps,
+            )
+        state.last_speed_mps = command_speed_mps
+
+        if state.last_monotonic_s is None:
+            state.last_monotonic_s = now_s
+            state.last_dt_s = 0.0
+            return state
+        raw_dt = now_s - state.last_monotonic_s
+        state.last_monotonic_s = now_s
+        if not finite(raw_dt) or raw_dt <= 0.0:
+            state.last_dt_s = 0.0
+            return state
+        dt = min(raw_dt, STAGING_INTEGRAL_MAX_DT_S)
+        state.last_dt_s = dt
+
+        # Height integral: frame.height_m = height_offset_m - local_z.
+        # height_err = frame.height_m - target_height_m (negative when sagging below target).
+        # Adding height_err * Ki * dt to NED z_cmd makes z_cmd more negative (commands higher).
+        height_err = frame.height_m - target_height_m
+        height_clamped = False
+        if finite(height_err):
+            next_z = state.height_z_m + height_err * STAGING_INTEGRAL_KI_PER_S * dt
+            if abs(next_z) >= STAGING_INTEGRAL_BOUND_M:
+                next_z = max(-STAGING_INTEGRAL_BOUND_M, min(STAGING_INTEGRAL_BOUND_M, next_z))
+                height_clamped = True
+            state.height_z_m = next_z
+
+        # Horizontal (along/cross-track) integral: only active while holding XY position (speed == 0)
+        # and near the horizontal target at low speed so long-range transits never wind up into the fence.
+        horiz_clamped = False
+        if command_speed_mps == 0:
+            along_err = frame.along_m - target_along_m
+            cross_err = frame.cross_m
+            band = max(1.5 * self.stage['radius_tolerance_m'], STAGING_INTEGRAL_BOUND_M)
+            if (finite(along_err) and finite(cross_err)
+                    and abs(along_err) <= band
+                    and abs(frame.along_velocity_mps) <= STAGING_HORIZONTAL_INTEGRAL_SPEED_MAX_MPS):
+                next_along = state.along_m - along_err * STAGING_INTEGRAL_KI_PER_S * dt
+                next_cross = state.cross_m - cross_err * STAGING_INTEGRAL_KI_PER_S * dt
+                norm = hypot(next_along, next_cross)
+                if norm >= STAGING_INTEGRAL_BOUND_M:
+                    scale = STAGING_INTEGRAL_BOUND_M / norm
+                    next_along *= scale
+                    next_cross *= scale
+                    horiz_clamped = True
+                state.along_m = next_along
+                state.cross_m = next_cross
+        else:
+            state.along_m = 0.0
+            state.cross_m = 0.0
+
+        state.clamped = height_clamped or horiz_clamped
+        return state
+
     def send_setpoint(self, datum, along, speed, *, stream_ages_ms=None, stale_hold=False):
         # Always use PX4's local NED controller. For crossing, XY velocity and Z position are active.
         a, b = self.direction
         ignore_velocity = 8 | 16 | 32
         ignore_xy_position_and_vz = 1 | 2 | 32
         mask = (ignore_xy_position_and_vz if speed else ignore_velocity) | (64 | 128 | 256 | 2048)
-        position = (a * along - datum['north_offset_m'], b * along - datum['east_offset_m'],
-                    datum['height_offset_m'] - self.plan['target']['height_m'])
+        integral = self._integral_state()
+        if integral.last_speed_mps is not None and integral.last_speed_mps != speed:
+            self._reset_staging_integral(
+                reason=f'speed_change:{integral.last_speed_mps}->{speed}',
+                axes='horizontal',
+                mode=integral.last_mode,
+                command_speed_mps=speed,
+            )
+        if speed:
+            north_corr, east_corr = 0.0, 0.0
+        else:
+            north_corr = a * integral.along_m - b * integral.cross_m
+            east_corr = b * integral.along_m + a * integral.cross_m
+        z_corr = integral.height_z_m
+        position = (
+            a * along - datum['north_offset_m'] + north_corr,
+            b * along - datum['east_offset_m'] + east_corr,
+            datum['height_offset_m'] - self.plan['target']['height_m'] + z_corr,
+        )
         self.route.mav.set_position_target_local_ned_send(
             0, *self.target_peer, 1, mask, *position, a * speed, b * speed, 0, 0, 0, 0, atan2(b, a), 0,
         )
         ages = self._current_stream_ages_ms() if stream_ages_ms is None else stream_ages_ms
         extra = {'stale_hold': True} if stale_hold else {}
-        self.mark('phase_cell_stage_setpoint', position_ned_m=position, command_speed_mps=speed,
-                  stream_ages_ms=ages, **datum, **extra)
+        self.mark(
+            'phase_cell_stage_setpoint',
+            position_ned_m=position,
+            command_speed_mps=speed,
+            stream_ages_ms=ages,
+            integral_height_z_m=z_corr,
+            integral_height_m=-z_corr,
+            integral_along_m=0.0 if speed else integral.along_m,
+            integral_cross_m=0.0 if speed else integral.cross_m,
+            integral_correction_ned_m=(north_corr, east_corr, z_corr),
+            integral_bound_m=STAGING_INTEGRAL_BOUND_M,
+            integral_ki_per_s=STAGING_INTEGRAL_KI_PER_S,
+            integral_dt_s=0.0 if stale_hold else integral.last_dt_s,
+            integral_clamped=integral.clamped,
+            **datum,
+            **extra,
+        )
 
     def stage_mode(self, mode, previous, *, hold=None, datum=None):
+        self._reset_staging_integral(
+            reason=f'mode_change:{list(previous)}->{list(mode)}',
+            axes='all',
+            mode=mode,
+            previous_mode=previous,
+            command_speed_mps=hold[1] if hold is not None else None,
+        )
         sent = time.monotonic_ns()
         self.route.mav.command_long_send(*self.target_peer, MAV_CMD_DO_SET_MODE, 0, 1, *mode, 0, 0, 0, 0)
         ack = None
         if hold is None:
             ack = self.native.wait_ack(MAV_CMD_DO_SET_MODE, ACK_TIMEOUT_S, after_ns=sent)
         self.mark('phase_cell_stage_mode_send', requested=list(mode), before=previous, sent_ns=sent,
+                  integral_state=self._integral_snapshot(),
                   stream_ages_ms=self._current_stream_ages_ms())
         deadline = time.monotonic() + CONFIRM_TIMEOUT_S
         while time.monotonic() < deadline:
@@ -617,6 +828,7 @@ class PhaseCellScenario(CollectorScenario):
             if ack_value == 0 and hb_stamp > sent and frame.mode == mode:
                 self.mark('phase_cell_stage_mode_confirmed', mode=list(mode), ack_result=0,
                           heartbeat_ns=hb_stamp, frame=asdict(frame),
+                          integral_state=self._integral_snapshot(),
                           stream_ages_ms=self._current_stream_ages_ms(now))
                 return
             if hold is None:
@@ -635,6 +847,7 @@ class PhaseCellScenario(CollectorScenario):
         self._staging_deadline = deadline
         self._staging_stale_since = None
         self._last_stale_info = None
+        self._staging_integral = StagingIntegralState()
         while True:
             frame, datum = self._read_staging_frame(abort_on_stale=False)
             if frame is not None:
@@ -656,11 +869,20 @@ class PhaseCellScenario(CollectorScenario):
             next_frame, next_datum = self._read_staging_frame(abort_on_stale=False)
             if next_frame is None:
                 self._handle_staging_stale(phase='staging', deadline=deadline)
+                integral = self._integral_state()
+                integral.last_monotonic_s = None
+                integral.last_dt_s = 0.0
                 self.send_setpoint(datum, start, speed if self.crossing else 0, stale_hold=True)
                 time.sleep(STREAM_PERIOD_S)
                 continue
             frame, datum = next_frame, next_datum
             if frame.mode != OFFBOARD:
+                self._reset_staging_integral(
+                    reason=f'mode_lost:{list(frame.mode)}',
+                    axes='all',
+                    mode=frame.mode,
+                    previous_mode=OFFBOARD,
+                )
                 self.abort('offboard_control_lost')
             clock = self.clock()
             if clock is None or clock < origin:
@@ -693,7 +915,14 @@ class PhaseCellScenario(CollectorScenario):
                 self.stage_mode(AUTO_LOITER, frame.mode)
                 self.dispatch(origin)
                 return
-            self.send_setpoint(datum, start, speed if self.crossing else 0)
+            cmd_speed = speed if self.crossing else 0
+            self._update_staging_integral(
+                frame,
+                target_along_m=start,
+                target_height_m=target['height_m'],
+                command_speed_mps=cmd_speed,
+            )
+            self.send_setpoint(datum, start, cmd_speed)
             time.sleep(STREAM_PERIOD_S)
         self._abort_if_stale_at_deadline(phase='staging')
         self.abort('staging_deadline')

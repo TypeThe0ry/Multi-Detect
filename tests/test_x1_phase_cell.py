@@ -4,7 +4,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 import fcntl
 import json
-from math import ceil, hypot
+from math import ceil, exp, hypot
 import os
 from pathlib import Path
 import sys
@@ -209,7 +209,13 @@ def test_staging_converges_in_gate_datum(monkeypatch):
     assert driver.stage == original_stage
     writes = [row for row in rows if row['message_type'] == 'phase_cell_stage_setpoint']
     assert writes and all(abs(row['height_offset_m'] - 0.384) <= 0.0005 for row in writes)
-    assert writes[-1]['position_ned_m'] == pytest.approx((0.015, -0.09, -82.616), abs=0.0005)
+    assert writes[0]['position_ned_m'] == pytest.approx((0.015, -0.09, -82.616), abs=0.0005)
+    feedforward_last = tuple(
+        p - c for p, c in zip(writes[-1]['position_ned_m'], writes[-1]['integral_correction_ned_m'])
+    )
+    assert feedforward_last == pytest.approx((0.015, -0.09, -82.616), abs=0.0005)
+    assert writes[-1]['integral_bound_m'] == scenario_api.STAGING_INTEGRAL_BOUND_M
+    assert abs(writes[-1]['integral_height_z_m']) < 0.01
     assert len({row['local_boot_ms'] for row in writes}) > 1
     assert writes[-1]['offset_bound_m'] == 1
     loiter = next(row for row in rows if row.get('mode') == list(scenario_api.AUTO_LOITER))['frame']
@@ -1256,6 +1262,495 @@ def test_audit_accepts_collected_attempt_with_dispatch_retries_and_stage_timings
                           'wire_ms': 0.4, 'elapsed_to_decision_ms': 540.0},
     )
     rows.insert(rows.index(decision), retry_row)
+    write_rows(mavlink, rows)
+    _, result = collect.finalize(tmp_path, scope, cell, landing, None)
+    assert result['status'] == 'collected', result['reason']
+
+
+def _stage_closed_loop_model(
+    monkeypatch,
+    *,
+    tau_z=1.0,
+    tau_xy=1.0,
+    tau_v=0.4,
+    z_sag_fn=lambda t: 0.25 + (0.05 / 30.0) * t,
+    along_sag_m=0.0,
+    cross_sag_m=0.0,
+    height_offset=0.428,
+    horizontal_offset=(-0.005, 0.015),
+    target_height_m=83.0,
+    initial_height_err_m=-0.25,
+    start_along_m=1.48,
+    loiter_along_m=0.0,
+    limit_along_m=-9.16,
+    command_speed_mps=-2.0,
+    stage_deadline_s=76.0,
+    staging_not_before_ms=40_000,
+    height_tolerance_m=0.16,
+    radius_tolerance_m=0.82,
+    cross_track_m=0.48,
+    speed_tolerance_mps=1.11,
+    command_height_error=0.0,
+    stale_window_s=None,
+):
+    """Synchronous first-order-lag + drifting-sag closed-loop plant matching observed PX4 SITL staging."""
+    driver = object.__new__(PhaseCellScenario)
+    a, b = 0.8, 0.6
+    now = 0.0
+    offboard_start_s = None
+    init_n = a * start_along_m - horizontal_offset[0]
+    init_e = b * start_along_m - horizontal_offset[1]
+    init_z = height_offset - (target_height_m + initial_height_err_m)
+    pose = [init_n, init_e, init_z]
+    vel = [0.0, 0.0, 0.0]
+    sp_pos = pose[:]
+    sp_vel = [0.0, 0.0, 0.0]
+    sp_mask = (8 | 16 | 32) | (64 | 128 | 256 | 2048)
+    mode = scenario_api.AUTO_LOITER
+    rows, native_writes, sent_targets, height_trace = [], [], [], []
+
+    def sleep(period):
+        nonlocal now, offboard_start_s
+        step_dt = max(0.0, float(period))
+        now += step_dt
+        if mode == scenario_api.OFFBOARD and step_dt > 0.0:
+            if offboard_start_s is None:
+                offboard_start_s = now
+            t_off = max(0.0, now - offboard_start_s)
+            z_sag = float(z_sag_fn(t_off))
+            az = 1.0 - exp(-step_dt / tau_z)
+            # Positive z_sag makes local_z less negative -> lower altitude (sag below setpoint).
+            prev_z = pose[2]
+            pose[2] += az * ((sp_pos[2] + z_sag) - pose[2])
+            vel[2] = (pose[2] - prev_z) / step_dt
+            if sp_mask & 1:  # XY velocity control (crossing)
+                av = 1.0 - exp(-step_dt / tau_v)
+                vel[0] += av * (sp_vel[0] - vel[0])
+                vel[1] += av * (sp_vel[1] - vel[1])
+                pose[0] += vel[0] * step_dt
+                pose[1] += vel[1] * step_dt
+            else:  # XY position hold
+                axy = 1.0 - exp(-step_dt / tau_xy)
+                sag_n = a * along_sag_m - b * cross_sag_m
+                sag_e = b * along_sag_m + a * cross_sag_m
+                prev_n, prev_e = pose[0], pose[1]
+                pose[0] += axy * ((sp_pos[0] + sag_n) - pose[0])
+                pose[1] += axy * ((sp_pos[1] + sag_e) - pose[1])
+                vel[0] = (pose[0] - prev_n) / step_dt
+                vel[1] = (pose[1] - prev_e) / step_dt
+            height_trace.append((t_off, height_offset - pose[2]))
+
+    def set_mode(_system, _component, _cmd, _confirm, _base, main, sub, *_params):
+        nonlocal mode, offboard_start_s
+        mode = main, sub
+        if mode == scenario_api.OFFBOARD and offboard_start_s is None:
+            offboard_start_s = now
+        if mode == scenario_api.AUTO_LOITER:
+            pose[2] -= command_height_error
+        sleep(0.001)
+
+    def set_position(_ms, _system, _component, _frame, mask, x, y, z, vx, vy, vz, *_rest):
+        nonlocal sp_mask
+        sp_mask = mask
+        sp_pos[:] = x, y, z
+        sp_vel[:] = vx, vy, vz
+        sent_targets.append((now, mode, mask, (x, y, z), (vx, vy, vz)))
+
+    def monotonic_ns():
+        return int(round(now * 1e9))
+
+    def sample(name, *_args, **_kwargs):
+        if stale_window_s is not None and stale_window_s[0] <= now < stale_window_s[1] and name == 'HEARTBEAT':
+            return None
+        boot_ms = driver.clock()
+        n = pose[0] + horizontal_offset[0]
+        e = pose[1] + horizontal_offset[1]
+        table = dict(
+            LOCAL_POSITION_NED=dict(
+                x=pose[0], y=pose[1], z=pose[2], vx=vel[0], vy=vel[1], vz=vel[2],
+                time_boot_ms=boot_ms, receive_monotonic_ns=monotonic_ns(),
+            ),
+            GLOBAL_POSITION_INT=dict(
+                lat=n * 1e7, lon=e * 1e7,
+                alt=round((318.23 - pose[2] + height_offset) * 1000),
+                time_boot_ms=boot_ms,
+            ),
+            HOME_POSITION=dict(x=0.003, y=-0.014, z=0.024),
+            HEARTBEAT=dict(base_mode=128, custom_mode=mode[0] << 16 | mode[1] << 24),
+            EXTENDED_SYS_STATE=dict(vtol_state=3, landed_state=2),
+            BATTERY_STATUS=dict(id=0, fault_bitmask=0, battery_remaining=57),
+        )
+        return table.get(name)
+
+    monkeypatch.setattr(scenario_api, 'time', SimpleNamespace(
+        monotonic=lambda: now, monotonic_ns=monotonic_ns, sleep=sleep,
+    ))
+    driver.clock = lambda: 10_000 + int(round(now * 1000))
+    driver.reader = SimpleNamespace(
+        raise_if_failed=lambda: None,
+        latest_control_state=lambda: SimpleNamespace(
+            received_monotonic_ns={
+                name: monotonic_ns() - (2_000_000_000 if (stale_window_s and stale_window_s[0] <= now < stale_window_s[1]
+                                                          and name == 'HEARTBEAT') else 10_000_000)
+                for name, _ in scenario_api.CONTROL_STREAM_BOUNDS_MS
+            },
+        ),
+    )
+    driver._fresh_sample = sample
+    driver.check = lambda: None
+    driver.direction = (a, b)
+    driver.target_peer = (1, 1)
+    driver.record = rows.append
+    driver.route = SimpleNamespace(mav=SimpleNamespace(
+        command_long_send=set_mode,
+        set_position_target_local_ned_send=set_position,
+    ))
+    driver.connection = SimpleNamespace(mav=SimpleNamespace(command_long_send=lambda *args: native_writes.append(args)))
+    driver.route_gate = SimpleNamespace(owner='native', claim=lambda owner: setattr(driver.route_gate, 'owner', owner))
+    driver.dispatched = driver.crossing = driver.full_pack = False
+    driver.abort_reason = None
+    is_moving = command_speed_mps != 0
+    target_speed = abs(command_speed_mps)
+    target_radius = abs(loiter_along_m)
+    action = 'return' if target_radius >= 15.0 else 'land-now'
+    driver.scope = dict(fault_floor_pct=57, pad=dict(radius_m=15))
+    driver.stage = dict(
+        start_along_m=start_along_m,
+        loiter_along_m=loiter_along_m,
+        limit_along_m=limit_along_m,
+        command_speed_mps=command_speed_mps,
+        height_tolerance_m=height_tolerance_m,
+        radius_tolerance_m=radius_tolerance_m,
+        cross_track_m=cross_track_m,
+        speed_tolerance_mps=speed_tolerance_mps,
+        stage_deadline_s=stage_deadline_s,
+    )
+    driver.plan = dict(
+        target=dict(height_m=target_height_m, radius_m=target_radius, entry_speed_mps=target_speed),
+        staging=driver.stage,
+    )
+    driver.cell = dict(
+        action=action,
+        height_m=[target_height_m],
+        radius_m=[target_radius] if target_radius == 0 else [0, target_radius, target_radius + 50],
+        entry_speed_mps=[target_speed] if not is_moving else [0, target_speed, target_speed + 2],
+    )
+    driver.faults = [SimpleNamespace(at_ms=staging_not_before_ms, end_ms=int((stage_deadline_s + 50) * 1000))]
+    driver.start_fault = lambda _origin: None
+    driver.provider = SimpleNamespace(
+        _home=lambda *_: True, home=(0, 0, 318.23), generation=1,
+        parameters=SimpleNamespace(generation=1, parameter_sha256='synthetic'),
+    )
+    driver.package = SimpleNamespace(document={'x1_planning': dict(
+        max_distance_from_home_m=1250,
+        corridor={f'{axis}_{end}_m': value for axis in ('north', 'east') for end, value in (('min', -500), ('max', 500))},
+    )})
+    driver.site = SimpleNamespace(
+        terrain=SimpleNamespace(local_from_wgs84=lambda lat, lon: (lat, lon)),
+        source={'mission_compile_runtime': {'safety_policy': dict(
+            geofence_center=dict(latitude_deg=0, longitude_deg=0),
+            geofence_radius_m=500,
+            maximum_relative_altitude_m=145,
+        )}},
+    )
+
+    def at_command(_origin):
+        driver.dispatch_frame_ns = monotonic_ns()
+        driver.send_native(1, 1, 176, 0, 1, 4, 6, 0, 0, 0, 0)
+
+    driver.native = SimpleNamespace(wait_ack=lambda _command, timeout=0, **_kwargs: (sleep(timeout), {'result': 0})[1])
+    driver.dispatch = at_command
+    return driver, rows, native_writes, sent_targets, height_trace
+
+
+@pytest.mark.parametrize('tau_z', [0.5, 1.0, 1.5])
+def test_staging_integral_converges_observed_plant_lag_sag_and_drift(monkeypatch, tau_z):
+    # Observed land-h83-moving plant: first-order lag + 0.25 m sag drifting 0.05 m per 30 s.
+    driver, rows, sent, sent_targets, height_trace = _stage_closed_loop_model(
+        monkeypatch,
+        tau_z=tau_z,
+        z_sag_fn=lambda t: 0.25 + (0.05 / 30.0) * t,
+        initial_height_err_m=-0.25,
+        start_along_m=1.48,
+        loiter_along_m=0.0,
+        limit_along_m=-9.16,
+        command_speed_mps=-2.0,
+        stage_deadline_s=76.0,
+        staging_not_before_ms=40_000,
+    )
+    driver.start()
+    assert len(sent) == 1 and driver.dispatched is True
+    # Must enter +-0.16 m tolerance within 10 s, never overshoot +0.16 m, and stay inside through 40 s + crossing.
+    errs = [(t, h - 83.0) for t, h in height_trace]
+    first_in = next(t for t, e in errs if abs(e) <= 0.16)
+    assert first_in <= 10.0
+    after_in = [e for t, e in errs if t >= first_in]
+    assert all(abs(e) <= 0.16 for e in after_in)
+    assert max(e for _, e in errs) < 0.05  # No overshoot anywhere near +0.16 m tolerance.
+    # By 10 s the error has converged well below tolerance and stays tightly tracked under drift.
+    after_10 = [abs(e) for t, e in errs if t >= 10.0]
+    assert after_10 and max(after_10) < 0.05
+    loiter = next(row for row in rows if row.get('message_type') == 'phase_cell_stage_mode_confirmed'
+                  and row.get('mode') == list(scenario_api.AUTO_LOITER))['frame']
+    assert abs(loiter['height_m'] - 83.0) <= 0.16
+    assert abs(loiter['radius_m'] - 0.0) <= 0.82
+    # Correction must never be sent after AUTO.LOITER mode command.
+    loiter_send_idx = next(
+        i for i, r in enumerate(rows)
+        if r.get('message_type') == 'phase_cell_stage_mode_send' and r.get('requested') == list(scenario_api.AUTO_LOITER)
+    )
+    assert not any(r.get('message_type') == 'phase_cell_stage_setpoint' for r in rows[loiter_send_idx:])
+    assert all(mode != scenario_api.AUTO_LOITER or t <= 1.05 for t, mode, *_ in sent_targets)
+
+
+@pytest.mark.parametrize(('z_sag_m', 'drift_mps', 'along_sag_m', 'cross_sag_m'), [
+    (0.0, 0.0, 0.0, 0.0),
+    (0.25, 0.05 / 30.0, 0.0, 0.0),
+    (0.25, 0.05 / 30.0, -0.30, 0.15),
+])
+def test_staging_integral_hover_cells_converge(monkeypatch, z_sag_m, drift_mps, along_sag_m, cross_sag_m):
+    driver, rows, sent, _, height_trace = _stage_closed_loop_model(
+        monkeypatch,
+        tau_z=1.0,
+        z_sag_fn=lambda t: z_sag_m + drift_mps * t,
+        along_sag_m=along_sag_m,
+        cross_sag_m=cross_sag_m,
+        initial_height_err_m=-z_sag_m,
+        start_along_m=0.0,
+        loiter_along_m=0.0,
+        limit_along_m=0.0,
+        command_speed_mps=0.0,
+        stage_deadline_s=72.0,
+        staging_not_before_ms=15_000,
+    )
+    driver.start()
+    assert len(sent) == 1 and driver.dispatched is True
+    loiter = next(row for row in rows if row.get('message_type') == 'phase_cell_stage_mode_confirmed'
+                  and row.get('mode') == list(scenario_api.AUTO_LOITER))['frame']
+    assert abs(loiter['height_m'] - 83.0) <= 0.16
+    assert abs(loiter['along_m'] - 0.0) <= 0.82
+    assert abs(loiter['cross_m']) <= 0.48
+    if z_sag_m > 0:
+        assert max(abs(h - 83.0) for t, h in height_trace if t >= 10.0) < 0.05
+
+
+def test_staging_integral_moving_crossing_keeps_height_integral_during_xy_velocity(monkeypatch):
+    # Long 30 m crossing at +3 m/s (~10 s): sag steps from 0.25 m to 0.45 m DURING crossing.
+    driver, rows, sent, sent_targets, _ = _stage_closed_loop_model(
+        monkeypatch,
+        tau_z=1.0,
+        z_sag_fn=lambda t: 0.25 if t < 18.0 else 0.45,
+        along_sag_m=-0.20,
+        cross_sag_m=0.10,
+        initial_height_err_m=-0.25,
+        start_along_m=0.0,
+        loiter_along_m=30.0,
+        limit_along_m=60.0,
+        command_speed_mps=3.0,
+        stage_deadline_s=76.0,
+        staging_not_before_ms=15_000,
+    )
+    driver.start()
+    assert len(sent) == 1 and driver.dispatched is True
+    crossing_sp = [r for r in rows if r.get('message_type') == 'phase_cell_stage_setpoint' and r['command_speed_mps'] == 3.0]
+    assert len(crossing_sp) > 20
+    # Horizontal integral is zeroed during crossing while height integral continues tracking the sag step.
+    assert all(r['integral_along_m'] == 0.0 and r['integral_cross_m'] == 0.0 for r in crossing_sp)
+    assert all(r['integral_correction_ned_m'][:2] == (0.0, 0.0) for r in crossing_sp)
+    assert crossing_sp[0]['integral_height_z_m'] < -0.15
+    assert crossing_sp[-1]['integral_height_z_m'] < crossing_sp[0]['integral_height_z_m'] - 0.10
+    crossing_targets = [t for t in sent_targets if t[4][0] != 0.0 or t[4][1] != 0.0]
+    assert crossing_targets and all((mask & 63) == (1 | 2 | 32) for _, _, mask, _, _ in crossing_targets)
+    loiter = next(row for row in rows if row.get('message_type') == 'phase_cell_stage_mode_confirmed'
+                  and row.get('mode') == list(scenario_api.AUTO_LOITER))['frame']
+    assert abs(loiter['height_m'] - 83.0) <= 0.16
+
+
+def test_staging_integral_anti_windup_clamp_and_recovery(monkeypatch):
+    driver, rows, _ = _stage_hover_model(monkeypatch)
+    now = [0.0]
+    monkeypatch.setattr(scenario_api, 'time', SimpleNamespace(
+        monotonic=lambda: now[0], monotonic_ns=lambda: int(now[0] * 1e9), sleep=lambda s: now.__setitem__(0, now[0] + s),
+    ))
+    driver._staging_integral = scenario_api.StagingIntegralState()
+    bound = scenario_api.STAGING_INTEGRAL_BOUND_M
+
+    # Persistent large downward sag (-2.5 m) and horizontal error (-0.8 m along, +0.4 m cross) -> must clamp at 1.0 m.
+    frame_low = StageFrame(0.9, 80.5, -0.8, 0.4, 0.0, 0.0, scenario_api.OFFBOARD, True, True, True, 57)
+    for _ in range(200):  # 10 s at 20 Hz
+        state = driver._update_staging_integral(frame_low, target_along_m=0.0, target_height_m=83.0, command_speed_mps=0)
+        assert abs(state.height_z_m) <= bound + 1e-12
+        assert hypot(state.along_m, state.cross_m) <= bound + 1e-12
+        now[0] += 0.05
+    assert state.height_z_m == pytest.approx(-bound)
+    assert hypot(state.along_m, state.cross_m) == pytest.approx(bound)
+    assert state.clamped is True
+
+    # Anti-windup check: reversing error immediately unwinds on the very next cycle without lag/deadtime.
+    frame_high = StageFrame(0.5, 85.0, 0.5, -0.3, 0.0, 0.0, scenario_api.OFFBOARD, True, True, True, 57)
+    state = driver._update_staging_integral(frame_high, target_along_m=0.0, target_height_m=83.0, command_speed_mps=0)
+    assert state.height_z_m > -bound
+    assert hypot(state.along_m, state.cross_m) < bound
+
+    # Opposite saturation (+bound) also clamps cleanly.
+    for _ in range(300):
+        now[0] += 0.05
+        state = driver._update_staging_integral(frame_high, target_along_m=0.0, target_height_m=83.0, command_speed_mps=0)
+        assert abs(state.height_z_m) <= bound + 1e-12
+    assert state.height_z_m == pytest.approx(bound)
+    assert state.clamped is True
+
+
+def test_staging_integral_resets_on_mode_and_speed_changes_and_records_markers(monkeypatch):
+    driver, rows, sent, _, _ = _stage_closed_loop_model(
+        monkeypatch,
+        tau_z=1.0,
+        z_sag_fn=lambda _t: 0.25,
+        along_sag_m=-0.25,
+        cross_sag_m=0.10,
+        initial_height_err_m=-0.25,
+        start_along_m=1.48,
+        loiter_along_m=0.0,
+        limit_along_m=-9.16,
+        command_speed_mps=-2.0,
+        stage_deadline_s=76.0,
+        staging_not_before_ms=12_000,
+        stale_window_s=(6.0, 6.3),
+    )
+    driver.start()
+    assert len(sent) == 1
+
+    # 1. Every setpoint marker records integral fields and position_ned_m == feedforward + integral_correction_ned_m.
+    setpoints = [r for r in rows if r.get('message_type') == 'phase_cell_stage_setpoint']
+    assert setpoints
+    required = {
+        'integral_height_z_m', 'integral_height_m', 'integral_along_m', 'integral_cross_m',
+        'integral_correction_ned_m', 'integral_bound_m', 'integral_ki_per_s', 'integral_dt_s', 'integral_clamped',
+    }
+    a, b = driver.direction
+    for sp in setpoints:
+        assert required <= set(sp)
+        assert sp['integral_height_m'] == pytest.approx(-sp['integral_height_z_m'])
+        assert abs(sp['integral_height_z_m']) <= scenario_api.STAGING_INTEGRAL_BOUND_M + 1e-12
+        assert hypot(sp['integral_along_m'], sp['integral_cross_m']) <= scenario_api.STAGING_INTEGRAL_BOUND_M + 1e-12
+        ff_z = sp['height_offset_m'] - driver.plan['target']['height_m']
+        assert sp['position_ned_m'][2] == pytest.approx(ff_z + sp['integral_correction_ned_m'][2])
+        if sp['command_speed_mps'] == 0:
+            ff_n = a * driver.stage['start_along_m'] - sp['north_offset_m']
+            ff_e = b * driver.stage['start_along_m'] - sp['east_offset_m']
+            assert sp['position_ned_m'][0] == pytest.approx(ff_n + sp['integral_correction_ned_m'][0])
+            assert sp['position_ned_m'][1] == pytest.approx(ff_e + sp['integral_correction_ned_m'][1])
+
+    # 2. Stale hold pauses integration (integral_dt_s == 0.0) without jumping on recovery.
+    held = [sp for sp in setpoints if sp.get('stale_hold')]
+    assert held and all(sp['integral_dt_s'] == 0.0 for sp in held)
+
+    # 3. Reset markers emitted on OFFBOARD mode entry, speed change (0 -> -2), and AUTO_LOITER mode exit.
+    resets = [r for r in rows if r.get('message_type') == 'phase_cell_stage_integral_reset']
+    reasons = [r['reason'] for r in resets]
+    assert any(r['axes'] == 'all' and r['target_mode'] == list(scenario_api.OFFBOARD) for r in resets), reasons
+    speed_reset, = [r for r in resets if r['reason'] == 'speed_change:0->-2.0']
+    assert speed_reset['axes'] == 'horizontal'
+    assert speed_reset['after']['along_m'] == 0.0 and speed_reset['after']['cross_m'] == 0.0
+    assert speed_reset['before']['height_z_m'] == pytest.approx(speed_reset['after']['height_z_m'])
+    assert speed_reset['after']['height_z_m'] < -0.15
+    loiter_reset, = [r for r in resets if r['axes'] == 'all' and r['target_mode'] == list(scenario_api.AUTO_LOITER)]
+    assert loiter_reset['before']['height_z_m'] < -0.15
+    assert loiter_reset['after'] == {'height_z_m': 0.0, 'along_m': 0.0, 'cross_m': 0.0}
+
+    # 4. Mode markers record zeroed integral_state at AUTO.LOITER hand-off.
+    loiter_confirmed = next(r for r in rows if r.get('message_type') == 'phase_cell_stage_mode_confirmed'
+                            and r.get('mode') == list(scenario_api.AUTO_LOITER))
+    assert loiter_confirmed['integral_state']['height_z_m'] == 0.0
+    assert loiter_confirmed['integral_state']['along_m'] == 0.0
+    assert loiter_confirmed['integral_state']['cross_m'] == 0.0
+    assert driver._integral_state().height_z_m == 0.0
+
+
+def test_staging_integral_resets_when_offboard_mode_lost(monkeypatch):
+    driver, rows, _ = _stage_hover_model(monkeypatch)
+    now = [0.0]
+    monkeypatch.setattr(scenario_api, 'time', SimpleNamespace(
+        monotonic=lambda: now[0], monotonic_ns=lambda: int(now[0] * 1e9), sleep=lambda s: now.__setitem__(0, now[0] + s),
+    ))
+    driver._staging_integral = scenario_api.StagingIntegralState()
+    f_off = StageFrame(0.0, 82.5, 0.0, 0.0, 0.0, 0.0, scenario_api.OFFBOARD, True, True, True, 57)
+    driver._update_staging_integral(f_off, target_along_m=0.0, target_height_m=83.0, command_speed_mps=0)
+    now[0] += 0.2
+    state = driver._update_staging_integral(f_off, target_along_m=0.0, target_height_m=83.0, command_speed_mps=0)
+    assert state.height_z_m < 0.0
+    # Mode changes away from OFFBOARD -> all axes reset to 0.0.
+    now[0] += 0.05
+    f_loiter = replace(f_off, mode=scenario_api.AUTO_LOITER)
+    state = driver._update_staging_integral(f_loiter, target_along_m=0.0, target_height_m=83.0, command_speed_mps=0)
+    assert (state.height_z_m, state.along_m, state.cross_m) == (0.0, 0.0, 0.0)
+    assert rows[-1]['message_type'] == 'phase_cell_stage_integral_reset'
+    assert rows[-1]['axes'] == 'all'
+
+
+def test_staging_without_integral_reproduces_land_h83_moving_deadline_abort(monkeypatch):
+    # Control test: disabling the integral gain on the observed 0.25 m drifting-sag plant reproduces
+    # the exact staging_deadline failure seen in land-h83-moving.
+    monkeypatch.setattr(scenario_api, 'STAGING_INTEGRAL_KI_PER_S', 0.0)
+    driver, rows, sent, _, _ = _stage_closed_loop_model(
+        monkeypatch,
+        tau_z=1.0,
+        z_sag_fn=lambda t: 0.25 + (0.05 / 30.0) * t,
+        initial_height_err_m=-0.25,
+        start_along_m=1.48,
+        loiter_along_m=0.0,
+        limit_along_m=-9.16,
+        command_speed_mps=-2.0,
+        stage_deadline_s=76.0,
+        staging_not_before_ms=40_000,
+    )
+    with pytest.raises(PhaseAbort, match=r'^staging_deadline$'):
+        driver.start()
+    assert not sent and driver.dispatched is False
+    assert rows[-1]['message_type'] == 'phase_cell_abort' and rows[-1]['reason'] == 'staging_deadline'
+
+
+def test_audit_accepts_collected_attempt_with_staging_integral_markers(tmp_path):
+    scope, cell, landing = synthetic_attempt(tmp_path, full=True)
+    mavlink, = tmp_path.glob('flight/episodes/*/mavlink.jsonl')
+    rows = [json.loads(line) for line in mavlink.read_text().splitlines()]
+    loiter, = (row for row in rows if row.get('message_type') == 'phase_cell_stage_mode_confirmed')
+    loiter['integral_state'] = dict(
+        height_z_m=0.0, height_m=0.0, along_m=0.0, cross_m=0.0,
+        bound_m=scenario_api.STAGING_INTEGRAL_BOUND_M, ki_per_s=scenario_api.STAGING_INTEGRAL_KI_PER_S,
+        clamped=False, resets=2, last_reset_reason='mode_change:[6, 0]->[4, 3]',
+    )
+    sp_row = dict(
+        message_type='phase_cell_stage_setpoint',
+        position_ned_m=[0.0, 0.0, -82.82],
+        command_speed_mps=-2.0,
+        height_offset_m=0.428,
+        north_offset_m=0.0,
+        east_offset_m=0.0,
+        integral_height_z_m=-0.248,
+        integral_height_m=0.248,
+        integral_along_m=0.0,
+        integral_cross_m=0.0,
+        integral_correction_ned_m=[0.0, 0.0, -0.248],
+        integral_bound_m=scenario_api.STAGING_INTEGRAL_BOUND_M,
+        integral_ki_per_s=scenario_api.STAGING_INTEGRAL_KI_PER_S,
+        integral_dt_s=0.05,
+        integral_clamped=False,
+    )
+    reset_row = dict(
+        message_type='phase_cell_stage_integral_reset',
+        reason='mode_change:[6, 0]->[4, 3]',
+        axes='all',
+        before={'height_z_m': -0.248, 'along_m': 0.0, 'cross_m': 0.0},
+        after={'height_z_m': 0.0, 'along_m': 0.0, 'cross_m': 0.0},
+        target_mode=[4, 3],
+        previous_mode=[6, 0],
+        command_speed_mps=None,
+        resets=2,
+    )
+    idx = rows.index(loiter)
+    rows.insert(idx, reset_row)
+    rows.insert(idx, sp_row)
     write_rows(mavlink, rows)
     _, result = collect.finalize(tmp_path, scope, cell, landing, None)
     assert result['status'] == 'collected', result['reason']
