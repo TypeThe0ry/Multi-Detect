@@ -20,6 +20,7 @@ def goal_user_content(obs, session, context=None) -> str:
 
     battery_pct, source = context() if context is not None else (None, None)
     return render_goal_observation(obs, waits_used=session.waits, degrades_used=session.degrades,
+                                   idle_rounds=session.idle,
                                    battery_pct=battery_pct, estimate_source=source, config=session.config)
 
 
