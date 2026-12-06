@@ -50,7 +50,7 @@ from multidetect.sim_teacher.x1_live_clearance import (  # noqa: E402
 from multidetect.sim_teacher.x1_live_evidence_builder import build_live_evidence  # noqa: E402
 from multidetect.sim_teacher.x1_fw_native_rtl import FwRtlBounds  # noqa: E402
 from multidetect.sim_teacher.x1_scenario import (  # noqa: E402
-    SUPPORTED, CollectorScenario, load_schedule, schedule_sha256, wind_server_config,
+    SUPPORTED, CollectorScenario, deferred_open_timing, load_schedule, schedule_sha256, wind_server_config,
 )
 from multidetect.sim_teacher.x1_scenario_decision import (  # noqa: E402
     QUIET_CADENCE_FLIGHT_STATE_REASONS, DecisionTick, llama_decisions, recorded_decisions,
@@ -763,8 +763,11 @@ def bounded_battery_reading(package, snapshot):
 
 
 def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decision=False,
-                    retask_cpu_decision=False, retask_deferred=False):
+                    retask_cpu_decision=False, retask_deferred=False, retask_deferred_gpu=False,
+                    host_prefetch_audit=None):
     """Publish readbacks and labelled SIM fixtures, never collector vehicle ports."""
+    if retask_deferred_gpu and (retask_cpu_decision or retask_deferred or fl17_cpu_decision):
+        raise ValueError("retask_deferred_gpu is mutually exclusive with CPU decision flags")
     from scripts.collect_sim_teacher_episodes import _gimbal_readback
 
     current = SimpleNamespace(route=None, gimbal=None, injected_target=None)
@@ -810,16 +813,17 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decis
         from multidetect.autonomy.x1_sitl_policy import FL17_CPU_DECISION_MS
 
         tool_timing = {"total_ms": FL17_CPU_DECISION_MS, "fl17_cpu_decision": True}
-    if retask_cpu_decision:
+    if retask_cpu_decision or retask_deferred_gpu:
         from multidetect.autonomy.x1_sitl_policy import RETASK_CPU_DECISION_MS, RETASK_DEFERRED_DECISION_MS
 
-        tool_timing = {"total_ms": RETASK_DEFERRED_DECISION_MS if retask_deferred else RETASK_CPU_DECISION_MS,
-                       "retask_cpu_decision": True, **({"retask_deferred": True} if retask_deferred else {})}
+        deferred = retask_deferred or retask_deferred_gpu
+        tool_timing = {"total_ms": RETASK_DEFERRED_DECISION_MS if deferred else RETASK_CPU_DECISION_MS,
+                       "retask_cpu_decision": True, **({"retask_deferred": True} if deferred else {})}
     return (ToolRunner(PerceptionSources(route=lambda: current.route, gimbal=lambda: current.gimbal,
                                          battery_from_snapshot=lambda state: bounded_battery_reading(package, state),
                                          dem=dem, profile=profile,
                                          injected_target=lambda: current.injected_target), max_calls=max_calls,
-                       **tool_timing), publish)
+                       host_prefetch_audit=host_prefetch_audit, **tool_timing), publish)
 
 
 def evidence_follow_backend(path, *, cadence=False):
@@ -903,15 +907,21 @@ def make_scenario(args, mission, steps, record):
         decision_sentence = getattr(args, "decision_sentence", None) or args.sentence
         fl17_cpu_decision = getattr(args, "fl17_cpu_decision", False)
         retask_cpu_decision = getattr(args, "retask_cpu_decision", False)
+        retask_deferred = getattr(args, "retask_deferred", False)
+        retask_deferred_gpu = getattr(args, "retask_deferred_gpu", False)
+        if retask_deferred_gpu and (retask_cpu_decision or retask_deferred or fl17_cpu_decision):
+            raise ValueError("--retask-deferred-gpu is mutually exclusive with CPU decision flags")
         orin_emu = getattr(args, "orin_emu", None)
         backend = (llama_decisions(args.decision_port, decision_sentence,
                                    **({} if orin_emu is None else {"orin_emu": orin_emu}),
                                    **({} if audit_sink is None else {"audit": audit_sink}),
                                    **({"wire_version": 2} if visible_wire else {}),
                                    **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}),
-                                   **({"retask_cpu_decision": True} if retask_cpu_decision else {}),
-                                   **({"retask_deferred": True} if getattr(args, "retask_deferred", False) else {}),
-                                   **({"constrained_json": True} if getattr(args, "decision_constrained_json", False) else {}))
+                                   **({"retask_cpu_decision": True, "decision_device": "cpu"} if retask_cpu_decision else {}),
+                                   **({"retask_deferred": True} if retask_deferred else {}),
+                                   **({"retask_deferred_gpu": True} if retask_deferred_gpu else {}),
+                                   **({"constrained_json": True} if getattr(args, "decision_constrained_json", False) else {}),
+                                   **({"compact_output": True} if getattr(args, "decision_compact_output", False) else {}))
                    if fixture is None
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
         profile = load_airframe_profile(PROFILE)
@@ -963,8 +973,13 @@ def make_scenario(args, mission, steps, record):
             extra["fl17_cpu_decision"] = True
         if retask_cpu_decision:
             extra["retask_cpu_decision"] = True
-        if getattr(args, "retask_deferred", False):
+            extra["decision_device"] = "cpu"
+        if retask_deferred:
             extra["retask_deferred"] = True
+        if retask_deferred_gpu:
+            extra["retask_deferred_gpu"] = True
+        if orin_emu is not None:
+            extra["decision_device"] = backend.x1_decision_device
         if capability is not None:
             event_path = args.output / "mission-first-events.jsonl"
             with event_path.open("x", encoding="utf-8"):
@@ -991,11 +1006,16 @@ def make_scenario(args, mission, steps, record):
         if getattr(args, "perception_tools", False) or fixture is not None:
             tool_options = ({"max_calls": args.decision_tool_budget}
                             if getattr(args, "decision_tool_budget", None) is not None else {})
+            if getattr(args, "decision_host_prefetch", False):
+                if audit_sink is None or not retask_event or not visible_wire:
+                    raise ValueError("host prefetch requires the scoped retask profile and decision audit")
+                tool_options["host_prefetch_audit"] = audit_sink
             extra["tool_runner"], perception_tick = demo_perception(
                 package, profile, mission["terrain"], steps,
                 **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}),
                 **({"retask_cpu_decision": True} if retask_cpu_decision else {}),
-                **({"retask_deferred": True} if getattr(args, "retask_deferred", False) else {}), **tool_options)
+                **({"retask_deferred": True} if retask_deferred else {}),
+                **({"retask_deferred_gpu": True} if retask_deferred_gpu else {}), **tool_options)
         if fixture is not None and cadence_s:
             extra["recorded_cadence_followup"] = True
 
@@ -1424,6 +1444,22 @@ def _native_outcome(mavlink, markers, positions, superseded, record):
                       inside_home_pad={"certified": True, "failed": False, "unknown": None}[state],
                       return_home=(state == "certified" and result["action"] == "return"
                                    and result["confirmed"] and result["landed_by_native"]))
+        if (scenario.get("mission_first_profile") == assumptions.MC_LONG_RETURN_PROFILE
+                and result["confirmed"] and result["landed_by_native"]
+                and certification["raw_logs"]["esc"]["path"]):
+            from scripts.x1_mc_native_energy import audit_native_energy
+
+            sent_ns = last.get("sent_monotonic_ns")
+            counter_meta = next((row for row in reversed(mavlink)
+                                 if row.get("message_type") == "scenario_sitl_electrical_counter"
+                                 and row.get("status") == "bound" and type(sent_ns) is int
+                                 and type(row.get("frame_received_us")) is int
+                                 and row["frame_received_us"] * 1000 <= sent_ns), None)
+            result["native_energy_audit"] = audit_native_energy(
+                certification, [row for row in mavlink if row.get("message_type") == "scenario_visible_truth_sample"],
+                action=result["action"], sent_ns=sent_ns, esc_log=certification["raw_logs"]["esc"],
+                counter_meta=counter_meta,
+            )
     summary = goal_summary_with_certification(mavlink, result.get("touchdown_certification"))
     if summary is not None:
         result["goal_summary"] = summary
@@ -1481,6 +1517,9 @@ def run(args, *, post, launch=fly):
               "flight": {"status": "not_started", "takeoff": None, "waypoints_reached": [],
                          "return_home": None, "landing": None}, "safety": {}, "markers": []}
     result = args.output / "result.json"
+    orin_emu = getattr(args, "orin_emu", None)
+    if orin_emu is not None:
+        record.update(decision_device="orin-emu", **orin_emu.provenance())
     if getattr(args, "orin_emu_basis", None) is not None:
         record.update(decision_device="orin-emu", orin_emu_basis=args.orin_emu_basis)
     try:
@@ -1508,8 +1547,24 @@ def run(args, *, post, launch=fly):
                 from multidetect.autonomy.x1_sitl_policy import RETASK_CPU_DECISION_MS
 
                 record["contingency_scenario"]["decision_timing"] = {
-                    "basis": "ASSUMED_SIM", "mode": "retask_cpu_decision", "event": "target_found",
-                    "extended_action": "retask", "ticket_and_tool_cap_ms": RETASK_CPU_DECISION_MS,
+                    "basis": "ASSUMED_SIM", "mode": "retask_cpu_decision", "decision_device": "cpu",
+                    "event": "target_found", "extended_action": "retask",
+                    "ticket_and_tool_cap_ms": RETASK_CPU_DECISION_MS,
+                    "http_deadline_margin_ms": 250,
+                }
+                if getattr(args, "retask_deferred", False):
+                    record["contingency_scenario"]["decision_timing"]["open_timing"] = deferred_open_timing(
+                        retask_deferred_gpu=False, decision_device="cpu")
+            elif getattr(args, "retask_deferred_gpu", False):
+                from multidetect.autonomy.x1_sitl_policy import RETASK_DEFERRED_DECISION_MS
+
+                device = "orin-emu" if orin_emu is not None else "gpu"
+                record["contingency_scenario"]["decision_timing"] = {
+                    "basis": "ASSUMED_SIM", "mode": "retask_deferred_gpu",
+                    "decision_device": device,
+                    "open_timing": deferred_open_timing(retask_deferred_gpu=True, decision_device=device),
+                    "event": "target_found", "extended_action": "retask",
+                    "ticket_and_tool_cap_ms": RETASK_DEFERRED_DECISION_MS,
                     "http_deadline_margin_ms": 250,
                 }
             if cadence_s:
@@ -1837,8 +1892,13 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
     parser.add_argument("--fl17-cpu-decision", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--retask-cpu-decision", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--retask-deferred", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--retask-deferred-gpu", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--decision-compact-output", action="store_true", default=argparse.SUPPRESS,
+                        help="Use the compact X1 model output profile (SITL).")
     parser.add_argument("--decision-constrained-json", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--decision-audit", type=Path, help="append exact decision turns and receipts to JSONL")
+    parser.add_argument("--decision-host-prefetch", action="store_true",
+                        help="SITL-only: fetch both scoped retask readings before the model turn")
     parser.add_argument("--decision-tool-budget", type=int, choices=range(4),
                         help="cap perception calls without extending the decision deadline")
     parser.add_argument("--decision-cadence-s", type=float, default=0, metavar="SECONDS",
@@ -1881,18 +1941,18 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
                 or args.recorded_retask is not None):
             parser.error("orin-emu requires the suite-owned CUDA server")
         if orin_emu_goal_case is None:
-            if args.assumed_sim_bounds is None or not args.goal_mode:
+            if args.assumed_sim_bounds is None or not args.retask_deferred_gpu:
                 parser.error("orin-emu requires the suite-owned ASSUMED_SIM CUDA server")
         else:
             from multidetect.sim_teacher.x1_orin_emu import UNBOUND_GOAL_BASIS, UNBOUND_GOAL_CASES
 
-            if (not args.goal_mode or orin_emu_goal_case not in UNBOUND_GOAL_CASES
+            if (not getattr(args, "goal_mode", False) or orin_emu_goal_case not in UNBOUND_GOAL_CASES
                     or args.goal_scenario != UNBOUND_GOAL_CASES[orin_emu_goal_case]
                     or args.inject_fault != [orin_emu_goal_case] or args.contingency_scenario is None
                     or args.checkpoint is None or args.assumed_sim_bounds is not None
                     or args.mission_first_profile is not None or args.fw_rtl_host_manifest is not None
                     or args.decision_wire_v2 or args.decision_session_wire_version != 1
-                    or args.retask_cpu_decision or args.retask_deferred
+                    or args.retask_deferred_gpu or args.retask_cpu_decision or args.retask_deferred
                     or args.fl17_cpu_decision or args.retask_variant is not None):
                 parser.error("orin-emu goal scenario requires unbound, suite-owned goal-mode admission")
             args.orin_emu_basis = UNBOUND_GOAL_BASIS
@@ -1924,6 +1984,19 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
         parser.error("--retask-cpu-decision requires the evidence-follow-event-v2 wire-v2 SITL suite")
     if args.retask_deferred and not args.retask_cpu_decision:
         parser.error("--retask-deferred requires --retask-cpu-decision")
+    if args.retask_deferred_gpu and (
+        args.retask_cpu_decision or args.retask_deferred or args.fl17_cpu_decision
+        or not (
+            shared_post is not None and args.decision_port is not None
+            and args.decision_wire_v2 and args.decision_session_wire_version == 2
+            and args.mission_first_profile == assumptions.RETASK_EVENT_PROFILE_ID
+            and args.perception_tools and args.decision_tool_budget == 2
+            and list(args.inject_fault) == ["target_found"] and args.decision_cadence_s == 0
+            and args.recorded_retask is None
+        )
+    ):
+        parser.error("--retask-deferred-gpu requires the evidence-follow-event-v2 wire-v2 SITL suite "
+                     "(mutually exclusive with --retask-cpu-decision and --retask-deferred)")
     if args.fl17_cpu_decision and not (
         shared_post is not None and args.decision_port is not None
         and args.decision_wire_v2 and args.decision_session_wire_version == 2
@@ -1937,6 +2010,15 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
         parser.error("--decision-port must be between 1 and 65535")
     if args.decision_audit is not None and (args.decision_port is None or args.decision_audit.exists()):
         parser.error("--decision-audit requires --decision-port and a fresh JSONL path")
+    if args.decision_host_prefetch and not (
+        not args.plan_only and args.decision_audit is not None and args.decision_port is not None
+        and args.decision_wire_v2 and args.decision_session_wire_version == 2
+        and args.assumed_sim_bounds is not None and args.mission_first_profile == assumptions.RETASK_EVENT_PROFILE_ID
+        and args.perception_tools and args.decision_tool_budget == 2 and args.inject_fault == ["target_found"]
+        and args.decision_cadence_s == 0 and args.recorded_retask is None
+    ):
+        parser.error("--decision-host-prefetch requires live evidence-follow-event-v2 wire-v2 SITL, "
+                     "two perception calls and --decision-audit")
     if args.target_cadence_only and not (shared_post is not None and args.decision_cadence_s
                                          and args.inject_fault == ["target_found"]):
         parser.error("--target-cadence-only requires the suite's cadence and target_found case")

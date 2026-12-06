@@ -1465,6 +1465,7 @@ def test_truth_stream_fails_closed(scene, monkeypatch, outcome, reason):
 @pytest.mark.parametrize('inputs,entry_lat_delta', [
     ('x1-mission-first-mc-battery-return-40-v1', 0),
     (demo.assumptions.MC_LONG_RETURN_PROFILE, 0),
+    (demo.assumptions.MC_LONG_RETURN_PROFILE, 15700),
     (demo.assumptions.MC_SHORT_RETURN_PROFILE, 0),
     (demo.assumptions.MC_SHORT_RETURN_PROFILE, 500),
     (demo.assumptions.MC_SHORT_RETURN_EARLY_PROFILE, 0),
@@ -1585,10 +1586,26 @@ def test_mc_continue_same_frame_producer(scene, tmp_path, monkeypatch, entry_lat
         _check_short_executor(scene, frame, req, preview, tmp_path, monkeypatch)
         return
     if return_57:
+        if entry_lat_delta:
+            capture = proof.capture
+            phase = capture.diagnostics['mc_phase_inputs']
+            assert phase['entry']['nominal_radius_m'] > phase['entry']['required_nominal_radius_m'][1]
+            assert phase['long_return_rejections'] == ['entry_outside_near_home_band']
+            assert capture.scope.position_truth is not None
+            assert capture.path.mc_recovery is None and capture.path.mc_descent is None
+            assert 'n' not in rec
+            assert not any(row[4] is not None for row in rec.get('l', ()))
+            assert select_v2(req).key is None
+            return
         assert rec['b'] == [54.1, 54.3]
         assert rec['s'] == [1, 2] and rec['f'] == 51, (rec, preview.gaps, frame.position_ne_amsl)
         assert rec['c'][::2][:2] == [55.8, 377]
         assert rec['l'][0][4] <= 32.8
+        assert rec['h'] == []  # Verified absence of an independent hard deadline.
+        assert all(value is not None for value in rec['l'][0][1:7])
+        assert proof.capture.path.mc_recovery is not None
+        assert proof.capture.path.mc_descent is not None
+        assert proof.capture.path.position_truth_sha256 == proof.capture.scope.position_truth.truth_source_sha256
         assert select_v2(req).key == (Action.RETURN, 0)
         assert preview.continue_provenance['vmax_mps'] == 6.0
         cert = preview.continue_provenance['ground_speed_certificate']
@@ -1752,10 +1769,11 @@ def _check_short_executor(scene, frame, req, preview, tmp_path, monkeypatch):
     assert available - motion.required_energy_wh - 19.536 >= 2.5
     assert min(95.04 - 41.637, 95.04 * 0.57, available) - motion.required_energy_wh - 19.536 >= 2.5
     audit = executor.preview_visible_admission(req, build_proof=loop.build_proof)
-    # The existing native MotionInputs path does not carry the wire's clock certificate.
-    assert audit['effective'] is None and audit['reason'] == Code.TIME_UNKNOWN.value
+    # The same-frame ticket audit proves the absence of a hard deadline (PRs 217–218).
+    assert req['recovery']['h'] == []
+    assert audit['effective'] == [Action.RETURN, 0] and audit['reason'] == 'envelope_passed', audit
     assert calls == []
-    no_clock_reason = audit['reason']
+    ticket_clock_reason = audit['reason']
     # Independent CPU hard-deadline fixture, with a conservative 140 s left in its own domain.
     clock = HardClock(Bounds(10, 10), Bounds(150, 150))
     source = replace(source, mission_first_inputs=replace(source.mission_first_inputs, hard_clock=clock))
@@ -1776,7 +1794,7 @@ def _check_short_executor(scene, frame, req, preview, tmp_path, monkeypatch):
     assert calls == ['claim', 'rtl']
     print('CPU_RETURN_INSIDE' if profile == A.MC_INSIDE_RETURN_PROFILE else 'CPU_SHORT_RETURN', json.dumps(dict(
         entry=source.position_ne_amsl, recovery=req['recovery'], wire_gaps=preview.gaps,
-        shadow=shadow['reason'], reviewed_without_clock=no_clock_reason,
+        shadow=shadow['reason'], reviewed_with_ticket_clock=ticket_clock_reason,
         reviewed_with_cpu_hard_clock=audit['reason'], dispatch=result.status,
         native_wh=motion.required_energy_wh, native_s=motion.required_time_s,
         native_terrain_m=motion.terrain_margin_m, native_obstacles_m=motion.obstacle_margin_m,
@@ -1806,3 +1824,48 @@ def test_truth_raw_log_is_optional_and_keeps_the_parsed_row(tmp_path, monkeypatc
                     {"notification": 2, "received_us": 6, "row": {"timestamp": 10, "x": 1.6}}]
     monkeypatch.setenv("X1_TRUTH_RAW_LOG", str(tmp_path / "missing" / "t.jsonl"))
     provider._log_truth_row(7, 3, {})  # unwritable path never raises
+
+
+@pytest.mark.parametrize('inputs', [demo.assumptions.MC_LONG_RETURN_PROFILE], indirect=True)
+@pytest.mark.parametrize('reconnect_boot', [b'100:10', b'101:11'])
+def test_long57_truth_idle_reconnect_keeps_process_fence(scene, monkeypatch, reconnect_boot):
+    _, _, provider, _, _ = scene
+    records = []
+    provider._truth_record = records.append
+    clock_us = 1_000_000
+    sessions = 0
+
+    def lines(attempt):
+        nonlocal clock_us
+        boot = b'100:10' if attempt == 1 else reconnect_boot
+        yield b'X1-READY ' + boot + b'\n'
+        if attempt == 1:
+            yield from _truth_notification(95_536_000, 120.8, 1, boot=boot)
+            assert len(provider._truth_samples) == 1
+            raise TimeoutError('truth stream idle')
+        assert provider._truth_samples == ()
+        for i in range(1, 4):
+            clock_us += 20_000
+            yield from _truth_notification(95_536_000 + i * 20_000, 120.8 + i * .1, i, boot=boot)
+        provider.stop.set()
+
+    @contextmanager
+    def stream(_):
+        nonlocal sessions
+        sessions += 1
+        yield BytesIO(), lines(sessions)
+
+    monkeypatch.setattr(adapter.time, 'monotonic_ns', lambda: clock_us * 1000)
+    monkeypatch.setattr(provider, '_truth_stream', stream)
+    provider._poll_truth('fake-docker', 'fake-container')
+    assert sessions == 2
+    assert any(row.get('event') == 'stream_idle' for row in records)
+    if reconnect_boot == b'100:10':
+        assert len(provider._truth_samples) == 3
+        samples = [row for row in records if row['message_type'] == 'scenario_visible_truth_sample']
+        assert {row['process_boot_sha256'] for row in samples} == {
+            sha256(b'fake-container/100:10').hexdigest(),
+        }
+    else:
+        assert not provider._truth_samples
+        assert provider._truth_gap == 'mc_truth_boot_changed'

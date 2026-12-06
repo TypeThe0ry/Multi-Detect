@@ -26,6 +26,7 @@ from multidetect.px4_mission import PX4_AUTOPILOT_COMPONENT_ID
 
 from .x1_live_clearance import MOTION_SAMPLE_MAX_AGE_MS
 from .x1_native_handoff import AUTO_LOITER, AUTO_RTL, NativeHandoffPort, RouteWriteGate, px4_mode
+from .x1_orin_emu import DEVICE as ORIN_EMU_DEVICE
 from .x1_retask import AirborneRouteSlot
 from .x1_scenario_observation import project_target_found
 from .x1_sitl_fence import GF_ACTION_RTL, SitlFenceMission
@@ -302,6 +303,19 @@ def wind_baseline(world_sdf):
 # most this much of the route is left before the retask boundary, so cruise reaches that boundary inside the
 # ticket window (RETASK_DEFERRED_DECISION_MS).
 DEFERRED_OPEN_WITHIN_M = 460.0
+DEFERRED_OPEN_ROUTE_WINDOW = "remaining_route_window"
+DEFERRED_OPEN_FINAL_FW_LEG = "final_fw_leg_start"
+
+
+def deferred_open_timing(*, retask_deferred_gpu, decision_device):
+    """Plain GPU keeps PR 226 timing; Orin emulation and deferred CPU use the original window."""
+    return (DEFERRED_OPEN_FINAL_FW_LEG if retask_deferred_gpu and decision_device != ORIN_EMU_DEVICE
+            else DEFERRED_OPEN_ROUTE_WINDOW)
+
+
+def deferred_open_ready(legs, index, position_ne, *, open_timing):
+    return (remaining_route_m(legs, index, position_ne) <= DEFERRED_OPEN_WITHIN_M
+            and (open_timing != DEFERRED_OPEN_FINAL_FW_LEG or index == len(legs)))
 
 
 def remaining_route_m(legs, index, position_ne):
@@ -610,8 +624,8 @@ class ScenarioWorker:
         self.thread = None
         self.error = None
 
-    def start(self, faults, clock, transport, record):
-        origin = clock()
+    def start(self, faults, clock, transport, record, *, origin_ms=None):
+        origin = clock() if origin_ms is None else origin_ms
         if origin is None:
             raise RuntimeError("X1 scenario needs PX4 LOCAL_POSITION_NED boot time")
         self.timeline = ScenarioTimeline(faults, clock, transport, record, origin_ms=origin)
@@ -790,50 +804,97 @@ class CollectorScenario:
                      "landed_state": ext.get("landed_state"), "vtol_state": ext.get("vtol_state"),
                      "receive_monotonic_ns": now})
 
-    def check_retask_entry(self, index, *, gimbal_ready):
-        """At first dispatch, prove the same suffix from fresh PX4 state or stop."""
+    def deferred_gpu_boundary(self, index):
+        # The ready reply can only be applied at this serial FW boundary.
+        decision = self.decision
+        return (getattr(decision, "retask_deferred_gpu", False)
+                and decision.pending_deferred and decision.deferred_boundary == index)
+
+    def _fresh_retask_dispatch_frame(self, index, admitted, *, gimbal_ready, expected_mode, revision):
         from multidetect.autonomy.x1_contingency_state import VTOL_STATES
 
+        if self.native_active:
+            return None
+        boot_ms = self.clock()
+        state = self.reader.latest_control_state()
+        samples = {name: self._fresh_sample(name, state=state) or {}
+                   for name in ("HEARTBEAT", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "VFR_HUD")}
+        heartbeat, vtol = samples["HEARTBEAT"], samples["EXTENDED_SYS_STATE"]
+        base_mode = heartbeat.get("base_mode")
+        mode = base_mode, heartbeat.get("custom_mode"), vtol.get("landed_state")
+        vtol_state = VTOL_STATES.get(vtol.get("vtol_state"))
+        if not (type(base_mode) is int and base_mode & 128 and vtol.get("landed_state") == 2
+                and heartbeat.get("system_status") == 4 and type(mode[1]) is int
+                and mode == expected_mode and vtol_state == admitted.vtol_state
+                and self.decision.revision == revision):
+            return None
+        if getattr(self.motion_evidence, "corridor", None) is not None:
+            now_ns = time.monotonic_ns()
+            wind_samples = {name: row for name in ("WIND_COV", "ATTITUDE", "LOCAL_POSITION_NED",
+                                                   "GLOBAL_POSITION_INT", "VFR_HUD", "SYS_STATUS",
+                                                   "EXTENDED_SYS_STATE")
+                            if (row := self._fresh_sample(name, state=state, now_ns=now_ns)) is not None}
+            estimated = self.wind_estimator.update(wind_samples, now_ns=now_ns)
+            wind = WindReading.from_wind_cov(wind_samples.get("WIND_COV", {}), now_ns) or estimated
+            evidence_options = {"include_mission_first": True} if isinstance(admitted, MissionFirstFrame) else {}
+            point, energy, remaining_time, *sidecar = self._motion_data(
+                index, boot_ms, state, now_ns=now_ns, corridor_wind=wind, **evidence_options)
+        else:
+            point, energy, remaining_time = self._motion_data(index, boot_ms, state)
+            now_ns = time.monotonic_ns()
+            sidecar = []
+        # A replaced frame must never inherit another fix's battery or clock evidence.
+        evidence_fields = ({"mission_first_inputs": next(iter(sidecar), None)}
+                           if isinstance(admitted, MissionFirstFrame) else {})
+        frame = replace(admitted, frame_id=now_ns, t_ms=now_ns // 1_000_000,
+                        position_ne_amsl=point, remaining_energy_wh=energy,
+                        remaining_time_s=remaining_time, airspeed_mps=self._airspeed_mps(samples),
+                        agl_m=self._home_height_m(state=state), retask_gimbal_ready=gimbal_ready,
+                        position_ok=self._position_ok(samples, state=state), **evidence_fields)
+        return frame, mode[1]
+
+    def _deferred_gpu_commit_check(self, index, decision, admitted, offer, *, expected_mode):
+        # Audit and proof building take wall time with PX4 still advancing. Check
+        # the dispatch conditions on a fresh fix before changing the route slot.
+        from .x1_visible_retask import reprove_scoped_dispatch
+
+        reason = "retask_entry_changed"
+        current = self._fresh_retask_dispatch_frame(
+            index, admitted, gimbal_ready=admitted.retask_gimbal_ready,
+            expected_mode=expected_mode, revision=admitted.revision)
+        if current is not None:
+            frame, custom_mode = current
+            executor = self.decision.executor
+            try:
+                proof = reprove_scoped_dispatch(
+                    self.motion_evidence, decision, frame, offer, offer.steps, custom_mode=custom_mode)
+                reason = executor.envelope.veto(
+                    decision, frame, proof, executor.package,
+                    check_airborne_plan=executor.mission.check_airborne_plan)
+            except X1PlanError as exc:
+                reason = exc.code
+            except (ValueError, OSError, RuntimeError):
+                reason = "proof_or_envelope_error"
+        if reason is not None:
+            self.record({"message_type": "scenario_deferred_gpu_commit_blocked", "step_index": index,
+                         "revision": admitted.revision, "reason": reason,
+                         "reprove_reason": getattr(self.motion_evidence, "_last_reprove_reason", None),
+                         "sweep_none": getattr(self.motion_evidence, "_last_sweep_none", None),
+                         "receive_monotonic_ns": time.monotonic_ns()})
+            raise X1PlanError(reason, "deferred GPU retask could not pass a fresh pre-install dispatch check")
+
+    def check_retask_entry(self, index, *, gimbal_ready):
+        """At first dispatch, prove the same suffix from fresh PX4 state or stop."""
         if not self.retask.starts_at(index):
             return
         reason = "retask_entry_changed"
         if not self.native_active and self.decision.installed_retask is not None:
             decision, admitted = self.decision.installed_retask
-            boot_ms = self.clock()
-            state = self.reader.latest_control_state()
-            samples = {name: self._fresh_sample(name, state=state) or {}
-                       for name in ("HEARTBEAT", "EXTENDED_SYS_STATE", "GPS_RAW_INT", "VFR_HUD")}
-            heartbeat, vtol = samples["HEARTBEAT"], samples["EXTENDED_SYS_STATE"]
-            base_mode = heartbeat.get("base_mode")
-            mode = base_mode, heartbeat.get("custom_mode"), vtol.get("landed_state")
-            vtol_state = VTOL_STATES.get(vtol.get("vtol_state"))
-            if (type(base_mode) is int and base_mode & 128 and vtol.get("landed_state") == 2
-                    and heartbeat.get("system_status") == 4 and type(mode[1]) is int
-                    and mode == self._retask_entry_mode and vtol_state == admitted.vtol_state
-                    and self.decision.revision == admitted.revision + 1):
-                if getattr(self.motion_evidence, "corridor", None) is not None:
-                    now_ns = time.monotonic_ns()
-                    wind_samples = {name: row for name in ("WIND_COV", "ATTITUDE", "LOCAL_POSITION_NED",
-                                                           "GLOBAL_POSITION_INT", "VFR_HUD", "SYS_STATUS",
-                                                           "EXTENDED_SYS_STATE")
-                                    if (row := self._fresh_sample(name, state=state, now_ns=now_ns)) is not None}
-                    estimated = self.wind_estimator.update(wind_samples, now_ns=now_ns)
-                    wind = WindReading.from_wind_cov(wind_samples.get("WIND_COV", {}), now_ns) or estimated
-                    evidence_options = {"include_mission_first": True} if isinstance(admitted, MissionFirstFrame) else {}
-                    point, energy, remaining_time, *sidecar = self._motion_data(
-                        index, boot_ms, state, now_ns=now_ns, corridor_wind=wind, **evidence_options)
-                else:
-                    point, energy, remaining_time = self._motion_data(index, boot_ms, state)
-                    now_ns = time.monotonic_ns()
-                    sidecar = []
-                # A replaced frame must never inherit another fix's battery or clock evidence.
-                evidence_fields = ({"mission_first_inputs": next(iter(sidecar), None)}
-                                   if isinstance(admitted, MissionFirstFrame) else {})
-                frame = replace(admitted, frame_id=now_ns, t_ms=now_ns // 1_000_000,
-                                position_ne_amsl=point, remaining_energy_wh=energy,
-                                remaining_time_s=remaining_time, airspeed_mps=self._airspeed_mps(samples),
-                                agl_m=self._home_height_m(state=state), retask_gimbal_ready=gimbal_ready,
-                                position_ok=self._position_ok(samples, state=state), **evidence_fields)
+            current = self._fresh_retask_dispatch_frame(
+                index, admitted, gimbal_ready=gimbal_ready, expected_mode=self._retask_entry_mode,
+                revision=admitted.revision + 1)
+            if current is not None:
+                frame, custom_mode = current
                 executor = self.decision.executor
                 offer = getattr(self.decision, "installed_visible_retask", None)
                 try:
@@ -845,7 +906,7 @@ class CollectorScenario:
                         from .x1_visible_retask import reprove_scoped_dispatch
 
                         proof = reprove_scoped_dispatch(
-                            self.motion_evidence, decision, frame, offer, steps, custom_mode=mode[1])
+                            self.motion_evidence, decision, frame, offer, steps, custom_mode=custom_mode)
                     reason = executor.envelope.veto(
                         decision, frame, proof, executor.package,
                         check_airborne_plan=executor.mission.check_airborne_plan)
@@ -1068,6 +1129,10 @@ class CollectorScenario:
         timeline = self.worker.timeline
         if timeline is None and (lifecycle != "takeoff" or not self.cadence_steps):
             return
+        if step_boundary:
+            provider = getattr(self.motion_evidence, "visible_provider", None)
+            if hasattr(provider, "wait_for_fresh_uorb"):
+                provider.wait_for_fresh_uorb()
         boot_ms = self.clock()
         # A pending Altair reply may become ready during a paused sim frame.
         if self.decision is None and boot_ms == self.last_observed_boot_ms:
@@ -1102,6 +1167,10 @@ class CollectorScenario:
         scoped_retask = getattr(self.decision, "scoped_retask_task", None)
         detection_ready = any(f.kind == "target_found" for f in self.faults)
         deferred = bool(scoped_retask is not None and getattr(self.decision, "retask_deferred", False))
+        open_timing = deferred_open_timing(
+            retask_deferred_gpu=getattr(self.decision, "retask_deferred_gpu", False),
+            decision_device=getattr(self.decision, "decision_device", None),
+        ) if deferred else None
         if retask_enabled:
             # Take the one synthetic camera sample at the serial boundary at the
             # end of the admitted FW leg, within the active fault window. Early/late
@@ -1119,7 +1188,8 @@ class CollectorScenario:
             if deferred and step_boundary and vtol.get("vtol_state") == 4 and position is not None:
                 # From where the rest of the route to the retask boundary is short enough for one ticket
                 # window, the finding is looked at, not only at the boundary.
-                detection_ready |= remaining_route_m(scoped_corridor.legs, index, position[:2]) <= DEFERRED_OPEN_WITHIN_M
+                detection_ready |= deferred_open_ready(scoped_corridor.legs, index, position[:2],
+                                                       open_timing=open_timing)
         pose, sampled = None, None
         if deferred and detection_ready:
             row = self._fresh_sample("GLOBAL_POSITION_INT", max_age_ms=MOTION_SAMPLE_MAX_AGE_MS,
@@ -1144,7 +1214,7 @@ class CollectorScenario:
             if reason != self._deferred_look_reason:
                 self._deferred_look_reason = reason
                 self.record({"message_type": "scenario_deferred_look", "basis": "ASSUMED_SIM", "step": index,
-                             "step_boundary": step_boundary, "boot_ms": boot_ms,
+                             "step_boundary": step_boundary, "boot_ms": boot_ms, "open_timing": open_timing,
                              **(getattr(self.transport, "last_look", None) or {}), "receive_monotonic_ns": time.monotonic_ns()})
         events = (self._new_events(samples, observations, wind, perception=perception)
                   if timeline is not None else [])
@@ -1279,6 +1349,10 @@ class CollectorScenario:
                                 or candidate.path.j[3] > offered.path.j[3]):
                             return None
                         proof = candidate.build_motion_proof(motion, decision, admitted)
+                        if self.deferred_gpu_boundary(index):
+                            self._deferred_gpu_commit_check(
+                                index, decision, admitted, candidate,
+                                expected_mode=(base_mode, heartbeat.get("custom_mode"), vtol.get("landed_state")))
                         if not self.retask.stage_scoped(
                                 decision.plan, admitted.revision, candidate):
                             return None

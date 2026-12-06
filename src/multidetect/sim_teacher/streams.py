@@ -917,7 +917,10 @@ class MavlinkReader:
                             del gaps[: -self.VEHICLE_GAPS_KEPT]
                         if newest_ms is None or boot_ms > newest_ms:
                             self._vehicle_newest_ms = boot_ms
-                        self.state.vehicle_time_boot_ms = boot_ms
+                        # Keep the shared vehicle boot clock monotonic: an older-stamped
+                        # stream (e.g. SCALED_PRESSURE, ATTITUDE_TARGET) must not regress
+                        # vehicle_time_boot_ms below a newer pose timestamp.
+                        self.state.vehicle_time_boot_ms = self._vehicle_newest_ms
                 if name in self.TRACKED:
                     with self._pose_condition:
                         if (self._bat2_counter is not None

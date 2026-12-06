@@ -9233,6 +9233,7 @@ def run_episode(
             retask_landing_timeout_s = 85.0
             indices = count() if x1_scenario is not None else range(step_end)
             offboard_path_active = False
+            gpu_boundary_observation = None
             for index in indices:
                 if index >= step_end:
                     break
@@ -9282,37 +9283,48 @@ def run_episode(
                         if index + 1 == step_end:
                             retask_landing = {**retask_fields, "step_index": step_end,
                                               "primitive": "vtol_land", "command": None}
-                before_state = _snapshot_mavlink_state(mav_reader.state)
-                pose_sim_stamp_ns = _pose_sim_stamp_ns(before_state)
-                step_started_sim_ns = pose_sim_stamp_ns
-                t = time.perf_counter_ns()
-                before_sample = wait_for_observation_frame(
-                    "obs_before",
-                    before_state,
-                    pose_sim_stamp_ns,
-                    offboard_path_active=offboard_path_active,
-                )
-                timing["pre_frame_wait_ms"] = round((time.perf_counter_ns() - t) / 1e6, 3)
-                before_state = mav_reader.aligned_state(before_sample.sensor_stamp_ns)
-                t = time.perf_counter_ns()
-                before = build_observation(
-                    before_sample,
-                    before_state,
-                    camera_mount=camera_mount,
-                    camera_geometry=camera_geometry,
-                    horizon_stabilizer=horizon_stabilizer,
-                    ground_agl_max_age_s=(
-                        policy.ground_projection.agl_max_age_s
-                        if getattr(getattr(policy, "ground_projection", None), "use_agl", False)
-                        else None
-                    ),
-                    gimbal_yaw_correction_deg=simulation_gimbal_yaw_correction_deg,
-                    camera_info=_camera_info_for(plan),
-                )
-                before = _png_observation(before)
+                if replacement is not None and gpu_boundary_observation is not None:
+                    # The previous obs_after is already a fresh post-passage capture
+                    # taken before any replacement command. Avoid a second camera
+                    # wait between CAS and the independent dispatch re-proof.
+                    before_state, before = gpu_boundary_observation
+                    step_started_sim_ns = _pose_sim_stamp_ns(before_state)
+                    timing["pre_frame_wait_ms"] = 0.0
+                    timing["observation_pack_ms"] = 0.0
+                    timing["retask_boundary_frame_reused"] = 1
+                else:
+                    before_state = _snapshot_mavlink_state(mav_reader.state)
+                    pose_sim_stamp_ns = _pose_sim_stamp_ns(before_state)
+                    step_started_sim_ns = pose_sim_stamp_ns
+                    t = time.perf_counter_ns()
+                    before_sample = wait_for_observation_frame(
+                        "obs_before",
+                        before_state,
+                        pose_sim_stamp_ns,
+                        offboard_path_active=offboard_path_active,
+                    )
+                    timing["pre_frame_wait_ms"] = round((time.perf_counter_ns() - t) / 1e6, 3)
+                    before_state = mav_reader.aligned_state(before_sample.sensor_stamp_ns)
+                    t = time.perf_counter_ns()
+                    before = build_observation(
+                        before_sample,
+                        before_state,
+                        camera_mount=camera_mount,
+                        camera_geometry=camera_geometry,
+                        horizon_stabilizer=horizon_stabilizer,
+                        ground_agl_max_age_s=(
+                            policy.ground_projection.agl_max_age_s
+                            if getattr(getattr(policy, "ground_projection", None), "use_agl", False)
+                            else None
+                        ),
+                        gimbal_yaw_correction_deg=simulation_gimbal_yaw_correction_deg,
+                        camera_info=_camera_info_for(plan),
+                    )
+                    before = _png_observation(before)
+                    timing["observation_pack_ms"] = round((time.perf_counter_ns() - t) / 1e6, 3)
+                gpu_boundary_observation = None
                 if camera_mount is not None and camera_mount.kind == "gimbal":
                     validate_gimbal_recording_observation(before)
-                timing["observation_pack_ms"] = round((time.perf_counter_ns() - t) / 1e6, 3)
                 pose = tuple(before["pose"]["local_ned_m"])
                 yaw = float(before["attitude"]["yaw_deg"])
                 retask_track_target = None
@@ -10076,6 +10088,8 @@ def run_episode(
                     camera_info=_camera_info_for(plan),
                 )
                 after = _png_observation(after)
+                if x1_scenario is not None and x1_scenario.deferred_gpu_boundary(index + 1):
+                    gpu_boundary_observation = (after_state, after)
                 timing["after_observation_pack_ms"] = round((time.perf_counter_ns() - t) / 1e6, 3)
                 ack = {
                     **_plain_record(result.ack),

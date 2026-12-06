@@ -33,10 +33,11 @@ sys.path[:0] = _contract_paths
 try:
     from multidetect.autonomy.mission_plan import MissionPlan
     from multidetect.autonomy.serialization import canonical_json, strict_json_loads
+    from multidetect.autonomy.x1_compact_turn import compact_wire, expand_compact_turn
     from multidetect.autonomy.x1_contingency_executor import (
         DECISION_SCHEMA, MAX_DECISION_BYTES, REQUEST_SCHEMA, decode_decision,
     )
-    from multidetect.autonomy.x1_perception_tools import TOOL_SCHEMA, ToolCall
+    from multidetect.autonomy.x1_perception_tools import TOOL_SCHEMA, TOOLS, ToolCall
     from scripts.build_x1_flight_loop_sft import ADMITTED, policy
 finally:
     if _original_path is not None:
@@ -183,8 +184,11 @@ def _decode(raw, request):
         if not isinstance(parsed, dict):
             return _Reply()
         canonical_json(parsed).encode("utf-8")
+        expanded = expand_compact_turn(parsed, request)
+        if expanded is not None:
+            raw, parsed = compact_wire(expanded), expanded
         if parsed.get("schema") == TOOL_SCHEMA:
-            call = ToolCall.parse(parsed)
+            call = ToolCall.parse(parsed, tools=(*TOOLS, "detect") if expanded is not None else TOOLS)
             perception = request.get("perception") or {}
             identity = (
                 call.request_id == request.get("request_id")
@@ -204,7 +208,7 @@ def _decode(raw, request):
                 }.items()
             )
             return _Reply(parsed, "action", identity, decision.action in request.get("actions", ()), decision.plan)
-    except (TypeError, ValueError, RecursionError, AttributeError):
+    except (KeyError, TypeError, ValueError, RecursionError, AttributeError):
         pass
     return _Reply(parsed if isinstance(parsed, dict) else None)
 

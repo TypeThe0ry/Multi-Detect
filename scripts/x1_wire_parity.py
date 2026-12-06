@@ -13,6 +13,7 @@ if __name__ == '__main__':
     sys.path[:0] = [str(ROOT), str(ROOT / 'src')]
 
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
+from multidetect.autonomy.x1_perception_tools import RETASK_PREFETCH_TOOLS, TOOL_SCHEMA
 from multidetect.autonomy.x1_request_wire import parse_x1_request
 from multidetect.autonomy.x1_visible_evidence import project_v2, visible_selection_audit
 from scripts.build_x1_flight_loop_sft import policy
@@ -21,7 +22,7 @@ from scripts.x1_closed_loop_harvest import gate_visible_selection
 ACTIVE = {'land-now', 'return'}
 LIVE_VETO = {
     'decision_timeout', 'decision_or_frame_stale', 'superseded_mission_or_event',
-    'preempted_by_event', 'visible_v2_live_binding_changed', 'native_handoff_required',
+    'preempted_by_event', 'deferred_preempted', 'visible_v2_live_binding_changed', 'native_handoff_required',
     'native_handoff_not_available', 'px4_owns_or_flight_state_unknown', 'retask_candidate_stale',
     'cadence_step_changed', 'cadence_mode_changed', 'cadence_revision_changed',
     'cadence_flight_state_changed', 'event_step_changed', 'event_mode_changed', 'event_revision_changed',
@@ -51,12 +52,66 @@ def ticket_key(request):
             request['state']['revision'], request['remaining_plan_sha256']]
 
 
+def _verify_host_prefetch(entries, frozen, terminal):
+    (host_at, host), = entries['host_prefetch']
+    (sent_at, sent), = entries['host_model_sent']
+    (result_at, result), = entries['host_model_result']
+    perception = terminal['perception']
+    if not (host_at < sent_at < result_at and host['host_prefetch'] is True and host['model_called'] is False
+            and 'body_json' not in host and 'model_output' not in host
+            and 'r' in frozen.get('recovery', {}) and 'retask_menu' in frozen
+            and host['request_sha256'] == canonical_sha256(frozen)
+            and host['perception_sha256'] == canonical_sha256(perception)
+            and canonical_sha256(sent['request']) == canonical_sha256(terminal)
+            and type(result['call_index']) is int and result['call_index'] == len(RETASK_PREFETCH_TOOLS)
+            and perception['schema'] == TOOL_SCHEMA and perception['state_sha256'] == canonical_sha256(frozen['state'])
+            and type(perception['call_index']) is int and perception['call_index'] == len(RETASK_PREFETCH_TOOLS)
+            and type(perception['calls_remaining']) is int and perception['calls_remaining'] == 0
+            and perception['tools'] == []):
+        raise ValueError('host prefetch does not bind the terminal model turn')
+
+    rendered = host['rendered_ms']
+    if type(rendered) is not int or not frozen['state']['t_ms'] <= rendered < frozen['deadline_ms']:
+        raise ValueError('host prefetch render timestamp outside ticket')
+    previous = frozen['state']['t_ms']
+    for i, (tool, read, row) in enumerate(zip(RETASK_PREFETCH_TOOLS, host['reads'], perception['results'], strict=True)):
+        start, end, captured = read['started_ms'], read['completed_ms'], read['captured_ms']
+        age = row['age_ms']
+        if not (type(read['call_index']) is int and read['call_index'] == i and read['tool'] == row['tool'] == tool
+                and row['schema'] == TOOL_SCHEMA and type(start) is int and type(end) is int
+                and previous <= start <= end <= rendered and read['result_sha256'] == canonical_sha256(row)
+                and ((captured is None and age is None and row['ok'] is False)
+                     or (type(captured) is int and 0 <= captured <= end
+                         and type(age) is int and age == rendered - captured))
+                and (row['ok'] is False or (row['ok'] is True and row['error'] is None
+                     and isinstance(row['data'], dict) and 0 <= age <= 1000
+                     and (row['source'] != 'fault' or row['data']['captured_ms'] == captured)))):
+            raise ValueError('host prefetch reading mismatch')
+        previous = end
+
+    receipt, = entries['receipt']
+    # A window can close before the reply reaches admission. Any reply that reached
+    # admission carries the digest in the same receipt copied to the durable sink.
+    if ('host_prefetch' in receipt or 'host_prefetch_sha256' in receipt
+            or receipt.get('status') != 'rejected' or 'wire' in receipt):
+        if receipt.get('host_prefetch') is not True or receipt.get('host_prefetch_sha256') != canonical_sha256(host):
+            raise ValueError('host prefetch receipt fingerprint mismatch')
+        if not (result_at < entries['host_receipt_position'][0] and result.get('backend_error') is None
+                and isinstance(result.get('model_output'), str)):
+            raise ValueError('host prefetch receipt does not follow a model result')
+        # Existing evidence-follow verification also checks these against the separately
+        # recorded finding. Here bind the receipt's readings to the exact prompt bytes.
+        injected = [row for row in perception['results'] if row['ok'] and row['source'] == 'fault']
+        if canonical_sha256(receipt.get('injected_tool_results', [])) != canonical_sha256(injected):
+            raise ValueError('host prefetch receipt tool results mismatch')
+
+
 def parity_report(trace):
     tickets = defaultdict(lambda: defaultdict(list))
     errors = []
-    for row in trace:
+    for position, row in enumerate(trace):
         kind = row.get('kind')
-        if kind not in {'turn_sent', 'wire_v2_source', 'receipt'}:
+        if kind not in {'turn_sent', 'turn_result', 'host_prefetch', 'wire_v2_source', 'receipt'}:
             continue
         if kind == 'turn_sent':
             try:
@@ -66,25 +121,39 @@ def parity_report(trace):
                 index = row['call_index']
                 if (request['request_id'] != row['request_id'] or type(index) is not int or index < 0):
                     raise ValueError('outbound identity mismatch')
-                row = (index, request)
                 request_id = request['request_id']
+                tickets[request_id]['host_model_sent'].append((position, row))
+                row = (index, request)
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
                 errors.append(f'{row.get("request_id")}: {exc}')
                 continue
         else:
             request_id = row.get('request_id')
+            if kind in {'host_prefetch', 'turn_result'}:
+                if not isinstance(request_id, str) or not request_id:
+                    if kind == 'host_prefetch':
+                        errors.append('host prefetch missing request identity')
+                    continue
+                tickets[request_id]['host_prefetch' if kind == 'host_prefetch' else 'host_model_result'].append(
+                    (position, row))
+                continue
+            if kind == 'receipt':
+                tickets[request_id]['host_receipt_position'].append(position)
         tickets[request_id][kind].append(row)
 
     rows = []
     for request_id, entries in tickets.items():
         turns = entries['turn_sent']
+        host = bool(entries['host_prefetch'])
         if not turns:
+            if host or any('host_prefetch_sha256' in receipt for receipt in entries['receipt']):
+                errors.append(f'{request_id}: host prefetch missing outbound model turn')
             continue
         base = terminal = None
         comparison = {'request_id': request_id, 'status': 'unverified'}
         try:
             turns.sort(key=lambda turn: turn[0])
-            if [index for index, _ in turns] != list(range(len(turns))):
+            if [index for index, _ in turns] != ([len(RETASK_PREFETCH_TOOLS)] if host else list(range(len(turns)))):
                 raise ValueError('duplicate or missing outbound turns')
             base, terminal = turns[0][1], turns[-1][1]
             comparison.update(ticket=ticket_key(base), builder=builder_key(terminal))
@@ -94,6 +163,12 @@ def parity_report(trace):
             frozen = {k: v for k, v in base.items() if k != 'perception'}
             if source['request_sha256'] != canonical_sha256(frozen):
                 raise ValueError('source fingerprint mismatch')
+            if host:
+                _verify_host_prefetch(entries, frozen, terminal)
+                comparison['host_prefetch'] = True
+            elif any('host_prefetch' in receipt or 'host_prefetch_sha256' in receipt
+                     for receipt in entries['receipt']):
+                raise ValueError('receipt missing host prefetch transcript')
             executor = source['effective']
             comparison.update(frame_id=source['frame_id'], executor=executor, source_reason=source['reason'])
             if (comparison['builder'] != gate['key'] or gate['key'] != executor
@@ -189,11 +264,22 @@ def scoped_retask_chain(trace, markers, parity):
         plan = validate_mission_plan(public_plan, capabilities=frozenset(base['capabilities']))
         plan_sha = canonical_sha256(asdict(plan))
         wire_sha = canonical_sha256(public_plan)
+        forecasts = [row for row in markers if row.get('message_type') == 'scenario_deferred_forecast'
+                     and list(row.get('request_key', ()))[:4] == key[:4]]
+        deferred = bool(forecasts)
+        if deferred and len(forecasts) != 1:
+            raise ValueError(stage)
+        forecast = forecasts[0] if deferred else None
+        admission_key = list(admission['request_key'])
+        request_key_ok = (
+            (admission_key[:4] == key[:4] and admission_key == list(forecast['request_key']))
+            if deferred else admission_key == key
+        )
         if not (base['retask_menu'] == terminal['retask_menu'] == menu(SURVEY_RECIPE_ID)
                 and base['recovery']['r'][0] == SURVEY_RECIPE_ID and base['recovery']['r'][-1] == 15
                 and body['action'] == 'retask' and body['params']['plan'] == public_plan
                 and [body[k] for k in ('request_id', 'event_id', 'mission_id', 'revision')] == key[:4]
-                and list(admission['request_key']) == match['ticket'] == key
+                and match['ticket'] == key and request_key_ok
                 and str(admission['source_frame_id']) == str(match['frame_id'])
                 and admission['plan_sha256'] == plan_sha and admission['wire_plan_sha256'] == wire_sha
                 and receipt['basis'] == receipt['motion_proof']['basis'] == 'ASSUMED_SIM'
@@ -205,13 +291,16 @@ def scoped_retask_chain(trace, markers, parity):
                              and row['request']['request_id'] == rid)
         observation = request_marker['request']['scenario_observation']
         captured = observation['t_ms']
+        event_t_ms = observation.get('first_seen_ms') if deferred else captured
+        if deferred and type(event_t_ms) is not int:
+            raise ValueError(stage)
         snapshot = base['state']
         observed = one(row for row in markers if row.get('message_type') == 'scenario_observed'
                        and row.get('fault') == 'target_found' and row.get('source') == 'fault'
                        and _detection_identity(row['observed_value']) == _detection_identity(observation))
         if not (base.get('trigger', 'event') == 'event' and observation['source'] == 'fault'
                 and any(e['id'] == key[1] and e['type'] == 'target_found' and e['source'] == 'fault'
-                        and e['t_ms'] == captured for e in snapshot['events'])
+                        and e['t_ms'] == event_t_ms for e in snapshot['events'])
                 and 0 <= snapshot['t_ms'] - captured <= 500
                 and observed['receive_monotonic_ns'] < request_marker['receive_monotonic_ns']
                 and _tools_match(receipt, observation, scoped=True)
@@ -220,35 +309,60 @@ def scoped_retask_chain(trace, markers, parity):
             raise ValueError(stage)
 
         stage = 'install_and_readback'
-        def ticket_marker(kind):
+        def ticket_marker(kind, expected_key=key):
             return one(row for row in markers if row.get('message_type') == kind
-                       and list(row.get('request_key', ())) == key)
+                       and list(row.get('request_key', ())) == expected_key)
 
-        offer = ticket_marker('scenario_visible_pr2d')
-        cas = ticket_marker('scenario_visible_pr2d_cas')
-        readback = ticket_marker('scenario_visible_pr2d_installed_readback')
+        if deferred:
+            cas = ticket_marker('scenario_visible_pr2d_cas', admission_key)
+            readback = ticket_marker('scenario_visible_pr2d_installed_readback', admission_key)
+            offer = ticket_marker('scenario_visible_pr2d', [*key[:4], cas['previous_suffix_sha256']])
+        else:
+            offer = ticket_marker('scenario_visible_pr2d')
+            cas = ticket_marker('scenario_visible_pr2d_cas')
+            readback = ticket_marker('scenario_visible_pr2d_installed_readback')
         replaced = one(row for row in markers if row.get('message_type') == 'scenario_plan_replaced'
                        and row.get('request_id') == rid)
         suffix = admission['suffix_sha256']
         installed = offer['install_cas']
         install_fields = ('previous_revision', 'previous_suffix_sha256', 'revision', 'boundary',
                           'suffix_sha256', 'active_command', 'terminal_primitive', 'home_ne_amsl')
+        if deferred:
+            j_ok = (
+                forecast['basis'] == 'ASSUMED_SIM'
+                and list(forecast['forecast_j']) == base['recovery']['r'][1:]
+                and len(offer['j']) == 5 and offer['j'][-1] == 15
+                and offer['j'][1] <= forecast['forecast_j'][1]
+                and offer['j'][3] <= forecast['forecast_j'][3]
+            )
+            suffix_ok = isinstance(installed['previous_suffix_sha256'], str) and bool(installed['previous_suffix_sha256'])
+            order_ok = (
+                forecast['receive_monotonic_ns'] <= request_marker['receive_monotonic_ns']
+                < offer['receive_monotonic_ns'] <= cas['receive_monotonic_ns']
+                <= replaced['receive_monotonic_ns'] < readback['receive_monotonic_ns']
+            )
+        else:
+            j_ok = list(offer['j']) == base['recovery']['r'][1:]
+            suffix_ok = installed['previous_suffix_sha256'] == key[4]
+            order_ok = (
+                offer['receive_monotonic_ns'] <= request_marker['receive_monotonic_ns']
+                < cas['receive_monotonic_ns'] <= replaced['receive_monotonic_ns']
+                < readback['receive_monotonic_ns']
+            )
         if not (offer['basis'] == cas['basis'] == readback['basis'] == 'ASSUMED_SIM'
                 and offer['plan_sha256'] == replaced['plan_sha256'] == plan_sha
                 and str(offer['frame_id']) == str(match['frame_id'])
-                and list(offer['j']) == base['recovery']['r'][1:]
+                and j_ok
                 and all(cas[field] == installed[field] for field in install_fields)
                 and installed['previous_revision'] == replaced['previous_revision'] == key[3]
-                and installed['previous_suffix_sha256'] == key[4]
+                and suffix_ok
                 and installed['revision'] == replaced['revision'] == readback['revision'] == key[3] + 1
                 and installed['boundary'] == replaced['step_index']
                 and installed['suffix_sha256'] == readback['suffix_sha256'] == suffix
                 and readback['active_command'] == installed['active_command']
                 and readback['terminal_home_ne_amsl'] == installed['home_ne_amsl']
                 and cas['status'] == 'installed_slot_awaiting_readback'
-                and offer['receive_monotonic_ns'] <= request_marker['receive_monotonic_ns']
-                < cas['receive_monotonic_ns'] <= replaced['receive_monotonic_ns']
-                < readback['receive_monotonic_ns']):
+                and order_ok):
             raise ValueError(stage)
         return {'confirmed_install': True, 'basis': 'ASSUMED_SIM', 'ticket': key,
                 'candidate': expected, 'plan_sha256': plan_sha, 'wire_plan_sha256': wire_sha,
