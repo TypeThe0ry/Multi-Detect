@@ -329,11 +329,20 @@ def run_worker(spec):
         common += ["--decision-constrained-json"]
     if args.get("retask_cpu_decision"):
         if (case["id"] != assumptions.RETASK_EVENT_CASE or not wire_v2 or args.get("cuda_device") is not None
-                or args.get("fl17_cpu_decision")):
+                or args.get("fl17_cpu_decision") or args.get("retask_deferred_gpu")):
             raise ValueError("retask CPU decision budget requires the CPU evidence-follow-event-v2 wire-v2 case")
         common += ["--retask-cpu-decision"]
         if args.get("retask_deferred"):
             common += ["--retask-deferred"]
+    elif args.get("retask_deferred"):
+        raise ValueError("--retask-deferred requires --retask-cpu-decision")
+    if args.get("retask_deferred_gpu"):
+        cuda = args.get("cuda_device")
+        if (case["id"] != assumptions.RETASK_EVENT_CASE or not wire_v2
+                or type(cuda) is not int or cuda < 0
+                or args.get("retask_cpu_decision") or args.get("retask_deferred") or args.get("fl17_cpu_decision")):
+            raise ValueError("retask deferred GPU mode requires the GPU evidence-follow-event-v2 wire-v2 case")
+        common += ["--retask-deferred-gpu"]
     if case.get("assumed_bounds") and not case["assumed"]:
         raise ValueError("custom ASSUMED_SIM bounds require an assumed SITL case")
     if case["assumed"]:
@@ -740,7 +749,25 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
             wire_report.update(basis='ASSUMED_SIM', retask_chain=chain,
                                positive_evidence='confirmed' if rc == 0 and all(checks.values()) else 'HOLD',
                                failed_checks=sorted(key for key, value in checks.items() if not value))
+        decision_device = (
+            "gpu" if getattr(args, "retask_deferred_gpu", False) or getattr(args, "cuda_device", None) is not None
+            else "cpu"
+        )
+        turn_latencies = [
+            row["latency_ms"] for row in trace
+            if isinstance(row, dict) and row.get("kind") == "turn_result"
+            and type(row.get("latency_ms")) in (int, float)
+            and math.isfinite(row["latency_ms"]) and row["latency_ms"] >= 0
+        ]
+        model_latency_ms = {
+            "turns": turn_latencies,
+            "count": len(turn_latencies),
+            "total_ms": round(sum(turn_latencies), 3) if turn_latencies else None,
+            "max_ms": round(max(turn_latencies), 3) if turn_latencies else None,
+        }
         if wire_report is not None:
+            wire_report["decision_device"] = decision_device
+            wire_report["model_latency_ms"] = model_latency_ms
             write_json(attempt / 'wire-v2-report.json', wire_report)
         if timed_out:
             status = "budget_exceeded"
@@ -756,6 +783,7 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
             status = "pass" if rc == 0 and all(checks.values()) else "fail"
         attempts.append({"attempt": index, "slot": slot, "pid": proc.pid, "argv": argv, "exit_status": rc,
                          "timed_out": timed_out, "audit_errors": trace_errors, "metrics": metrics,
+                         "decision_device": decision_device, "model_latency_ms": model_latency_ms,
                          "runner_result": next((str(p) for p in paths if p.exists()), None),
                          "worker_error": artifacts.get("worker-error.json")})
         if wire_report is not None:
@@ -774,8 +802,13 @@ def run_case(case, args, root, env, *, command_factory=work_command, server_aliv
                 status = "budget_exceeded"
                 break
             time.sleep(args.retry_interval_s)
+    case_device = (
+        "gpu" if getattr(args, "retask_deferred_gpu", False) or getattr(args, "cuda_device", None) is not None
+        else "cpu"
+    )
     record = {"case": asdict(case), "status": status, "hard_budget_s": budget,
-              "elapsed_s": round(time.monotonic() - start, 3), "attempts": attempts, "checks": checks,
+              "elapsed_s": round(time.monotonic() - start, 3), "decision_device": case_device,
+              "attempts": attempts, "checks": checks,
               "observed": scores, "metrics": metrics, "failure_rows": len(all_failures), "flight_result": result}
     write_json(path / "result.json", record)
     return record, all_failures
@@ -785,8 +818,28 @@ def summarize(root, records, failures, error=None):
     from scripts.x1_closed_loop_harvest import merge_metrics
 
     metrics = merge_metrics([attempt["metrics"] for row in records for attempt in row["attempts"]])
+    devices = sorted({
+        device for row in records
+        for device in (row.get("decision_device"), *(attempt.get("decision_device") for attempt in row["attempts"]))
+        if device in ("cpu", "gpu")
+    })
+    turn_latencies = [
+        value for row in records for attempt in row["attempts"]
+        for value in (attempt.get("model_latency_ms") or {}).get("turns", ())
+    ]
     summary = {"cases": records, "counts": dict(Counter(r["status"] for r in records)),
                "metrics": metrics, "failure_rows": len(failures), "error": error}
+    if len(devices) == 1:
+        summary["decision_device"] = devices[0]
+    elif devices:
+        summary["decision_device"] = "mixed"
+    if turn_latencies:
+        summary["model_latency_ms"] = {
+            "count": len(turn_latencies),
+            "total_ms": round(sum(turn_latencies), 3),
+            "max_ms": round(max(turn_latencies), 3),
+            "turns": turn_latencies,
+        }
     policy_reports = [{"case_id": row["case"]["id"], "attempt": attempt["attempt"],
                        **attempt["metrics"]["policy_audit"],
                        "observed_effects": attempt.get("policy_observed_effects")}
@@ -883,6 +936,9 @@ def parse_args(argv=None):
                         help="SITL decode option: constrain each model turn with a llama.cpp JSON schema (default off)")
     parser.add_argument("--retask-deferred", action="store_true",
                         help="SITL-only: open the retask ticket at the start of the last FW leg (needs --retask-cpu-decision)")
+    parser.add_argument("--retask-deferred-gpu", action="store_true",
+                        help="SITL-only: open the retask ticket at the start of the last FW leg with GPU model decision "
+                             "(needs --cuda-device, --wire-v2, and evidence-follow-event-v2)")
     parser.add_argument("--output", type=lambda path: Path(path).resolve())
     parser.add_argument("--plan-only", action="store_true", help="run the real planner and plan-only validation")
     parser.add_argument('--wire-v2', action='store_true',
@@ -927,6 +983,13 @@ def parse_args(argv=None):
         parser.error("--retask-cpu-decision requires --wire-v2, CPU and only the evidence-follow-event-v2 case")
     if args.retask_deferred and not args.retask_cpu_decision:
         parser.error("--retask-deferred requires --retask-cpu-decision")
+    if args.retask_deferred_gpu and (
+        not args.wire_v2 or not args.decision_wire_v2 or args.cuda_device is None
+        or args.retask_cpu_decision or args.retask_deferred or args.fl17_cpu_decision
+        or len(selected) != 1 or selected[0].id != assumptions.RETASK_EVENT_CASE
+    ):
+        parser.error("--retask-deferred-gpu requires --wire-v2, --decision-wire-v2, --cuda-device and only the "
+                     "evidence-follow-event-v2 case (mutually exclusive with --retask-cpu-decision and --retask-deferred)")
     args.slots = tuple(args.slot or (7, 6, 5))
     if len(set(args.slots)) != len(args.slots):
         parser.error("--slot values must be unique")

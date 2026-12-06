@@ -763,8 +763,10 @@ def bounded_battery_reading(package, snapshot):
 
 
 def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decision=False,
-                    retask_cpu_decision=False, retask_deferred=False):
+                    retask_cpu_decision=False, retask_deferred=False, retask_deferred_gpu=False):
     """Publish readbacks and labelled SIM fixtures, never collector vehicle ports."""
+    if retask_deferred_gpu and (retask_cpu_decision or retask_deferred or fl17_cpu_decision):
+        raise ValueError("retask_deferred_gpu is mutually exclusive with CPU decision flags")
     from scripts.collect_sim_teacher_episodes import _gimbal_readback
 
     current = SimpleNamespace(route=None, gimbal=None, injected_target=None)
@@ -810,11 +812,12 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decis
         from multidetect.autonomy.x1_sitl_policy import FL17_CPU_DECISION_MS
 
         tool_timing = {"total_ms": FL17_CPU_DECISION_MS, "fl17_cpu_decision": True}
-    if retask_cpu_decision:
+    if retask_cpu_decision or retask_deferred_gpu:
         from multidetect.autonomy.x1_sitl_policy import RETASK_CPU_DECISION_MS, RETASK_DEFERRED_DECISION_MS
 
-        tool_timing = {"total_ms": RETASK_DEFERRED_DECISION_MS if retask_deferred else RETASK_CPU_DECISION_MS,
-                       "retask_cpu_decision": True, **({"retask_deferred": True} if retask_deferred else {})}
+        deferred = retask_deferred or retask_deferred_gpu
+        tool_timing = {"total_ms": RETASK_DEFERRED_DECISION_MS if deferred else RETASK_CPU_DECISION_MS,
+                       "retask_cpu_decision": True, **({"retask_deferred": True} if deferred else {})}
     return (ToolRunner(PerceptionSources(route=lambda: current.route, gimbal=lambda: current.gimbal,
                                          battery_from_snapshot=lambda state: bounded_battery_reading(package, state),
                                          dem=dem, profile=profile,
@@ -900,12 +903,17 @@ def make_scenario(args, mission, steps, record):
         decision_sentence = getattr(args, "decision_sentence", None) or args.sentence
         fl17_cpu_decision = getattr(args, "fl17_cpu_decision", False)
         retask_cpu_decision = getattr(args, "retask_cpu_decision", False)
+        retask_deferred = getattr(args, "retask_deferred", False)
+        retask_deferred_gpu = getattr(args, "retask_deferred_gpu", False)
+        if retask_deferred_gpu and (retask_cpu_decision or retask_deferred or fl17_cpu_decision):
+            raise ValueError("--retask-deferred-gpu is mutually exclusive with CPU decision flags")
         backend = (llama_decisions(args.decision_port, decision_sentence,
                                    **({} if audit_sink is None else {"audit": audit_sink}),
                                    **({"wire_version": 2} if visible_wire else {}),
                                    **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}),
-                                   **({"retask_cpu_decision": True} if retask_cpu_decision else {}),
-                                   **({"retask_deferred": True} if getattr(args, "retask_deferred", False) else {}),
+                                   **({"retask_cpu_decision": True, "decision_device": "cpu"} if retask_cpu_decision else {}),
+                                   **({"retask_deferred": True} if retask_deferred else {}),
+                                   **({"retask_deferred_gpu": True} if retask_deferred_gpu else {}),
                                    **({"constrained_json": True} if getattr(args, "decision_constrained_json", False) else {}))
                    if fixture is None
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
@@ -958,8 +966,11 @@ def make_scenario(args, mission, steps, record):
             extra["fl17_cpu_decision"] = True
         if retask_cpu_decision:
             extra["retask_cpu_decision"] = True
-        if getattr(args, "retask_deferred", False):
+            extra["decision_device"] = "cpu"
+        if retask_deferred:
             extra["retask_deferred"] = True
+        if retask_deferred_gpu:
+            extra["retask_deferred_gpu"] = True
         if capability is not None:
             event_path = args.output / "mission-first-events.jsonl"
             with event_path.open("x", encoding="utf-8"):
@@ -990,7 +1001,8 @@ def make_scenario(args, mission, steps, record):
                 package, profile, mission["terrain"], steps,
                 **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}),
                 **({"retask_cpu_decision": True} if retask_cpu_decision else {}),
-                **({"retask_deferred": True} if getattr(args, "retask_deferred", False) else {}), **tool_options)
+                **({"retask_deferred": True} if retask_deferred else {}),
+                **({"retask_deferred_gpu": True} if retask_deferred_gpu else {}), **tool_options)
         if fixture is not None and cadence_s:
             extra["recorded_cadence_followup"] = True
 
@@ -1474,8 +1486,18 @@ def run(args, *, post, launch=fly):
                 from multidetect.autonomy.x1_sitl_policy import RETASK_CPU_DECISION_MS
 
                 record["contingency_scenario"]["decision_timing"] = {
-                    "basis": "ASSUMED_SIM", "mode": "retask_cpu_decision", "event": "target_found",
-                    "extended_action": "retask", "ticket_and_tool_cap_ms": RETASK_CPU_DECISION_MS,
+                    "basis": "ASSUMED_SIM", "mode": "retask_cpu_decision", "decision_device": "cpu",
+                    "event": "target_found", "extended_action": "retask",
+                    "ticket_and_tool_cap_ms": RETASK_CPU_DECISION_MS,
+                    "http_deadline_margin_ms": 250,
+                }
+            elif getattr(args, "retask_deferred_gpu", False):
+                from multidetect.autonomy.x1_sitl_policy import RETASK_DEFERRED_DECISION_MS
+
+                record["contingency_scenario"]["decision_timing"] = {
+                    "basis": "ASSUMED_SIM", "mode": "retask_deferred_gpu", "decision_device": "gpu",
+                    "event": "target_found", "extended_action": "retask",
+                    "ticket_and_tool_cap_ms": RETASK_DEFERRED_DECISION_MS,
                     "http_deadline_margin_ms": 250,
                 }
             if cadence_s:
@@ -1799,6 +1821,7 @@ def main(argv=None, *, shared_post=None):
     parser.add_argument("--fl17-cpu-decision", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--retask-cpu-decision", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--retask-deferred", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--retask-deferred-gpu", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--decision-constrained-json", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--decision-audit", type=Path, help="append exact decision turns and receipts to JSONL")
     parser.add_argument("--decision-tool-budget", type=int, choices=range(4),
@@ -1859,6 +1882,19 @@ def main(argv=None, *, shared_post=None):
         parser.error("--retask-cpu-decision requires the evidence-follow-event-v2 wire-v2 SITL suite")
     if args.retask_deferred and not args.retask_cpu_decision:
         parser.error("--retask-deferred requires --retask-cpu-decision")
+    if args.retask_deferred_gpu and (
+        args.retask_cpu_decision or args.retask_deferred or args.fl17_cpu_decision
+        or not (
+            shared_post is not None and args.decision_port is not None
+            and args.decision_wire_v2 and args.decision_session_wire_version == 2
+            and args.mission_first_profile == assumptions.RETASK_EVENT_PROFILE_ID
+            and args.perception_tools and args.decision_tool_budget == 2
+            and list(args.inject_fault) == ["target_found"] and args.decision_cadence_s == 0
+            and args.recorded_retask is None
+        )
+    ):
+        parser.error("--retask-deferred-gpu requires the evidence-follow-event-v2 wire-v2 SITL suite "
+                     "(mutually exclusive with --retask-cpu-decision and --retask-deferred)")
     if args.fl17_cpu_decision and not (
         shared_post is not None and args.decision_port is not None
         and args.decision_wire_v2 and args.decision_session_wire_version == 2
