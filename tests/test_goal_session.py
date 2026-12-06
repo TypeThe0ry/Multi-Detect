@@ -83,3 +83,17 @@ def test_running_plan_ticks_do_not_spend_decision_budget():
         assert s.step(GoalObservation()).move is GoalMove.CONTINUE
     assert s.decisions == 0 and len(s.log) == 1
     assert s.step(GoalObservation(plan_finished=True)).move is GoalMove.WAIT
+
+
+def test_returning_ticks_log_once_then_landed():
+    from multidetect.autonomy.goal_session import (
+        Blocker, GoalDecision, GoalMove, GoalObservation, GoalPhase, GoalSession,
+    )
+
+    s = GoalSession(lambda o, x: GoalDecision(GoalMove.RETURN, "r"))
+    s.step(GoalObservation(blocker=Blocker.LOW_ENERGY))
+    for _ in range(50):
+        s.step(GoalObservation())
+    s.step(GoalObservation(landed_home=True))
+    assert s.phase is GoalPhase.COMPLETE
+    assert [r["reason"] for r in s.log] == ["energy/time margin exhausted", "returning", "landed"]

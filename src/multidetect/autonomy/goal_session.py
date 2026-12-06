@@ -96,6 +96,9 @@ class GoalSession:
             if obs.landed_home:
                 self.phase = GoalPhase.COMPLETE
             reason = "landed" if obs.landed_home else "returning"
+            last = self.log[-1] if self.log else None
+            if last and last["move"] == "return" and last["reason"] == reason:
+                return GoalDecision(GoalMove.RETURN, reason)
             return self._note(GoalMove.RETURN, reason, False)
         low = obs.energy_margin_wh is not None and obs.energy_margin_wh <= 0
         late = obs.time_margin_s is not None and obs.time_margin_s <= 0
