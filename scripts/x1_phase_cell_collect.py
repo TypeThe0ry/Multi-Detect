@@ -220,7 +220,16 @@ def _launch(args, output, scope, plan, cell, counter, site_bounds, survey_receip
         lock_root = Path(os.environ.get('RTF_MATRIX_GPU_LOCK_ROOT') or x1_gpu.GPU_LOCK_ROOT)
         lock_root.mkdir(parents=True, exist_ok=True)
         lease = stack.enter_context((lock_root / f'{uuid}.lock').open('ab'))
-        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            receipt = dict(state='WAITING', gpu_index=gpu, gpu_uuid=uuid,
+                           gpu_reason='selected_gpu_lease_lost_after_probe')
+            try:
+                (output / 'GPU-STATUS.json').write_bytes(manifest_bytes(receipt))
+            except OSError:
+                pass  # Preserve the original lease failure if the receipt cannot be written.
+            raise
         admission = collection_guard.x1_start(output, gpu, collection_guard.environment_settings(), uuid)
         (output / 'GPU-ADMISSION.json').write_bytes(manifest_bytes(admission))
         cfg = replace(cfg, requested_image=scope['image_id'], gpu_render=True,
