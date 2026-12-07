@@ -291,3 +291,27 @@ def test_goal_after_landing_is_a_noop_without_goal_mode():
     from multidetect.sim_teacher.x1_scenario import CollectorScenario
 
     assert CollectorScenario((), clearance=None).goal_after_landing({"status": "landed"}) is False
+
+
+def test_goal_acceptance_row_follows_goal_summary_with_home_and_origin(tmp_path):
+    import json
+
+    from scripts.run_x1_autonomy_demo import goal_acceptance_row
+
+    summary = {"message_type": "goal_summary", "status": "goal_complete", "phase": "complete", "fallback": "sent",
+               "decision_latency": {"fallback_preempted_count": 0},
+               "log": [{"move": "return", "reason": "idle budget exhausted", "forced": True, "phase": "returning"}]}
+    package = tmp_path / "package.json"
+    package.write_text(json.dumps({"x1_live_evidence": {"landing_pad": {"radius_m": 16.0}}}))
+    record = {"contingency_scenario": {"live_evidence": {"package_path": str(package)}}}
+    rows = [{"message_type": "x"}, summary]
+    row = goal_acceptance_row(rows, [(0.0, 0.0, 0.0), (3.0, 4.0, 0.0)], record)
+    assert row["message_type"] == "goal_acceptance" and row["verdict"] == "pass"
+    assert row["home_proximity"] == "verified" and row["return_origin"] == "budget_backstop"
+    assert row["landing_offset_m"] == 5.0 and row["home_radius_m"] == 16.0
+    assert "landing_pad.radius_m" in row["home_radius_source"]
+    far = goal_acceptance_row(rows, [(0.0, 0.0, 0.0), (30.0, 40.0, 0.0)], record)
+    assert far["verdict"] == "fail" and far["home_proximity"] == "outside_radius"
+    no_pad = goal_acceptance_row(rows, [(0.0, 0.0, 0.0), (3.0, 4.0, 0.0)], {})
+    assert no_pad["verdict"] == "pass_home_unverified" and no_pad["home_radius_m"] is None
+    assert goal_acceptance_row([{"message_type": "x"}], [], record) is None
