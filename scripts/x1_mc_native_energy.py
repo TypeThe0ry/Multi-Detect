@@ -8,6 +8,8 @@ from pathlib import Path
 from multidetect.autonomy.serialization import strict_json_loads
 from multidetect.sim_teacher.x1_sitl_electrical_counter import (
     MAX_AGE_US,
+    MAX_SPEED,
+    SAME_TICK_RULE,
     ElectricalCounter,
     EscSample,
 )
@@ -127,16 +129,38 @@ def audit_native_energy(
         counter_sample_sha256=reading.get("sample_sha256"),
     )
     start, end = before["hrt_us"], contact["hrt_us"]
-    intervals = []
+    billed = {}
 
     def interval(lo, hi, watts):
         if lo < end and start < hi:
-            intervals.append((lo, hi, watts))
+            billed[lo, hi] = watts
 
-    counter = ElectricalCounter(record_interval=interval)
+    counter_rule = counter_meta.get("counter_rule")
+    if counter_rule not in (None, SAME_TICK_RULE):
+        return unknown("esc_counter_rule_unknown")
+    frame_host = counter_meta.get("frame_received_us")
+    frame_hrt = counter_meta.get("frame_hrt_us")
+    if counter_rule == SAME_TICK_RULE and (
+        type(frame_host) is not int or not 0 < frame_host <= contact["received_us"]
+        or type(frame_hrt) is not int or not counter_source <= frame_hrt <= end
+    ):
+        return unknown("esc_counter_frame_clock_invalid")
+    counter = ElectricalCounter(record_interval=interval, counter_rule=counter_rule)
+
+    def matches_frame(replayed):
+        return (
+            replayed is not None
+            and replayed.source_us == counter_source
+            and replayed.arm_us == reading.get("arm_us")
+            and replayed.sample_sha256 == reading.get("sample_sha256")
+            and (counter_rule is None or replayed.host_us == reading.get("host_us"))
+        )
+
     previous = last_host_us = None
     matched_counter_frame = False
+    checked_versioned_frame = False
     digest = sha256()
+    covered_hi = covered_host_us = None
     # Start with the prearm anchor and replay exactly the collector's billing
     # decisions. Do not difference rounded cumulative upper bounds.
     try:
@@ -144,6 +168,19 @@ def audit_native_energy(
             for line in handle:
                 digest.update(line)
                 burst = strict_json_loads(line, name="ESC raw burst")
+                if covered_hi is not None:
+                    # Stop billing after a known epoch transition or a well-formed later tick.
+                    # Unknown shape before that transition could conceal an endpoint correction.
+                    burst_boot = burst["process_boot_sha256"]
+                    if not isinstance(burst_boot, str) or len(burst_boot) != 64:
+                        return unknown("esc_log_invalid")
+                    if burst_boot != process:
+                        break
+                    status = burst["vehicle_after"]
+                    if len(status) != 3 or any(type(field) is not int for field in status):
+                        return unknown("esc_vehicle_anchor_invalid")
+                    if status[1:] != previous[1:]:
+                        break
                 if burst["process_boot_sha256"] != process:
                     return unknown("esc_process_epoch_mismatch")
                 if burst["vehicle_before"] != previous:
@@ -151,6 +188,10 @@ def audit_native_energy(
                 host_us = burst["end_us"]
                 if type(host_us) is not int or host_us <= (last_host_us or 0):
                     return unknown("esc_receive_clock_invalid")
+                if counter_rule == SAME_TICK_RULE and not checked_versioned_frame and host_us > frame_host:
+                    # Evaluate after the last burst visible at the frame, before applying later corrections.
+                    matched_counter_frame = matches_frame(counter.reading(frame_hrt, frame_host))
+                    checked_versioned_frame = True
                 status = burst["vehicle_after"]
                 if (
                     len(status) != 3
@@ -158,7 +199,19 @@ def audit_native_energy(
                     or (previous is not None and status[0] < previous[0])
                 ):
                     return unknown("esc_vehicle_anchor_invalid")
-                samples = tuple(EscSample(hrt, tuple(speeds)) for hrt, speeds in burst["samples"])
+                raw = burst["samples"]
+                if not isinstance(raw, list):
+                    return unknown("esc_log_invalid")
+                samples = tuple(EscSample(hrt, tuple(speeds)) for hrt, speeds in raw)
+                # Validate the whole boundary burst before using any of its ticks to
+                # rule out a further correction to the final billed interval.
+                if covered_hi is not None and (
+                    any(type(s.hrt_us) is not int or not covered_hi <= s.hrt_us < 2**32 * 1000
+                        or len(s.speed_rad_s) != 4 or any(type(v) is not int or not 0 <= v <= MAX_SPEED
+                                                         for v in s.speed_rad_s) for s in samples)
+                    or any(a.hrt_us > b.hrt_us for a, b in pairwise(samples))
+                ):
+                    return unknown("esc_log_invalid")
                 same_armed_epoch = (
                     previous is not None and previous[1:] == status[1:] and status[1] == 2
                 )
@@ -166,30 +219,38 @@ def audit_native_energy(
                     not same_armed_epoch or abs(status[0] - samples[-1].hrt_us) > MAX_AGE_US
                 ):
                     return unknown("esc_sample_arm_epoch_unbound")
-                if same_armed_epoch and not samples:
+                if covered_hi is None and same_armed_epoch and not samples:
                     counter.mark_gap()
+                if covered_hi is not None:
+                    # Samples after this endpoint cannot contribute to the native action bill.
+                    limit = next((i for i, s in enumerate(samples) if s.hrt_us > covered_hi), len(samples))
+                    tail_ends = limit < len(samples)
+                    samples = samples[:limit]
+                else:
+                    tail_ends = False
                 counter.update(process, status, samples, host_us)
-                if not matched_counter_frame and any(s.hrt_us == counter_source for s in samples):
-                    replayed = counter.reading(counter_source, host_us)
-                    matched_counter_frame = (
-                        replayed is not None
-                        and replayed.source_us == counter_source
-                        and replayed.arm_us == reading.get("arm_us")
-                        and replayed.sample_sha256 == reading.get("sample_sha256")
-                    )
+                if counter_rule is None and not matched_counter_frame and any(
+                    s.hrt_us == counter_source for s in samples
+                ):
+                    matched_counter_frame = matches_frame(counter.reading(counter_source, host_us))
                 previous, last_host_us = status, host_us
-                if intervals and intervals[-1][1] >= end:
-                    # Check validity before any later disarm. Read and hash the
-                    # rest of the log without including its load in the audit.
-                    if counter.reading(intervals[-1][1], host_us) is None:
+                if billed and (hi := next(reversed(billed))[1]) >= end:
+                    # Keep checking for invalidation without making an exact repeat refresh the old tick.
+                    if counter.reading(hi, covered_host_us or host_us) is None:
                         return unknown("esc_counter_epoch_invalid")
-                    for line in handle:
-                        digest.update(line)
-                    break
+                    if counter_rule is None or tail_ends or any(s.hrt_us > hi for s in samples):
+                        break
+                    if covered_hi is None:
+                        covered_hi, covered_host_us = hi, host_us
+            if counter_rule == SAME_TICK_RULE and not checked_versioned_frame:
+                matched_counter_frame = matches_frame(counter.reading(frame_hrt, frame_host))
+            for line in handle:
+                digest.update(line)
     except (KeyError, OSError, TypeError, ValueError, OverflowError):
         return unknown("esc_log_invalid")
     if digest.hexdigest() != esc_log["sha256"]:
         return unknown("esc_log_digest_mismatch")
+    intervals = [(lo, hi, watts) for (lo, hi), watts in billed.items()]
     # Require an actual ESC endpoint at or beyond contact and a pre-command
     # interval start. Do not extrapolate through the terminal boundary.
     if (

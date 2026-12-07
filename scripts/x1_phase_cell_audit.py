@@ -309,6 +309,7 @@ def _verify_attempt(attempt, *, draft_result=None):
     if (bound['status'] != 'bound' or bound['basis'] != 'ASSUMED_SIM' or bound['scope'] != 'SITL-only'
             or bound['applies'] is not False or bound['bounds_sha256'] != counter.sha256
             or bound['review_sha256'] != counter.review_sha256 or bound['generation'] != generation
+            or bound.get('counter_rule') != counter.counter_rule
             or decision['counter_used_wh'] != bound['counter']['used_hj_upper'] / 36.0
             or decision['battery_lower_wh'] != wire['request']['recovery']['b'][0]
             or bound['parameter_sha256'] != parameter_sha
