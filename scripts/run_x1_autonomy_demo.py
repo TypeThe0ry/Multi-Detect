@@ -1222,6 +1222,9 @@ def finish_flight(episode, steps, record):
     from scripts.smoke_airframe_flight import _jsonl, _mav_value
 
     metadata = read_object(episode / "episode.json")
+    expected = (metadata.get("horizon_stabilization") or {}).get("expected_after_failsafe")
+    if expected is not None:
+        record["flight"]["expected_after_failsafe"] = expected
     nominal_mc = record.get("nominal_mc", False)
     mavlink = _jsonl(episode / "mavlink.jsonl") or _jsonl(episode / "mavlink.jsonl.gz")
     scenario = record.get("contingency_scenario", {})

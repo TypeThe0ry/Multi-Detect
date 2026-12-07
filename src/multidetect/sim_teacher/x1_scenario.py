@@ -373,6 +373,58 @@ def _no_fly_observation(samples, since_ns):
     return value
 
 
+class NoFlyFailsafe:
+    """Latch the verified PX4 no-fly transition on the MAVLink reader thread."""
+
+    def __init__(self, peer):
+        self.peer = peer
+        self.fence_sent_ns = None
+        self._breach = self._activation = self._hold_ns = self._rtl = None
+
+    def observe(self, row):
+        kind = row["message_type"]
+        fence_sent_ns = self.fence_sent_ns
+        if self._rtl is not None or fence_sent_ns is None or kind not in {"FENCE_STATUS", "STATUSTEXT", "HEARTBEAT"}:
+            return
+        if (row.get("_source_system"), row.get("_source_component")) != self.peer:
+            return
+        stamp = row.get("receive_monotonic_ns")
+        if type(stamp) is not int or stamp < fence_sent_ns:
+            return
+        if self._breach is not None and self._breach["breach_monotonic_ns"] < fence_sent_ns:
+            self._breach = self._activation = self._hold_ns = None
+        text = row.get("text")
+        if self._activation is None and (breach := _no_fly_observation({kind: row}, fence_sent_ns)):
+            self._breach = {"breach_message_type": breach.pop("message_type"),
+                            "breach_monotonic_ns": stamp, **breach}
+        elif kind == "STATUSTEXT" and isinstance(text, str) and text.startswith("Failsafe activated: entering Hold"):
+            if self._breach is not None and self._breach["breach_monotonic_ns"] < stamp:
+                self._activation, self._hold_ns = stamp, None
+        elif kind == "HEARTBEAT" and self._activation is not None and self._activation < stamp:
+            mode = px4_mode(row.get("custom_mode"))
+            if row.get("system_status") == 5:  # MAV_STATE_CRITICAL
+                if mode == AUTO_LOITER:
+                    self._hold_ns = self._hold_ns or stamp
+                    return
+                if mode == AUTO_RTL and self._hold_ns is not None and self._hold_ns < stamp:
+                    self._rtl = {**self._breach, "fence_sent_monotonic_ns": fence_sent_ns,
+                                 "failsafe_activated_monotonic_ns": self._activation,
+                                 "hold_observed_monotonic_ns": self._hold_ns,
+                                 "failsafe_observed_monotonic_ns": stamp,
+                                 "source": "PX4 MAVLink", "source_system": self.peer[0],
+                                 "source_component": self.peer[1]}
+                    return
+            if self._hold_ns is not None:
+                # Once Hold is confirmed, a non-failsafe heartbeat breaks the sequence.
+                self._activation = self._hold_ns = None
+
+    def before(self, ownership_lost_ns):
+        rtl = self._rtl
+        if rtl is not None and rtl["failsafe_observed_monotonic_ns"] < ownership_lost_ns:
+            return rtl
+        return None
+
+
 class SitlScenarioTransport:
     """A command runner bound to a collector-owned container, plus local observation gates."""
 
@@ -976,6 +1028,7 @@ class CollectorScenario:
         if self.no_fly_enabled:
             if self.terrain is None or self.fence_home_ne is None or not self.fence_steps:
                 raise RuntimeError("no_fly requires the compiled X1 route and DEM datum")
+            self.no_fly_failsafe = NoFlyFailsafe(self.target_peer)
             fence_options = {"fence": SitlFenceMission(connection, reader, self.target_peer, self.heartbeat_lock),
                              "fence_centre": self._fence_centre}
         self.transport = SitlScenarioTransport.in_container(
@@ -1112,7 +1165,11 @@ class CollectorScenario:
         def record(row):
             self.record(row)
             if row["message_type"] == "scenario_injected":
+                if row["fault"] == "no_fly":
+                    self.no_fly_failsafe.fence_sent_ns = row["fence_sent_ns"]
                 self.markers.append(row)
+            elif row["message_type"] == "scenario_restored" and row["fault"] == "no_fly":
+                self.no_fly_failsafe.fence_sent_ns = None
         self.worker.start(self.faults, self.clock, self.transport, record)
 
     def heartbeat(self, send, *args):
