@@ -453,7 +453,8 @@ class SitlVisibleProvider:
                         propulsion_sample=None, propulsion_dynamics_sha256=None, electrical_bounds=None):
         self._trace_process_binding = capability.profile_id == MC_LONG_RETURN_PROFILE
         self.electrical_bounds = electrical_bounds
-        self._electrical = ElectricalCounter() if electrical_bounds is not None else None
+        self._electrical = (ElectricalCounter(counter_rule=electrical_bounds.counter_rule)
+                            if electrical_bounds is not None else None)
         self._electrical_thread = self._electrical_record = None
         self._electrical_last_log = None
         self.cap = capability
@@ -767,6 +768,7 @@ class SitlVisibleProvider:
                         "message_type": "scenario_sitl_electrical_counter", "basis": BASIS, "scope": "SITL-only",
                         "status": reason, "applies": reviewed and evidence is not None,
                         "bounds_sha256": bounds.sha256, "review_sha256": bounds.review_sha256,
+                        **({"counter_rule": bounds.counter_rule} if bounds.counter_rule is not None else {}),
                         "frame_id": stamp.frame_id, "frame_received_us": stamp.received_us,
                         "frame_hrt_us": stamp.hrt_us, "parameter_sha256": stamp.parameter_sha256,
                         "generation": stamp.parameter_generation,

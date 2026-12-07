@@ -2273,6 +2273,8 @@ def test_v3_direct_rtl_start_has_no_loiter(monkeypatch, scenario_id):
 @pytest.mark.parametrize(('mutation', 'rejection'), [
     (None, None),
     ('entry_speed', 'entry_speed_mps_miss'),
+    ('decision_height', 'height_m_miss'),
+    ('prewrite_height', 'height_m_miss'),
     ('frame_mode', 'entry_mode_or_fault_generation_changed'),
     ('late_mode', 'entry_mode_or_fault_generation_changed'),
     ('proof_age', 'entry_proof_stale_at_dispatch'),
@@ -2292,6 +2294,12 @@ def test_v3_direct_rtl_write_and_confirm(monkeypatch, mutation, rejection, scena
     driver.full_pack = True
     driver.cell = driver.scope['cells'][0]
     driver.plan['target']['entry_speed_mps'] = 5.05
+    b4 = scenario_id == scope_api.LONG57_202_V2_SCENARIO
+    if b4:
+        assert driver.cell['height_m'] == [84]
+        driver.plan['target'].update(radius_m=202, height_m=84)
+        driver.stage.update(radius_tolerance_m=3.57, height_tolerance_m=.16, speed_tolerance_mps=1.11,
+                            cross_track_m=.48, start_along_m=123.05, loiter_along_m=202, limit_along_m=277.07)
     driver.provider.parameters.generation = 0
     base_evidence = driver.provider.evidence
     base_read = driver.read_frame
@@ -2322,7 +2330,15 @@ def test_v3_direct_rtl_write_and_confirm(monkeypatch, mutation, rejection, scena
             state.received_monotonic_ns['GLOBAL_POSITION_INT'] = now - 499_000_000
         mode = scenario_api.AUTO_LOITER if precommand and mutation == 'frame_mode' else scenario_api.OFFBOARD
         speed_upper = 4.99 if mutation == 'entry_speed' else 5.05
-        return replace(frame, mode=mode, battery_pct=98, speed_upper_mps=speed_upper), state, now, point, samples
+        height_fail = mutation == ('prewrite_height' if precommand else 'decision_height')
+        if b4:
+            # A singleton is the reviewed point, not a zero-width measured band.
+            radius, height = 202, 84.17 if height_fail else 84.15
+        else:
+            radius = frame.radius_m
+            height = driver.plan['target']['height_m'] + (2 if height_fail else 0)
+        return (replace(frame, radius_m=radius, along_m=radius, height_m=height, mode=mode,
+                        battery_pct=98, speed_upper_mps=speed_upper), state, now, point, samples)
 
     def peer_state():
         mode, ns = heartbeat
@@ -2361,6 +2377,15 @@ def test_v3_direct_rtl_write_and_confirm(monkeypatch, mutation, rejection, scena
             driver.dispatch(10_000)
         assert len(sent) == (mutation == 'ack_denied')
         assert not any(row['message_type'] == 'phase_cell_dispatch_retry' for row in rows)
+        if mutation in ('decision_height', 'prewrite_height'):
+            decision, = [row for row in rows if row['message_type'] == 'phase_cell_decision']
+            assert decision['allowed'] is (mutation == 'prewrite_height')
+            prewrite = [row for row in rows if row['message_type'] == 'phase_cell_precommand_reserve']
+            # The raw-frame geometry veto precedes the pre-write reserve receipt.
+            assert not prewrite
+            assert claim_calls['native'] == (mutation == 'prewrite_height')
+            abort, = [row for row in rows if row['message_type'] == 'phase_cell_abort']
+            assert abort['reason'] == 'height_m_miss' and not abort['dispatched']
         return
 
     driver.dispatch(10_000)

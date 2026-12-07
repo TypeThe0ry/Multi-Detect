@@ -446,7 +446,7 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
             runup=rtl_runup_screen(stage, target, native, direct=True))
     if scope['scenario_id'] in pins.EXPLORATORY_SPEED_SCENARIOS:
         plan['measurement_rationale'] = scope['measurement_rationale']
-    if scope['scenario_id'] == pins.V3C200_SCENARIO:
+    if scope['scenario_id'] in pins.DIRECT_PREDICTION_SCENARIOS:
         # The prediction prices energy; retain the direct protocol's longer time quote if it dominates.
         quote = native_quote(cell, target, stage, native, phase)
         details['native_quote'] = quote
@@ -870,7 +870,7 @@ def generate(args):
         evidence['provenance'] = {**evidence['provenance'],
             'staging.native_time_upper_s': 'sum of the four path-time bounds in the plan energy_prediction',
             'staging.native_energy_upper_wh': 'E_pred with exact archived means and path times in the plan'}
-    if scenario_id == pins.V3C200_SCENARIO:
+    if scenario_id in pins.DIRECT_PREDICTION_SCENARIOS:
         evidence['provenance'].update({
             'staging.cross_track_m': 'unchanged v3b limit of 0.48 m, pinned in scope',
             'staging.native_time_upper_s': 'maximum of the measured-phase time estimate and the direct RTL native quote',

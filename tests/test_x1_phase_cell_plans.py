@@ -3,6 +3,7 @@
 from fractions import Fraction
 from io import BytesIO
 from math import ceil
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -27,7 +28,7 @@ def inputs():
 
 @pytest.mark.parametrize(('scenario', 'expected_count'), [
     (pins.SCENARIO, 24), (pins.FULL_SCENARIO, 24), (pins.LONG200_SCENARIO, 3), (pins.V3_SCENARIO, 4), (pins.V3B_SCENARIO, 4),
-    (pins.V3C200_SCENARIO, 2),
+    (pins.V3C200_SCENARIO, 2), (pins.LONG57_202_V2_SCENARIO, 1),
 ])
 def test_all_cells_are_deterministic_and_validate_with_collector(inputs, tmp_path, scenario, expected_count):
     _, *derivation = inputs
@@ -336,3 +337,72 @@ def test_v3c200_pins_geometry_and_rederives_prediction(inputs):
         ):
             with pytest.raises(ValueError, match=error):
                 pins.plan_cell({**plan, field: value}, scope)
+
+
+def test_counter_v2_binds_source_and_retains_v1_manifests(tmp_path):
+    from multidetect.sim_teacher import x1_sitl_electrical_counter as counter
+
+    for scenario, path in pins.COUNTER_PATHS.items():
+        scope = pins.checked_scope(scenario_id=scenario)
+        expected = pins.generate_counter(scope)
+        assert path.read_bytes() == pins.manifest_bytes(expected)
+        bound = pins.check_counter(path, scope)
+        if scenario not in pins.COUNTER_V2_SCENARIOS:
+            assert expected['schema'] == counter.SCHEMA
+            assert bound.counter_rule is None
+            continue
+        assert expected['schema'] == counter.SCHEMA_V2
+        assert expected['producer_source_sha256'] == pins.digest(Path(counter.__file__).read_bytes())
+        assert bound.counter_rule == counter.SAME_TICK_RULE and bound.review_sha256 is None
+        changed = tmp_path / 'counter.json'
+        changed.write_bytes(pins.manifest_bytes({**expected, 'producer_source_sha256': '0' * 64}))
+        with pytest.raises(ValueError, match='differ from the generated'):
+            pins.check_counter(changed, scope)
+
+
+def test_b4_counter_review_binding_and_measurement_readback(tmp_path):
+    from multidetect.sim_teacher import x1_sitl_electrical_counter as counter
+    from scripts import x1_phase_cell_scenario as scenario
+
+    scenario_id = pins.LONG57_202_V2_SCENARIO
+    scope = pins.checked_scope(scenario_id=scenario_id)
+    assert scope['counter_rule'] == counter.SAME_TICK_RULE
+    assert scope['staging_cross_track_m'] == .48
+    assert scope['staging_command_speed_mps'] == 5.12
+    assert scope['cells'] == [dict(cell_id='rtl-202-v2-h1-v1', action='return', radius_m=[202],
+                                  height_m=[84], entry_speed_mps=[5, 5.05, 5.1])]
+    counter_path = pins.COUNTER_PATHS[scenario_id]
+    bounds = pins.check_counter(counter_path, scope)
+    assert bounds.review_sha256 is None
+    assert bounds.template_sha256 == pins.digest(pins.SCOPE_PATHS[scenario_id].read_bytes())
+    assert bounds.scope_sha256 == scope['scope_sha256']
+
+    # Loader contract only: review bytes exist only in memory during the test.
+    def with_review(bounds_sha256):
+        data = pins.manifest_bytes(dict(schema=counter.REVIEW_SCHEMA_V2, basis='ASSUMED_SIM',
+            scope='SITL-only', decision='approved', bounds_sha256=bounds_sha256))
+        return SimpleNamespace(read_bytes=counter_path.read_bytes,
+                               with_suffix=lambda _: SimpleNamespace(read_bytes=lambda: data)), data
+
+    prior_sha = pins.digest(pins.COUNTER_PATHS[pins.LONG57_202_SCENARIO].read_bytes())
+    mismatched, _ = with_review(prior_sha)
+    with pytest.raises(ValueError, match='does not approve the generated manifest digest'):
+        counter.load_bounds(mismatched, pins.generate_counter(scope))
+    matched, review_bytes = with_review(bounds.sha256)
+    bound = counter.load_bounds(matched, pins.generate_counter(scope))
+    assert bound.review_sha256 == pins.digest(review_bytes)
+    terrain = SimpleNamespace(sample_local=lambda *_: SimpleNamespace(elevation_m=318.23))
+    readback = scenario.MeasurementReadbacks(scope, (pins.ROOT / pins.LEGACY.template).read_bytes(),
+                                             pins.AIRFRAME_PATH.read_bytes(), bound, terrain, 'offline-fixture')
+    assert readback.electrical_bounds is bound
+    assert readback._electrical._counter_rule == counter.SAME_TICK_RULE
+
+
+def test_b4_unsigned_collection_stops_before_launch(tmp_path, monkeypatch):
+    from scripts import x1_phase_cell_collect as collect
+
+    monkeypatch.setattr(collect, '_launch', lambda *_: pytest.fail('unsigned scope reached launch'))
+    _, result = collect.collect(SimpleNamespace(output=tmp_path / 'attempt', enable_sitl_phase_cell=True,
+        scenario_id=pins.LONG57_202_V2_SCENARIO, cell_id='rtl-202-v2-h1-v1', counter=None))
+    assert result['status'] == 'aborted'
+    assert result['reason'] == 'ValueError: phase_cell_prediction_counter_review_required'

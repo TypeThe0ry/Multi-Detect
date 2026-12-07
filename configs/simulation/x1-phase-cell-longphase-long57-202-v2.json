@@ -1,0 +1,126 @@
+{
+  "schema": "x1.phase-cell-scope.v1",
+  "basis": "ASSUMED_SIM",
+  "scope": "SITL-only",
+  "scenario_id": "mc-return-longphase-long57-202-v2",
+  "profile_id": "x1-mc-return-longphase-long57-202-v2-v1",
+  "purpose": "measurement-only",
+  "source_report_sha256": "717faee97ef9e6cb338171db97e40eb3c960288dfad3d43106542026c31e78d2",
+  "world": "rw_farm_iowa_w6km__clear_noon",
+  "world_sha256": "4e09aa4febff6b78568201a94bc4552ac5bbc6420f2c128d0784e1845bb9999c",
+  "image_id": "sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d",
+  "px4_commit": "83c4f4e580558816f0e398918f66358988004696",
+  "dem_sha256": "4bb6d4a0d3bf3bd6adaf512af722135bbf99448907161a328326a0d620a97cae",
+  "airframe_profile_sha256": "5e9609a9f32c216b204185d1ef56fdb59af3056eb76a28b85ad8306c3c80997c",
+  "inherited_physical_inputs": {
+    "scenario_id": "rw_farm_iowa_w6km__clear_noon",
+    "scenario_sha256": "fb63bb40349c2d5f7ccb40a881354b7d801d9d0571a710bcf566cc16069d0428",
+    "runtime_sha256": "99ba5c5077af363082a762e90ebaefb1e89711601cd3ef2ced080e1f5ba80448",
+    "truth_sha256": "a1d005b5ebf8ef3b23d1f7783677b96f79f95efc106c029dd5586559f42ae69a",
+    "site_profile_sha256": "430d661c488f94589f355e12696c14013e5bcf307323311554242b3c8ba38f4f",
+    "seed": 91000,
+    "package_sha256": "601357dcad69f11f32a679afe58fec5063bd95d85d17ac9fc2de9b5809278aba",
+    "schedule_sha256": "6bfb093ba742925d2b56a9ab0eb3fb976fd436ebf58c4e1b5b5fff691fd23625",
+    "px4_profile": "pinned",
+    "home_ne_amsl_m": [
+      0.0,
+      0.0,
+      318.23
+    ],
+    "long57_template_sha256": "799810c7930935aaf63010c978ef515dbe7775a8ea58213f559be43aac41bb72"
+  },
+  "parameters": {
+    "RTL_TYPE": 0,
+    "RTL_CONE_ANG": 0,
+    "RTL_LAND_DELAY": 0,
+    "RTL_DESCEND_ALT": 73,
+    "MPC_XY_CRUISE": 5.0,
+    "MPC_Z_V_AUTO_DN": 1.5,
+    "MPC_LAND_SPEED": 0.7,
+    "NAV_ACC_RAD": 2.0,
+    "FW_AIRSPD_MIN": 12,
+    "FW_AIRSPD_TRIM": 15,
+    "FW_AIRSPD_MAX": 18,
+    "MPC_XY_VEL_MAX": 5.5,
+    "MPC_ACC_HOR": 3.0,
+    "MPC_ACC_HOR_MAX": 5.0,
+    "MPC_JERK_AUTO": 4.0,
+    "MPC_TILTMAX_AIR": 45.0,
+    "MPC_LAND_ALT1": 10.0,
+    "MPC_LAND_ALT3": 1.0,
+    "MPC_LAND_CRWL": 0.3,
+    "RTL_RETURN_ALT": 73
+  },
+  "pad": {
+    "radius_m": 16,
+    "elevation_error_m": 13.0
+  },
+  "approved_reserve_source": "601357dcad69f11f32a679afe58fec5063bd95d85d17ac9fc2de9b5809278aba",
+  "cells": [
+    {
+      "cell_id": "rtl-202-v2-h1-v1",
+      "action": "return",
+      "radius_m": [
+        202
+      ],
+      "height_m": [
+        84
+      ],
+      "entry_speed_mps": [
+        5,
+        5.05,
+        5.1
+      ]
+    }
+  ],
+  "land_controls": [],
+  "initial_battery": {
+    "mode": "nominal_full_pack",
+    "staging_not_before_ms": 20000,
+    "nominal_drain_s": 1800,
+    "nominal_floor_pct": 50
+  },
+  "measurement_energy_gate": {
+    "rule": "native_energy_prediction",
+    "floor_wh": 47.52,
+    "energy_multiplier": 1.25,
+    "predicate": "fresh battery.b[0] - process-bound ESC counter used_wh_upper > max(floor_wh, energy_multiplier * staging.native_energy_upper_wh)",
+    "rationale": "The 47.52 Wh floor is pinned. The compute line changed the multiplier from 1.5 to 1.25 after observing that 1.5 would likely reject all three cells. The screening result informed the choice, so the multiplier was not independently set beforehand. E_pred is already an upper bound. The 1.25 multiplier covers only model error in the 200 m extrapolation. This gate is for SITL model measurement only."
+  },
+  "prediction_policy": {
+    "progress_mps": 3.9,
+    "headwind_mps": 0,
+    "path_margin_m": 1,
+    "phase_time_multiplier": 1.1,
+    "archive_sha256": "9e5ec99282cbab0cfe145e1fe76fc1613e6d50e1c887fc7cef269ced203b95f4",
+    "source_results": {
+      "phasecell-rtl-r1-h1-v1-20261206T170800Z": "bf0e0ad0fba8018341763ea882476973a49620e2232d11f2664f2f23e5e4c2a3",
+      "phasecell-rtl-r1-h1-v2-20261206T171549Z": "637e4848b4faf74e54aaad093d020e059b4648b685fec772992017a43955ddd9",
+      "phasecell-rtl-r1-h2-v1-20261206T195633Z": "24c60edbef761306a70c61c2ac74b727e7584888c313f788ea89f70a607bd29b",
+      "phasecell-rtl-r1-h2-v2-20261206T185042Z": "5a8f2010a8828a7de8bf0087389ea65cc36c582317c96e4e6ff195252a47ea71",
+      "phasecell-rtl-r2-h1-v1-20261206T190620Z": "16ec7a6fa1519217e464c459c76d48dfd9b552a4fb65c88e910b7d37b4be4294",
+      "phasecell-rtl-r2-h1-v2-20261206T200137Z": "5ddcd923d55f169044fa885b8428ff4a82db450ea441c3fe614434169a205c64",
+      "phasecell-rtl-r2-h2-v2-20261206T192328Z": "61300f50a23ae5cd894c580468e8dc5f6d3c9b6e5dc53cbbbe8503aeb480b47e"
+    }
+  },
+  "handover": {
+    "protocol": "offboard-direct-rtl-v1",
+    "command": 20,
+    "mode_before": [
+      6,
+      0
+    ],
+    "mode_after": [
+      4,
+      5
+    ],
+    "max_proof_age_ms": 500,
+    "native_sends": 1,
+    "retries": 0
+  },
+  "staging_command_speed_mps": 5.12,
+  "measurement_rationale": "Alternate SITL counter-v2 geometry holdout; select before any holdout result. Test the unmeasured 5.12 m/s OFFBOARD command at 202 m and 84 m, retaining the 0.48 m cross-track limit, [5.00, 5.10] m/s admission bin and both exact frame checks. A measurement above the frozen 5.05 m/s evaluation ceiling does not test the fit. No retry/re-tune after a measurement miss, fence stop or energy shortfall. The inherited 1.25 multiplier was chosen after screening the prior 200 m scope.",
+  "counter_rule": "same-hrt-bounded-per-motor-max-v2",
+  "staging_cross_track_m": 0.48,
+  "scope_sha256": "c2057583299f7bb12581fbdda27a37c26375a811dc680cfc755a717c57223f34"
+}

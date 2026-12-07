@@ -143,3 +143,94 @@ def test_native_energy_audit_bills_observed_intervals_or_keeps_unknown(tmp_path,
             assert metrics["braking"]["billed_interval_hrt_us"] == [50_000, 90_000]
             assert metrics["terminal"]["billed_interval_hrt_us"] == [50_000, 90_000]
             assert sum(m["energy_upper_hj"] for m in metrics.values()) >= out["energy_upper_hj"]
+
+
+@pytest.mark.parametrize("late_speed", [608, 609])
+@pytest.mark.parametrize("tail", [None, "malformed_endpoint", "malformed_later",
+                                   "regresses_in_later_burst", "unrelated_after_later_tick"])
+def test_replay_revises_last_billed_tick_across_bursts(tmp_path, late_speed, tail):
+    boot = "b" * 64
+    before = {"received_us": 259_000, "hrt_us": 154_000, "process_boot_sha256": boot}
+    contact = {"received_us": 270_000, "hrt_us": 157_000, "process_boot_sha256": boot}
+    from multidetect.sim_teacher.x1_sitl_electrical_counter import SAME_TICK_RULE
+
+    meta = dict(counter_rule=SAME_TICK_RULE, bounds_sha256="a" * 64, raw_voltage_v=15.4, raw_voltage_source_us=152_000,
+                frame_hrt_us=154_000, frame_received_us=259_000,
+                counter=dict(process_boot_sha256=boot, source_us=154_000, arm_us=20_000, host_us=258_000,
+                             sample_sha256=sha256(''.join(f'{t}:(500, 500, 500, 500)\n'
+                                                        for t in range(30_000, 154_001, 4_000)).encode()).hexdigest()))
+    statuses = [[10_000, 1, 0], [25_000, 2, 20_000], [158_000, 2, 20_000], [165_000, 2, 20_000]]
+    path = tmp_path / "esc.jsonl"
+
+    def replay(first, second):
+        batches = [[], [], [[t, [500] * 4] for t in range(30_000, 154_001, 4_000)] + [[158_000, [first] * 4]],
+                   [[158_000, [second] * 4], [162_000, [600] * 4]]]
+        if tail == "malformed_endpoint":
+            batches[-1] = {"correction": batches[-1][0]}
+        elif tail == "malformed_later":
+            batches[-1] = [[162_000, [600, 600, 600]]]
+        elif tail == "regresses_in_later_burst":
+            batches[-1] = [batches[-1][1], batches[-1][0]]
+        elif tail == "unrelated_after_later_tick":
+            batches[-1] = batches[-1][1:]
+        raw = "".join(json.dumps(dict(process_boot_sha256=boot, end_us=100_000 + status[0],
+                                      vehicle_before=statuses[i - 1] if i else None,
+                                      vehicle_after=status, samples=batches[i])) + "\n"
+                      for i, status in enumerate(statuses)).encode()
+        if tail == "unrelated_after_later_tick":
+            raw += b"not-json\n"
+        path.write_bytes(raw)
+        return audit_native_energy(dict(state="certified", touchdown_sample=contact), [before, contact],
+                                   action="land-now", sent_ns=260_000_000, counter_meta=meta,
+                                   esc_log=dict(path=str(path), sha256=sha256(raw).hexdigest()))
+
+    merged = replay(600, late_speed)
+    if tail in {"malformed_endpoint", "malformed_later", "regresses_in_later_burst"}:
+        assert merged["state"] == "unknown" and merged["reason"] == "esc_log_invalid"
+    elif tail == "unrelated_after_later_tick":
+        assert merged["state"] == "covered" and merged["interval_count"] == 1
+        assert merged["peak_pack_power_upper_w"] == replay(600, 600)["peak_pack_power_upper_w"]
+    elif late_speed == 609:
+        assert merged["state"] == "unknown" and merged["reason"] == "esc_counter_epoch_invalid"
+    else:
+        assert merged["state"] == "covered" and merged["interval_count"] == 1
+        assert merged["billed_interval_hrt_us"] == [154_000, 158_000]
+        assert merged["peak_pack_power_upper_w"] == replay(608, 608)["peak_pack_power_upper_w"]
+        assert merged["peak_pack_power_upper_w"] > replay(600, 600)["peak_pack_power_upper_w"]
+
+
+@pytest.mark.parametrize('correction_host, claimed_speed, covered', [
+    (105_000, 508, True),
+    (105_000, 500, False),
+    (108_000, 500, True),
+    (108_000, 508, False),
+])
+def test_v2_audit_binds_the_counter_version_visible_at_frame(tmp_path, correction_host, claimed_speed, covered):
+    from multidetect.sim_teacher.x1_sitl_electrical_counter import SAME_TICK_RULE
+
+    boot = 'b' * 64
+    status = [[10_000, 1, 0], [20_000, 2, 20_000], [40_000, 2, 20_000],
+              [42_000, 2, 20_000], [70_000, 2, 20_000]]
+    approach = dict(received_us=106_000, hrt_us=45_000, process_boot_sha256=boot)
+    contact = dict(received_us=130_000, hrt_us=68_000, process_boot_sha256=boot)
+    batches = [[], [], [[40_000, [500] * 4]], [[40_000, [508] * 4]],
+               [[50_000, [500] * 4], [70_000, [500] * 4]]]
+    raw = ''.join(json.dumps(dict(process_boot_sha256=boot, end_us=host,
+                                  vehicle_before=status[i - 1] if i else None,
+                                  vehicle_after=status[i], samples=batch)) + '\n'
+                  for i, (host, batch) in enumerate(zip(
+                      [70_000, 80_000, 100_000, correction_host, 131_000], batches, strict=True))).encode()
+    path = tmp_path / 'esc.jsonl'
+    path.write_bytes(raw)
+    meta = dict(counter_rule=SAME_TICK_RULE, bounds_sha256='a' * 64,
+                raw_voltage_v=15.4, raw_voltage_source_us=44_000,
+                frame_hrt_us=45_000, frame_received_us=106_000,
+                counter=dict(process_boot_sha256=boot, source_us=40_000, host_us=100_000, arm_us=20_000,
+                             sample_sha256=sha256(f'40000:{(claimed_speed,) * 4}\n'.encode()).hexdigest()))
+    result = audit_native_energy(dict(state='certified', touchdown_sample=contact), [approach, contact],
+                                 action='land-now', sent_ns=107_000_000, counter_meta=meta,
+                                 esc_log=dict(path=str(path), sha256=sha256(raw).hexdigest()))
+    if covered:
+        assert result['state'] == 'covered'
+    else:
+        assert result['reason'] == 'esc_replay_does_not_match_counter_frame'

@@ -392,3 +392,110 @@ def test_interval_histogram_is_kept_for_the_review_record():
     assert reading.dt_hist == (0, 2, 1, 1, 1)  # 4.0 ms, 4.1 ms | 7.9 ms | 44 ms | 220 ms
     assert counter.manifest(template_sha256="a" * 64, scope_sha256="b" * 64, schedule_sha256="c" * 64,
                             image_id="x")["model"]["step_max_us"] == 20_000
+
+
+@pytest.mark.parametrize("dt_us", [4_000, 32_000, 120_000])
+def test_same_tick_merge_reprices_one_interval_and_matches_premerged_input(dt_us):
+    def run(at_tick, *, split_bursts=False):
+        intervals = {}
+
+        def record(lo, hi, watts):
+            intervals[lo, hi] = watts
+
+        model = counter.ElectricalCounter(record_interval=record, counter_rule=counter.SAME_TICK_RULE)
+        boot, arm, tick = "1:3", 20_000, 144_000 + dt_us
+        model.update(boot, (arm - 4000, 1, 0), (), 10)
+        model.update(boot, (tick, 2, arm), (*[sample(t, 580) for t in range(24_000, 144_001, 4000)], at_tick[0]), 20)
+        before = model.reading(tick, 20)
+        model.update(boot, (tick, 2, arm), at_tick[1:], 30 if split_bursts else 20)
+        assert model.reading(tick, 20) == before or not split_bursts
+        model.update(boot, (tick + 4000, 2, arm), (sample(tick + 4000, 595),), 40)
+        return model.reading(tick + 4000, 40), intervals
+
+    tick = 144_000 + dt_us
+    first = counter.EscSample(tick, (750, 735, 750, 735))
+    second = counter.EscSample(tick, (742, 743, 751, 733))
+    merged = counter.EscSample(tick, (750, 743, 751, 735))
+    actual, bill = run((first, second), split_bursts=True)
+    assert (actual, bill) == run((merged,)) == run((second, first, first, second))
+    legacy, old_bill = run((first, first))
+    assert (legacy, old_bill) == run((first,))  # exact repeats keep the old trace and counters
+    assert list(bill) == list(old_bill) and (144_000, tick) in bill
+    assert all(bill[key] >= old_bill[key] for key in bill)
+    if dt_us == 4_000:
+        assert bill[144_000, tick] > old_bill[144_000, tick]
+        assert bill[tick, tick + 4000] > old_bill[tick, tick + 4000]
+    assert actual.used_hj_upper >= legacy.used_hj_upper
+    assert actual.used_mah_upper >= legacy.used_mah_upper
+    assert actual.dt_hist == legacy.dt_hist and actual.samples == legacy.samples == 33
+
+
+@pytest.mark.parametrize(("speeds", "covered"), [
+    ((708, 692, 700, 704), True),
+    ((708.01, 692, 700, 704), False),  # Fractional values are invalid on the ESC wire.
+    ((709, 692, 700, 704), False),     # First representable spread above the limit.
+])
+def test_same_tick_merge_limit_through_integer_esc_schema(speeds, covered):
+    model = counter.ElectricalCounter(counter_rule=counter.SAME_TICK_RULE)
+    model.update("1:3", (16_000, 1, 0), (), 10)
+    model.update("1:3", (24_000, 2, 20_000), (sample(20_000, 700), sample(24_000, 700)), 20)
+    model.update("1:3", (24_000, 2, 20_000), (counter.EscSample(24_000, speeds),), 30)
+    model.update("1:3", (28_000, 2, 20_000), (sample(28_000, 700),), 40)
+    reading = model.reading(28_000, 40)
+    assert (reading is not None) == covered
+    if covered:
+        assert reading.samples == 3
+
+
+@pytest.mark.parametrize("readings", [
+    (counter.EscSample(24_000, (700, 709, 700, 700)),),
+    (sample(24_000, 704), sample(24_000, 709)),
+    (sample(23_999, 700),),
+])
+def test_same_tick_merge_still_rejects_conflict_or_backward_hrt(readings):
+    model = counter.ElectricalCounter(counter_rule=counter.SAME_TICK_RULE)
+    model.update("1:3", (16_000, 1, 0), (), 10)
+    model.update("1:3", (24_000, 2, 20_000), (sample(20_000, 700), sample(24_000, 700)), 20)
+    assert model.reading(24_000, 20)
+    model.update("1:3", (24_000, 2, 20_000), readings, 30)
+    model.update("1:3", (28_000, 2, 20_000), (sample(28_000, 700),), 40)
+    assert model.reading(28_000, 40) is None
+
+
+def test_same_tick_merge_preserves_pending_gap_and_arm_tick_has_no_interval():
+    intervals = {}
+    model = counter.ElectricalCounter(record_interval=lambda lo, hi, watts: intervals.update({(lo, hi): watts}),
+                                      counter_rule=counter.SAME_TICK_RULE)
+    model.update("1:3", (16_000, 1, 0), (), 10)
+    model.update("1:3", (20_000, 2, 20_000), (sample(20_000, 700), sample(20_000, 708)), 20)
+    assert not intervals and not any(model.reading(20_000, 20).dt_hist)
+    model.mark_gap()
+    model.update("1:3", (20_000, 2, 20_000), (sample(20_000, 707),), 30)
+    assert model.reading(20_000, 30) is None
+    model.update("1:3", (24_000, 2, 20_000), (sample(24_000, 700),), 40)
+    assert intervals == {(20_000, 24_000): counter._load((counter.MAX_SPEED,) * 4)[0]}
+
+
+
+def test_late_same_tick_correction_cannot_extend_host_freshness():
+    model = counter.ElectricalCounter(counter_rule=counter.SAME_TICK_RULE)
+    model.update("1:3", (16_000, 1, 0), (), 10)
+    model.update("1:3", (24_000, 2, 20_000), (sample(20_000, 700), sample(24_000, 700)), 20)
+    first = model.reading(24_000, 20)
+    model.update("1:3", (24_000, 2, 20_000), (sample(24_000, 708),), 30)
+    corrected = model.reading(24_000, 30)
+    assert model.reading(24_000, 20) == first
+    assert corrected.sample_sha256 != first.sample_sha256
+    assert corrected.host_us == first.host_us == 20
+    assert model.reading(24_000, 21 + counter.MAX_AGE_US) is None
+
+
+def test_legacy_policy_still_rejects_small_nonidentical_same_tick():
+    model = counter.ElectricalCounter()
+    boot = 'b' * 64
+    model.update(boot, (10_000, 1, 0), (), 100_000)
+    model.update(boot, (20_000, 2, 20_000), (), 104_000)
+    model.update(boot, (32_000, 2, 20_000), (counter.EscSample(30_000, (500,) * 4),), 108_000)
+    assert model.reading(30_000, 108_000) is not None
+    model.update(boot, (34_000, 2, 20_000), (counter.EscSample(30_000, (501,) * 4),), 112_000)
+    assert model.reading(30_000, 112_000) is None
