@@ -19,8 +19,12 @@ from .x1_motor_electrical import (
 BASIS = "ASSUMED_SIM"
 SCHEMA = "x1.sitl-electrical-counter.v1"
 REVIEW_SCHEMA = "x1.sitl-electrical-counter-review.v1"
+SCHEMA_V2 = "x1.sitl-electrical-counter.v2"
+REVIEW_SCHEMA_V2 = "x1.sitl-electrical-counter-review.v2"
+SAME_TICK_RULE = "same-hrt-bounded-per-motor-max-v2"
 ENV = "FL17_ELECTRICAL_BOUNDS"
 STEP_US = 4000
+SAME_TICK_MAX_DELTA_RAD_S = 8
 # Measured esc_status publication in the X1 SITL image (12-05 flight, 5856 samples): 12 ms 71%, 16 ms 11%, 8 ms 9%; the
 # poll-to-poll gaps are ~210 ms. A normal step is 0 < dt <= STEP_MAX_US (ASSUMED_SIM: no command spike inside it).
 STEP_MAX_US = 20_000
@@ -44,8 +48,11 @@ DEMAND = MotorElectricalParams(kv_rpm_per_v=880, rm_ohm=.15, i0_a=1, esc_eff=.9,
                                pack_internal_resistance_ohm=0, pack_max_discharge_c=20, pack=PACK)
 
 
-def manifest(*, template_sha256, scope_sha256, schedule_sha256, image_id, profile_id=MC_LONG_RETURN_PROFILE):
-    return {
+def manifest(*, template_sha256, scope_sha256, schedule_sha256, image_id,
+             profile_id=MC_LONG_RETURN_PROFILE, counter_rule=None):
+    if counter_rule not in (None, SAME_TICK_RULE):
+        raise ValueError("unknown electrical counter rule")
+    doc = {
         "schema": SCHEMA, "basis": BASIS, "scope": "SITL-only",
         "profile_id": profile_id, "template_sha256": template_sha256,
         "scope_sha256": scope_sha256, "schedule_sha256": schedule_sha256, "image_id": image_id,
@@ -68,6 +75,11 @@ def manifest(*, template_sha256, scope_sha256, schedule_sha256, image_id, profil
             "soc_policy": "verified_same_generation_simulator_fault_floor",
         },
     }
+    if counter_rule == SAME_TICK_RULE:
+        doc["schema"] = SCHEMA_V2
+        doc["counter_rule"] = counter_rule
+        doc["producer_source_sha256"] = sha256(Path(__file__).read_bytes()).hexdigest()
+    return doc
 
 
 @dataclass(frozen=True)
@@ -77,6 +89,7 @@ class CounterBounds:
     scope_sha256: str
     image_id: str
     review_sha256: str | None
+    counter_rule: str | None = None
 
 
 def load_bounds(path: Path, expected: dict) -> CounterBounds:
@@ -91,12 +104,13 @@ def load_bounds(path: Path, expected: dict) -> CounterBounds:
         review_digest = None  # A generated but unreviewed manifest is diagnostic only.
     else:
         verdict = strict_json_loads(review_data, name=str(review))
-        if verdict != {"schema": REVIEW_SCHEMA, "basis": BASIS, "scope": "SITL-only",
+        schema = REVIEW_SCHEMA_V2 if expected["schema"] == SCHEMA_V2 else REVIEW_SCHEMA
+        if verdict != {"schema": schema, "basis": BASIS, "scope": "SITL-only",
                        "bounds_sha256": digest, "decision": "approved"}:
             raise ValueError("electrical counter review does not approve the generated manifest digest")
         review_digest = sha256(review_data).hexdigest()
     return CounterBounds(digest, expected["template_sha256"], expected["scope_sha256"],
-                         expected["image_id"], review_digest)
+                         expected["image_id"], review_digest, expected.get("counter_rule"))
 
 
 def manifest_bytes(document: dict) -> bytes:
@@ -202,7 +216,11 @@ def _load(speed):
 class ElectricalCounter:
     """Single boot and single pre-arm-observed epoch. Totals never reset on fault edges."""
 
-    def __init__(self, *, record_interval=None):
+    def __init__(self, *, record_interval=None, counter_rule=None):
+        if counter_rule not in (None, SAME_TICK_RULE):
+            raise ValueError("unknown electrical counter rule")
+        self._counter_rule = counter_rule
+        # The recorder upserts by (lo, hi): a same-tick reading can reprice the last interval.
         self._ceiling = _load((MAX_SPEED,) * 4)
         self._boot = self._arm = self._last = None
         self._prearm = False
@@ -215,6 +233,8 @@ class ElectricalCounter:
         self._samples = 0
         self._high = [0, 0]
         self._trace = sha256()
+        self._before_last = None
+        self._tick_min = None
         self._history = deque(maxlen=256)
         self._record_interval = record_interval
 
@@ -255,62 +275,95 @@ class ElectricalCounter:
             if sample.hrt_us < arm_us:
                 continue
             previous = self._last
-            if previous is not None and sample.hrt_us <= previous[0].hrt_us:
-                if sample == previous[0]:  # first read of the next burst can repeat
-                    continue
+            if previous is not None and sample.hrt_us < previous[0].hrt_us:
                 self.invalidate()
                 return
-            # The bridge truncates Gazebo's floating-point command into int32.
-            speed_upper = tuple(min(x + 1, MAX_SPEED) for x in sample.speed_rad_s)
-            demand = _load(speed_upper)
-            dt_us = sample.hrt_us - (previous[0].hrt_us if previous else arm_us)
-            # Per-motor upper bound on the REAL speed: the command, or the previous real bound decayed by tau_down.
-            if previous is None or dt_us <= 0:
-                decayed = speed_upper
-            else:
-                keep = exp(-dt_us / MOTOR_TAU_DOWN_US)
-                decayed = tuple(max(a, min(ceil(b * keep) + 1, MAX_SPEED))
-                                for a, b in zip(speed_upper, previous[3], strict=True))
-            real_upper = decayed
-            if not self._gap and previous is not None and 0 < dt_us <= STEP_MAX_US:
-                # The real speed runs from its start-of-interval bound down to the decayed one: bill the higher.
-                power, current = (max(a, b, c, d) for a, b, c, d in zip(
-                    previous[1][:2], demand[:2], _load(decayed)[:2], _load(previous[3])[:2], strict=True))
-            elif not self._gap and previous is not None and 0 < dt_us <= GAP_LAG_MAX_US:
-                # The real speed at the previous sample may still be above its command (decay from earlier,
-                # higher commands), and an unseen command inside the gap can only raise it through the up-lag.
-                start = tuple(max(a, b, c) for a, b, c in zip(previous[3], previous[2], speed_upper, strict=True))
-                rise = 1.0 - exp(-dt_us / MOTOR_TAU_UP_US)
-                lagged = tuple(min(ceil(b + (MAX_SPEED - b) * rise) + 1, MAX_SPEED) for b in start)
-                gap = _load(lagged)
-                power, current = (max(a, b, c) for a, b, c in zip(previous[1][:2], demand[:2], gap[:2], strict=True))
+            if previous is not None and sample.hrt_us == previous[0].hrt_us:
+                if sample == previous[0]:  # first read of the next burst can repeat
+                    continue
+                if self._counter_rule != SAME_TICK_RULE:
+                    self.invalidate()
+                    return
+                lower = tuple(map(min, self._tick_min, sample.speed_rad_s))
+                upper = tuple(map(max, previous[0].speed_rad_s, sample.speed_rad_s))
+                if any(hi - lo > SAME_TICK_MAX_DELTA_RAD_S
+                       for lo, hi in zip(lower, upper, strict=True)):
+                    self.invalidate()
+                    return
+                self._tick_min = lower
+                if upper != previous[0].speed_rad_s:
+                    self._bill_tick(EscSample(sample.hrt_us, upper), host_us, replace=True)
+                continue
+            self._tick_min = sample.speed_rad_s
+            self._before_last = previous, self._gap, tuple(self._integral), self._trace, self._no_root
+            self._bill_tick(sample, host_us)
+
+    def _bill_tick(self, sample, host_us, *, replace=False):
+        previous, incoming_gap, integral, trace, no_root = self._before_last
+        # The bridge truncates Gazebo's floating-point command into int32.
+        speed_upper = tuple(min(x + 1, MAX_SPEED) for x in sample.speed_rad_s)
+        demand = _load(speed_upper)
+        dt_us = sample.hrt_us - (previous[0].hrt_us if previous else self._arm)
+        # Per-motor upper bound on the REAL speed: the command, or the previous real bound decayed by tau_down.
+        if previous is None or dt_us <= 0:
+            decayed = speed_upper
+        else:
+            keep = exp(-dt_us / MOTOR_TAU_DOWN_US)
+            decayed = tuple(max(a, min(ceil(b * keep) + 1, MAX_SPEED))
+                            for a, b in zip(speed_upper, previous[3], strict=True))
+        real_upper = decayed
+        if not incoming_gap and previous is not None and 0 < dt_us <= STEP_MAX_US:
+            # The real speed runs from its start-of-interval bound down to the decayed one: bill the higher.
+            power, current = (max(a, b, c, d) for a, b, c, d in zip(
+                previous[1][:2], demand[:2], _load(decayed)[:2], _load(previous[3])[:2], strict=True))
+        elif not incoming_gap and previous is not None and 0 < dt_us <= GAP_LAG_MAX_US:
+            # The real speed at the previous sample may still be above its command (decay from earlier,
+            # higher commands), and an unseen command inside the gap can only raise it through the up-lag.
+            start = tuple(max(a, b, c) for a, b, c in zip(previous[3], previous[2], speed_upper, strict=True))
+            rise = 1.0 - exp(-dt_us / MOTOR_TAU_UP_US)
+            lagged = tuple(min(ceil(b + (MAX_SPEED - b) * rise) + 1, MAX_SPEED) for b in start)
+            gap = _load(lagged)
+            power, current = (max(a, b, c) for a, b, c in zip(previous[1][:2], demand[:2], gap[:2], strict=True))
+            if not replace:
                 self._missing_us += dt_us
-                real_upper = tuple(max(a, b) for a, b in zip(decayed, lagged, strict=True))
-            else:
-                power, current, _ = self._ceiling
+            real_upper = tuple(max(a, b) for a, b in zip(decayed, lagged, strict=True))
+        else:
+            power, current, _ = self._ceiling
+            if not replace:
                 self._missing_us += dt_us
-                real_upper = (MAX_SPEED,) * 4
-            if self._record_interval is not None and dt_us > 0:
-                self._record_interval(sample.hrt_us - dt_us, sample.hrt_us, power)
+            real_upper = (MAX_SPEED,) * 4
+        # A duplicate contributes zero time. Recompute only the original incoming interval from
+        # its checkpoint, and carry the merged speed forward to price the outgoing interval.
+        if self._record_interval is not None and dt_us > 0:
+            self._record_interval(sample.hrt_us - dt_us, sample.hrt_us, power)
+        if not replace:
             self._gap = False
             if previous is not None:
                 self._dt_hist[sum(dt_us >= edge for edge in DT_BUCKET_EDGES_US)] += 1
-            self._integral[0] = nextafter(self._integral[0] + power * dt_us, inf)
-            self._integral[1] = nextafter(self._integral[1] + current * dt_us, inf)
-            self._trace.update(f"{sample.hrt_us}:{sample.speed_rad_s}\n".encode())
-            self._no_root += demand[2]
             self._samples += 1
-            self._last = sample, demand, speed_upper, real_upper
-            self._history.append((sample.hrt_us, host_us, tuple(self._integral), self._missing_us,
-                                  self._no_root, self._samples, self._trace.hexdigest(), tuple(self._dt_hist)))
+        self._integral[0] = nextafter(integral[0] + power * dt_us, inf)
+        self._integral[1] = nextafter(integral[1] + current * dt_us, inf)
+        self._trace = trace.copy()
+        self._trace.update(f"{sample.hrt_us}:{sample.speed_rad_s}\n".encode())
+        self._no_root = no_root + demand[2]
+        self._last = sample, demand, speed_upper, real_upper
+        if not self._gap:
+            # Keep the original freshness clock and record when this version became visible.
+            received_us = self._history[-1][1] if replace else host_us
+            entry = (sample.hrt_us, received_us, tuple(self._integral), self._missing_us,
+                     self._no_root, self._samples, self._trace.hexdigest(), tuple(self._dt_hist), host_us)
+            if replace and self._history[-1][-1] == host_us:
+                self._history[-1] = entry
+            else:
+                self._history.append(entry)
 
     def reading(self, frame_us, host_us):
         if self._invalid or self._last is None:
             return None
-        entry = next((x for x in reversed(self._history) if x[0] <= frame_us and x[1] <= host_us), None)
+        entry = next((x for x in reversed(self._history) if x[0] <= frame_us and x[-1] <= host_us), None)
         if entry is None:
             return None
-        hrt, received_us, integral, missing_us, no_root, samples, trace, dt_hist = entry
+        hrt, received_us, integral, missing_us, no_root, samples, trace, dt_hist, _ = entry
         dt = frame_us - hrt
         if dt > MAX_AGE_US or host_us - received_us > MAX_AGE_US:
             return None

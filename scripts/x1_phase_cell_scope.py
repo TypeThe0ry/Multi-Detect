@@ -8,7 +8,7 @@ from pathlib import Path
 
 from multidetect.autonomy.x1_visible_calibration import PX4_PIN
 from multidetect.autonomy.serialization import canonical_sha256, strict_json_loads
-from multidetect.sim_teacher.x1_sitl_electrical_counter import load_bounds, manifest, manifest_bytes
+from multidetect.sim_teacher.x1_sitl_electrical_counter import SAME_TICK_RULE, load_bounds, manifest, manifest_bytes
 from scripts import generate_x1_assumed_sim_bounds as pinned
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,14 +38,39 @@ V3C200_SCENARIO = 'mc-return-longphase-v3c200'
 V3C200_PROFILE = 'x1-mc-return-longphase-v3c200-v1'
 V3C200_SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-v3c200.json'
 V3C200_COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-v3c200.json'
-EXPLORATORY_SPEED_SCENARIOS = frozenset({V3B_SCENARIO, V3C200_SCENARIO})
+LONG57_202_SCENARIO = 'mc-return-longphase-long57-202-counter-v2'
+LONG57_202_PROFILE = 'x1-mc-return-longphase-long57-202-counter-v2'
+LONG57_202_SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-long57-202-counter-v2.json'
+LONG57_202_COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-long57-202-counter-v2.json'
+LONG57_202_V2_SCENARIO = 'mc-return-longphase-long57-202-v2'
+LONG57_202_V2_PROFILE = 'x1-mc-return-longphase-long57-202-v2-v1'
+LONG57_202_V2_SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-long57-202-v2.json'
+LONG57_202_V2_COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-long57-202-v2.json'
+COUNTER_V2_SCENARIOS = frozenset({LONG57_202_SCENARIO, LONG57_202_V2_SCENARIO})
+DIRECT_PREDICTION_SCENARIOS = frozenset({V3C200_SCENARIO}) | COUNTER_V2_SCENARIOS
+EXPLORATORY_SPEED_SCENARIOS = frozenset({V3B_SCENARIO}) | DIRECT_PREDICTION_SCENARIOS
 DIRECT_RTL_SCENARIOS = frozenset({V3_SCENARIO}) | EXPLORATORY_SPEED_SCENARIOS
-PREDICTION_GATE_SCENARIOS = frozenset({LONG200_SCENARIO, V3C200_SCENARIO})
+PREDICTION_GATE_SCENARIOS = frozenset({LONG200_SCENARIO}) | DIRECT_PREDICTION_SCENARIOS
 V3C200_RATIONALE = (
     'Exploratory SITL measurement at 200 m with the inherited 5.13 m/s OFFBOARD command. '
     'An entry-speed miss is a safe pre-command abort and a measurement result: '
     'no retry/re-tune after a miss. Any next attempt requires a new signed scope. '
     'The inherited 0.48 m cross-track limit applies through native hand-over.'
+)
+LONG57_202_RATIONALE = (
+    'New SITL counter-v2 geometry holdout at the long-57 fault radius (202 m) and its h1 height class (84 m). '
+    'The 5.13 m/s command, [5.00, 5.10] m/s entry bin with 5.05 m/s target, derived speed tolerance '
+    'and 0.48 m cross-track limit are inherited from v3c200. Decision and pre-write frames must '
+    'independently pass. An entry miss, fence stop or energy shortfall is final for this cell. '
+    'The inherited 1.25 multiplier was chosen after screening the prior 200 m scope.'
+)
+LONG57_202_V2_RATIONALE = (
+    'Alternate SITL counter-v2 geometry holdout; select before any holdout result. '
+    'Test the unmeasured 5.12 m/s OFFBOARD command at 202 m and 84 m, retaining the 0.48 m '
+    'cross-track limit, [5.00, 5.10] m/s admission bin and both exact frame checks. '
+    'A measurement above the frozen 5.05 m/s evaluation ceiling does not test the fit. '
+    'No retry/re-tune after a measurement miss, fence stop or energy shortfall. '
+    'The inherited 1.25 multiplier was chosen after screening the prior 200 m scope.'
 )
 V3B_RATIONALE = (
     'Exploratory SITL measurement. The rounded 5.13 m/s OFFBOARD setpoint is near the conditional '
@@ -59,11 +84,17 @@ V3_HANDOVER = dict(protocol='offboard-direct-rtl-v1', command=20, mode_before=[6
 FULL_PACK_SCENARIOS = frozenset({FULL_SCENARIO}) | PREDICTION_GATE_SCENARIOS | DIRECT_RTL_SCENARIOS
 EMPTY_SCHEDULE = b'{\n  "schema": "x1.contingency.faults.v1",\n  "faults": []\n}\n'
 SCOPE_PATHS = {SCENARIO: SCOPE_PATH, FULL_SCENARIO: FULL_SCOPE_PATH, LONG200_SCENARIO: LONG200_SCOPE_PATH,
-               V3_SCENARIO: V3_SCOPE_PATH, V3B_SCENARIO: V3B_SCOPE_PATH, V3C200_SCENARIO: V3C200_SCOPE_PATH}
+               V3_SCENARIO: V3_SCOPE_PATH, V3B_SCENARIO: V3B_SCOPE_PATH, V3C200_SCENARIO: V3C200_SCOPE_PATH,
+               LONG57_202_SCENARIO: LONG57_202_SCOPE_PATH,
+               LONG57_202_V2_SCENARIO: LONG57_202_V2_SCOPE_PATH}
 COUNTER_PATHS = {SCENARIO: COUNTER_PATH, FULL_SCENARIO: FULL_COUNTER_PATH, LONG200_SCENARIO: LONG200_COUNTER_PATH,
-                 V3_SCENARIO: V3_COUNTER_PATH, V3B_SCENARIO: V3B_COUNTER_PATH, V3C200_SCENARIO: V3C200_COUNTER_PATH}
+                 V3_SCENARIO: V3_COUNTER_PATH, V3B_SCENARIO: V3B_COUNTER_PATH, V3C200_SCENARIO: V3C200_COUNTER_PATH,
+                 LONG57_202_SCENARIO: LONG57_202_COUNTER_PATH,
+                 LONG57_202_V2_SCENARIO: LONG57_202_V2_COUNTER_PATH}
 PROFILES = {SCENARIO: PROFILE, FULL_SCENARIO: FULL_PROFILE, LONG200_SCENARIO: LONG200_PROFILE,
-            V3_SCENARIO: V3_PROFILE, V3B_SCENARIO: V3B_PROFILE, V3C200_SCENARIO: V3C200_PROFILE}
+            V3_SCENARIO: V3_PROFILE, V3B_SCENARIO: V3B_PROFILE, V3C200_SCENARIO: V3C200_PROFILE,
+            LONG57_202_SCENARIO: LONG57_202_PROFILE,
+            LONG57_202_V2_SCENARIO: LONG57_202_V2_PROFILE}
 AIRFRAME_PATH = ROOT / 'configs/airframes/delta_tailsitter_gimbal.json'
 REPORT_SHA = '717faee97ef9e6cb338171db97e40eb3c960288dfad3d43106542026c31e78d2'
 # Full-pack has no battery-drop fault to wait for; 20 s after scenario origin gives >=6.0 s of settled
@@ -196,6 +227,17 @@ def generate(*, mode, world, image, profile_path, scenario_id=SCENARIO):
                        staging_cross_track_m=0.48)
             doc['cells'] = [{**cell, 'cell_id': cell['cell_id'].replace('rtl-r2-', 'rtl-200-'), 'radius_m': [200]}
                             for cell in cells() if cell['cell_id'] in ('rtl-r2-h1-v3', 'rtl-r2-h2-v3')]
+        elif scenario_id == LONG57_202_SCENARIO:
+            doc.update(staging_command_speed_mps=5.13, measurement_rationale=LONG57_202_RATIONALE,
+                       counter_rule=SAME_TICK_RULE,
+                       staging_cross_track_m=0.48)
+            cell = next(cell for cell in cells() if cell['cell_id'] == 'rtl-r2-h1-v3')
+            doc['cells'] = [{**cell, 'cell_id': 'rtl-202-h1-v3', 'radius_m': [202]}]
+        elif scenario_id == LONG57_202_V2_SCENARIO:
+            doc.update(staging_command_speed_mps=5.12, measurement_rationale=LONG57_202_V2_RATIONALE,
+                       counter_rule=SAME_TICK_RULE, staging_cross_track_m=0.48)
+            cell = next(cell for cell in cells() if cell['cell_id'] == 'rtl-r2-h1-v3')
+            doc['cells'] = [{**cell, 'cell_id': 'rtl-202-v2-h1-v1', 'radius_m': [202], 'height_m': [84]}]
         elif scenario_id == V3B_SCENARIO:
             doc.update(staging_command_speed_mps=5.13, measurement_rationale=V3B_RATIONALE)
             doc['cells'] = [{**cell, 'cell_id': cell['cell_id'] + 'b'} for cell in doc['cells']]
@@ -205,7 +247,8 @@ def generate(*, mode, world, image, profile_path, scenario_id=SCENARIO):
 def generate_counter(scope):
     doc = manifest(template_sha256=digest(manifest_bytes(scope)), scope_sha256=scope['scope_sha256'],
                    schedule_sha256=scope['inherited_physical_inputs']['schedule_sha256'],
-                   image_id=scope['image_id'], profile_id=scope['profile_id'])
+                   image_id=scope['image_id'], profile_id=scope['profile_id'],
+                   counter_rule=scope.get('counter_rule'))
     if scope['scenario_id'] in FULL_PACK_SCENARIOS:
         doc['model']['soc_policy'] = 'verified_same_generation_nominal_simulator_voltage'
     return doc
@@ -271,7 +314,7 @@ def plan_cell(plan, scope):
         fields.add('handover')
     if scope['scenario_id'] in EXPLORATORY_SPEED_SCENARIOS:
         fields.add('measurement_rationale')
-    combined = scope['scenario_id'] == V3C200_SCENARIO
+    combined = scope['scenario_id'] in DIRECT_PREDICTION_SCENARIOS
     if combined:
         fields.add('direct_native_time_upper_s')
     if not isinstance(plan, dict) or set(plan) != fields or (plan['schema'], plan['scenario_id'], plan['scope_sha256']) != (
