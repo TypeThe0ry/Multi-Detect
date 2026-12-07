@@ -684,6 +684,12 @@ def wind_server_config(source, output, *, wind_relative_airspeed=False):
 class CollectorScenario:
     """Bridge the owned episode clock, telemetry and original compiled route to the injector."""
 
+    # Class defaults keep partially built instances (tests use object.__new__) valid.
+    no_fly_enabled = False
+    fence_steps = ()
+    fence_home_ne = None
+    goal = None
+
     def __init__(self, faults, *, clearance, make_decision=None, terrain=None, motion_evidence=None,
                  cadence_steps=(), perception_tick=None, fence_steps=(), fence_home_ne=None):
         self.faults = faults
