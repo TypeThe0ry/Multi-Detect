@@ -442,20 +442,31 @@ class PhaseCellScenario(CollectorScenario):
         else:
             self.transport.visible_battery_change = lambda: self.provider.battery_change(self.transport._get_param)
         deadline = time.monotonic() + CONFIRM_TIMEOUT_S
+        anchor = None
         while time.monotonic() < deadline:
             with self.provider.lock:
                 samples = self.provider._truth_samples
                 electrical = self.provider._electrical
-                if (electrical._prearm and not electrical._invalid and samples
-                        and hypot(*(samples[-1].row[k] for k in ('vx', 'vy', 'vz'))) <= PREARM_STATIONARY_MPS):
+                anchor = dict(esc_prearm=bool(electrical._prearm), esc_invalid=bool(electrical._invalid),
+                              truth_seen=bool(samples), truth_stationary=None, full_pack=self.full_pack,
+                              battery_fresh=None, heartbeat_fresh=None, battery_guard_passed=None)
+                if electrical._prearm and not electrical._invalid and samples:
+                    anchor['truth_stationary'] = (
+                        hypot(*(samples[-1].row[k] for k in ('vx', 'vy', 'vz'))) <= PREARM_STATIONARY_MPS
+                    )
+                if anchor['truth_stationary'] is True:
                     battery = {}
                     if self.full_pack:
                         state, now = self.reader.latest_control_state(), time.monotonic_ns()
                         wire = self._fresh_sample('BATTERY_STATUS', MAX_AGE_US / 1000, state=state, now_ns=now)
                         hb = self._fresh_sample('HEARTBEAT', state=state, now_ns=now)
-                        if not (wire and hb and not (hb['base_mode'] & 128) and wire.get('id') == 0
-                                and wire.get('fault_bitmask') == 0 and type(wire.get('battery_remaining')) is int
-                                and PREARM_FULL_PCT_MIN <= wire['battery_remaining'] <= 100):
+                        anchor['battery_fresh'], anchor['heartbeat_fresh'] = bool(wire), bool(hb)
+                        anchor['battery_guard_passed'] = bool(
+                            wire and hb and not (hb['base_mode'] & 128) and wire.get('id') == 0
+                            and wire.get('fault_bitmask') == 0 and type(wire.get('battery_remaining')) is int
+                            and PREARM_FULL_PCT_MIN <= wire['battery_remaining'] <= 100
+                        )
+                        if not anchor['battery_guard_passed']:
                             # Keep waiting for the pinned simulator's disarmed full-pack publication.
                             battery = None
                         else:
@@ -470,7 +481,7 @@ class PhaseCellScenario(CollectorScenario):
                                   truth_hrt_us=samples[-1].row['timestamp'], **battery)
                         return
             time.sleep(STREAM_PERIOD_S)
-        self.abort('stationary_prearm_truth_or_esc_anchor_missing')
+        self.abort('stationary_prearm_truth_or_esc_anchor_missing', prearm_predicates=anchor)
 
     def wait_peer_ack(self, command, timeout_s, *, after_ns):
         deadline = time.monotonic() + timeout_s
