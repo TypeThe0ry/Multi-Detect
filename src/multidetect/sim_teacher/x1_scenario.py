@@ -1214,7 +1214,9 @@ class CollectorScenario:
         if self.gimbal is not None:
             self.gimbal.hold = gimbal
         estimated = self.wind_estimator.update(samples, now_ns=now_ns)
-        wind = WindReading.from_wind_cov(samples.get("WIND_COV", {}), now_ns) or estimated
+        wind_cov = WindReading.from_wind_cov(samples.get("WIND_COV", {}), now_ns)
+        wind = wind_cov or estimated
+        self._goal_longphase_wind(wind_cov, estimated)
         heartbeat, vtol = samples.get("HEARTBEAT", {}), samples.get("EXTENDED_SYS_STATE", {})
         sys_status, base_mode = heartbeat.get("system_status"), heartbeat.get("base_mode")
         observations = []
@@ -1365,8 +1367,7 @@ class CollectorScenario:
                     if (self._visible_nominal_mc and lifecycle is None and owner is None
                             and active_mc_command is not None):
                         nominal = self.retask.nominal_mc_progress(admitted, index, active_mc_command)
-                    return motion.preview_visible_ticket(
-                        admitted, request,
+                    context = dict(
                         custom_mode=mode_readback.get("custom_mode") if (
                             VTOL_STATES.get(mode_vtol.get("vtol_state")) == admitted.vtol_state
                             and mode_vtol.get("landed_state") == 2) else None,
@@ -1374,6 +1375,8 @@ class CollectorScenario:
                         route_owner=owner, native_available=self.native is not None,
                         plan_digest=self.decision.plan_digest, nominal_mc=nominal,
                         mc_retask_unavailable=(scoped_retask is None and self.motion_evidence.retask_bounds is None))
+                    return self._goal_longphase_preview(admitted, lambda snapshot, **options:
+                        motion.preview_visible_ticket(snapshot, request, **context, **options))
 
                 extra["visible_ticket"] = visible_ticket
                 if scoped_retask is not None:
@@ -1482,7 +1485,7 @@ class CollectorScenario:
                               _boundary_waits=_boundary_waits - 1)
 
     def attach_goal(self, decider=None, *, config=None, replan=None, home_ne=None, compact_reply=None,
-                    observation_radius_m=None):
+                    observation_radius_m=None, longphase_approval=None, weather_scenario=False):
         """Opt in: observe the flight through GoalHost; done only after landing is confirmed.
 
         The X1 decision executor still owns every route write.  The goal layer
@@ -1512,6 +1515,32 @@ class CollectorScenario:
                      "wait_until": None,
                      "session": session, "started": started, "summary_written": False,
                      "fallback": None}
+        if (longphase_approval is not None and not weather_scenario
+                and not any(f.kind == "wind_step" for f in self.faults)):
+            from .x1_goal_longphase import GoalLongPhase
+
+            self.goal["longphase"] = GoalLongPhase.load(*longphase_approval)
+
+    def _goal_longphase_preview(self, frame, preview):
+        baseline = preview(frame)
+        goal = getattr(self, "goal", None)
+        if goal is not None and goal.get("longphase") is not None:
+            row = goal["longphase"].preview_row(baseline, preview, frame)
+            if row is not None:
+                goal["longphase_row"] = goal["last_longphase_row"] = row
+                self.record({"message_type": "goal_return_bound", **row, "receive_monotonic_ns": time.monotonic_ns()})
+        return baseline
+
+    def _goal_longphase_wind(self, *readings):
+        goal = getattr(self, "goal", None)
+        if goal is not None and goal.get("longphase") is not None:
+            goal.pop("longphase_row", None)
+            if any(reading is not None and any(v not in (0, None) for v in reading.ned_mps) for reading in readings):
+                goal["longphase"] = None  # Veto the rest of this episode.
+
+    def _goal_longphase_summary(self):
+        row = self.goal.get("last_longphase_row")
+        return {"longphase_return_bound": row} if row is not None else {}
 
     def _goal_return_need(self, frame):
         """Return demand, reserve and time margin for this tick, each with its source.
@@ -1531,7 +1560,13 @@ class CollectorScenario:
         remaining_t = getattr(frame, "remaining_time_s", None)
         result = {"reserve_energy_wh": reserve, "return_energy_wh": None, "time_margin_s": None,
                   "source": None, "basis": None}
-        if r_row and r_row[2] is not None:
+        longphase = (getattr(self, "goal", None) or {}).get("longphase_row")
+        if longphase is not None and longphase["frame_id"] == frame.frame_id:
+            r_row = longphase["return_row"]
+            result.update(return_energy_wh=r_row[2], source="goal_longphase_return_row", basis=longphase["basis"],
+                          longphase_return_bound=longphase)
+            return_t = r_row[4]
+        elif r_row and r_row[2] is not None:
             result.update(return_energy_wh=r_row[2], source="executor_recovery_row", basis="recovery_row")
             return_t = r_row[4]
         else:
@@ -1613,6 +1648,7 @@ class CollectorScenario:
         goal["port"].finish("goal_complete")
         goal["summary_written"] = True
         self.record({"message_type": "goal_summary", "status": "goal_complete", "phase": session.phase.value,
+                     **self._goal_longphase_summary(),
                      "completion": "plan_landed", "decisions": session.decisions, "fallback": goal["fallback"],
                      "decision_latency": self._goal_decision_latency(goal),
                      "elapsed_s": time.monotonic() - goal["started"], "log": list(session.log),
@@ -1783,6 +1819,8 @@ class CollectorScenario:
                          "observation_radius_source": self._goal_observation_range()[1],
                          "return_energy_source": self._goal_state.get("return_source"),
                          "return_energy_basis": self._goal_state.get("return_basis"),
+                         **({"longphase_return_bound": need["longphase_return_bound"]}
+                            if "longphase_return_bound" in need else {}),
                          "battery_lower_source": "frame.remaining_energy_wh (SOC lower bound minus error, x1_live_clearance)",
                          "waits": goal["session"].waits, "degrades": goal["session"].degrades,
                          "move": decision.move.value, "reason": decision.reason,
@@ -1800,6 +1838,7 @@ class CollectorScenario:
             goal["summary_written"] = True
             session = goal["session"]
             self.record({"message_type": "goal_summary", "status": goal["port"].finished,
+                         **self._goal_longphase_summary(),
                          "phase": session.phase.value, "decisions": session.decisions,
                          "fallback": goal["fallback"],
                          "decision_latency": self._goal_decision_latency(goal),

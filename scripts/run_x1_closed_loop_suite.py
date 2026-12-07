@@ -434,6 +434,8 @@ def run_worker(spec):
         common += ["--decision-constrained-json"]
     if args.get("goal_mode") and not goal_orin:
         common += ["--goal-mode"]
+    if args.get("goal_longphase_approval"):
+        common += ["--goal-longphase-approval", *args["goal_longphase_approval"]]
     if args.get("retask_cpu_decision"):
         if (case["id"] != assumptions.RETASK_EVENT_CASE or not wire_v2 or args.get("cuda_device") is not None
                 or args.get("fl17_cpu_decision") or args.get("retask_deferred_gpu")):
@@ -1034,6 +1036,8 @@ def parse_args(argv=None):
     parser.add_argument("--list-cases", action="store_true", help="print the case matrix without starting processes")
     parser.add_argument("--case", action="append", default=[], help="select a named case (repeatable)")
     parser.add_argument("--goal-mode", action="store_true", help="use the goal-SITL observation layer")
+    parser.add_argument("--goal-longphase-approval", nargs=2, metavar=("PATH", "FILE_SHA256"),
+                        help="external approval for --goal-mode --wire-v2 --case mc-battery-drop-return-long-57")
     parser.add_argument("--goal-decider", choices=("scripted", "compact"),
                         help="orin goal cases: scripted deciders, or one compact Altair wait/degrade turn per goal decision")
     parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
@@ -1088,6 +1092,10 @@ def parse_args(argv=None):
     parser.add_argument('--decision-session-wire-version', type=int, choices=(1, 2), default=1,
                         help='declared wire capability for this backend session')
     args = parser.parse_args(argv)
+    if args.goal_longphase_approval:
+        if not (args.goal_mode and args.wire_v2 and args.case == [assumptions.MC_LONG_RETURN_CASE]):
+            parser.error("--goal-longphase-approval requires --goal-mode --wire-v2 and the single long-57 case")
+        args.goal_longphase_approval[0] = str(Path(args.goal_longphase_approval[0]).resolve())
     if args.wire_v2:
         args.mission_first = args.decision_wire_v2 = True
         args.decision_session_wire_version = 2

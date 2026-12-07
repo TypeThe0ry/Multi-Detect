@@ -427,6 +427,7 @@ def _build_verified(evidence, approvals, approval_digest, entry, *, preview):
                                 wind=entry.wind_upper_mps, ground_speed_cap=21) is not None,
                 'certificate cannot bound the supplied frame and entry')
     payload = asdict(envelope)
+    del payload['longphase']['model_sha256']  # Keep the standalone certificate schema unchanged.
     if preview:
         payload['certification_sha256'] = None
     return dict(schema='x1.mc-longphase-envelope.v1', state='preview' if preview else 'certified',

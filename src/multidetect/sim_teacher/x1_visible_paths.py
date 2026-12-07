@@ -28,6 +28,7 @@ from multidetect.autonomy.x1_visible_recovery import (
     PathReadback,
     PrimitivePreview,
     RecoveryPreview,
+    mc_longphase_frame_evidence_sha256,
     preview_clock,
     quantize,
 )
@@ -191,16 +192,25 @@ def _overbound_leg(leg, ne, z):
     )
 
 
-def _mc_return_envelope_bound(readback, envelope):
+def _mc_return_envelope_bound(readback, envelope, scope):
+    model_pin = readback.mc_longphase_model_sha256
     if (envelope.provenance != MC_LONGPHASE_PROVENANCE and envelope.longphase is None
-            and readback.mc_longphase_certification_sha256 is None):
+            and readback.mc_longphase_certification_sha256 is None and model_pin is None):
         return True  # Existing collectors retain their existing admission path.
     return (envelope.provenance == MC_LONGPHASE_PROVENANCE
             and type(envelope.longphase) is MCLongPhaseBinding
             and envelope.longphase.position_truth_sha256 == readback.position_truth_sha256
+            and _digest(readback.mc_longphase_certification_sha256)
             and envelope.certification_sha256 == readback.mc_longphase_certification_sha256
             and readback.frame == envelope.frame
-            and readback.point_ne_amsl == envelope.entry_ne_amsl)
+            and readback.point_ne_amsl == envelope.entry_ne_amsl
+            and (model_pin is None and envelope.longphase.model_sha256 is None
+                 or _digest(model_pin) and envelope.longphase.model_sha256 == model_pin
+                 and scope.wind_upper_mps == envelope.wind_upper_mps == 0
+                 and scope.position_truth is not None
+                 and scope.position_truth.truth_source_sha256 == readback.position_truth_sha256
+                 and envelope.longphase.evidence_sha256 == mc_longphase_frame_evidence_sha256(
+                     model_pin, readback, envelope.home_ne_amsl)))
 
 
 def _bound_path(
@@ -280,7 +290,7 @@ def _bound_path(
         descent = readback.mc_descent if readback is not None else None
         if (decision.action == "return" and type(envelope) is MCRecoveryEnvelope and scope is not None
                 and _digest(readback.position_truth_sha256)
-                and _mc_return_envelope_bound(readback, envelope)):
+                and _mc_return_envelope_bound(readback, envelope, scope)):
             tightened = envelope.bounds(
                 frame=scope.frame, entry=frame.position_ne_amsl, home=live.pad.point,
                 error=_scalar(constants.distance_error_m), altitude_error=vertical,
@@ -434,7 +444,7 @@ def _mc_continue_sweep(live, decision, frame, scope, readback, constants, nomina
 
 def ticket_preview(
     live, frame, request, *, custom_mode, lifecycle, route_owner, native_available, plan_digest,
-    nominal_mc=None, mc_retask_unavailable=False,
+    nominal_mc=None, mc_retask_unavailable=False, goal_only=False,
 ):
     captured = getattr(getattr(frame, "mission_first_inputs", None), "visible_proof", None)
     if captured is None or live.visible_provider is None:
@@ -451,6 +461,8 @@ def ticket_preview(
         AlternateLandingPreview(i, ref) for i, ref in enumerate(request["hold_refs"], 1) if i <= 8
     )
     selected = _ACTIONS.intersection(request["actions"])
+    if goal_only:
+        selected &= {"return"}
     gaps, paths = [], []
     capture, constants = captured.capture, captured.constants
     scope = capture.scope
@@ -489,7 +501,8 @@ def ticket_preview(
         continuous=captured.clock_continuous,
         control_current=control,
     )
-    live._ticket_clock = (request["request_id"], menu, control)  # executor: audit the decision frame against this menu
+    if not goal_only:
+        live._ticket_clock = (request["request_id"], menu, control)  # executor audit binding
     installed_sha = None
     path_gates = (
         (control, "control_gate_unverified"),

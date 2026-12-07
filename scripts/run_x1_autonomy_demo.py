@@ -1052,6 +1052,8 @@ def make_scenario(args, mission, steps, record):
         from multidetect.autonomy import goal_scenarios as gs
 
         scenario_name = getattr(args, "goal_scenario", None)
+        goal_options = {"longphase_approval": getattr(args, "goal_longphase_approval", None),
+                        "weather_scenario": scenario_name == "weather"}
         home_ne = mission["terrain"].local_from_wgs84(home.latitude_deg, home.longitude_deg)
         if getattr(args, "goal_decider", "scripted") == "compact":
             from multidetect.sim_teacher.x1_goal_model import make_post_goal
@@ -1059,10 +1061,11 @@ def make_scenario(args, mission, steps, record):
             built.attach_goal(compact_reply=make_post_goal(args.decision_port, orin_emu=getattr(args, "orin_emu", None),
                                                            record=lambda row: built.record(row),
                                                            context=lambda: (built.battery_pct(), built._goal_state.get("return_source"))),
-                              config=gs.COMPACT_CONFIGS[scenario_name], replan=gs.no_candidate, home_ne=home_ne)
+                              config=gs.COMPACT_CONFIGS[scenario_name], replan=gs.no_candidate, home_ne=home_ne,
+                              **goal_options)
         else:
             built.attach_goal(gs.DECIDERS.get(scenario_name), config=gs.CONFIGS.get(scenario_name) or None,
-                              replan=gs.no_candidate if scenario_name else None, home_ne=home_ne)
+                              replan=gs.no_candidate if scenario_name else None, home_ne=home_ne, **goal_options)
     return built
 
 
@@ -1371,6 +1374,9 @@ def finish_flight(episode, steps, record):
             record["flight"]["takeoff_complete_to_landing_sim_s"] = end - start
     if native is not None:
         record["flight"]["native_handoff"] = native
+    goal_bound = next((row for row in reversed(mavlink) if row.get("message_type") == "goal_return_bound"), None)
+    if goal_bound is not None:
+        record["flight"]["longphase_return_bound"] = goal_bound
     goal_row = goal_acceptance_row(mavlink, positions, record)
     if goal_row is not None:
         record["flight"]["goal_acceptance"] = goal_row
@@ -1976,6 +1982,8 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
     parser.add_argument("--nominal-mc", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--goal-mode", action="store_true",
                         help="observe the flight through GoalHost; goal_complete only after confirmed landing")
+    parser.add_argument("--goal-longphase-approval", nargs=2, metavar=("PATH", "FILE_SHA256"),
+                        help="with --goal-mode: external still-air long-phase approval and its trusted file SHA-256")
     parser.add_argument("--goal-scenario", choices=("weather", "occlusion", "nofly"),
                         help="with --goal-mode: scenario decider for acceptance flights (default: return only)")
     parser.add_argument("--goal-decider", choices=("scripted", "compact"), default="scripted",
@@ -2018,6 +2026,8 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
         parser.error("--goal-decider compact requires --goal-scenario")
     if args.goal_scenario and not args.goal_mode:
         parser.error("--goal-scenario requires --goal-mode")
+    if args.goal_longphase_approval and not args.goal_mode:
+        parser.error("--goal-longphase-approval requires --goal-mode")
     if args.inject_fault and args.contingency_scenario is None:
         parser.error("--inject-fault requires --contingency-scenario")
     if args.decision_port is not None and not (args.contingency_scenario or args.decision_cadence_s):
