@@ -2307,7 +2307,9 @@ def test_v3_direct_rtl_write_and_confirm(monkeypatch, mutation, rejection, scena
 
     def evidence(*args):
         stamp, path, truth, raw, _, counter = base_evidence(*args)[0]
-        pack = 68.056 if mutation == 'energy_edge' else 95.0
+        budget = driver.package.document['budget']
+        required = scope_api.battery_sufficiency_required_wh(driver_scope, budget, driver.stage)
+        pack = float(required + 1) if mutation == 'energy_edge' else 95.0
         path.ground_speed_upper_mps = 5.05
         stamp.fault_generation = 0
         return (stamp, path, truth, RawVoltage(raw.voltage_v, raw.source_us),
@@ -2377,6 +2379,10 @@ def test_v3_direct_rtl_write_and_confirm(monkeypatch, mutation, rejection, scena
     handoff, = [row for row in rows if row['message_type'] == 'scenario_native_handoff']
     decision, = [row for row in rows if row['message_type'] == 'phase_cell_decision']
     precommand, = [row for row in rows if row['message_type'] == 'phase_cell_precommand_reserve']
+    if scenario_id == scope_api.V3C200_SCENARIO:
+        gates = [row['energy_gate'] for row in rows if 'energy_gate' in row]
+        assert gates == [dict(battery_lower_wh=95.0, counter_used_upper_wh=1.0,
+            required_wh=47.52, remaining_wh=94.0, margin_wh=46.48)] * 2
     times = (int(decision['frame_id']), int(precommand['frame_id']), driver.scope['handover'])
     assert _direct_handover_ns(rows, command, handoff, *times) <= times[0]
     loiter = dict(message_type='phase_cell_stage_mode_send', requested=[4, 3])

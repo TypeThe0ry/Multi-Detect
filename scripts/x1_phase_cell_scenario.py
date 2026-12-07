@@ -17,7 +17,7 @@ from multidetect.sim_teacher.streams import MavlinkReader
 from multidetect.sim_teacher.x1_scenario import CollectorScenario, SitlScenarioTransport, wind_baseline
 from multidetect.sim_teacher.x1_visible_provider import SitlVisibleProvider, _mav
 from scripts.x1_phase_cell_scope import (
-    DIRECT_RTL_SCENARIOS, FULL_PACK_SCENARIOS, LONG200_SCENARIO, PREARM_FULL_PCT_MIN, PROFILES,
+    DIRECT_RTL_SCENARIOS, FULL_PACK_SCENARIOS, PREDICTION_GATE_SCENARIOS, PREARM_FULL_PCT_MIN, PROFILES,
     battery_sufficiency_required_wh, finite,
 )
 PREARM_STATIONARY_MPS = 0.01  # Existing touchdown certificate stationary-spawn predicate.
@@ -509,7 +509,7 @@ class PhaseCellScenario(CollectorScenario):
             self.abort(reason, stream_ages_ms=stream_ages)
         if self.full_pack:
             budget = self.package.document['budget']
-            long200 = self.scope.get('scenario_id') == LONG200_SCENARIO
+            long200 = self.scope.get('scenario_id') in PREDICTION_GATE_SCENARIOS
             evidence, reason = self.provider.evidence(state, now, point)
             if evidence is None:
                 gate_mark = {'energy_gate': energy_gate_frame(self.scope, self.stage, budget)} if long200 else {}
@@ -1181,7 +1181,7 @@ class PhaseCellScenario(CollectorScenario):
                     counter_used_wh=reading.used_wh_upper, stage=self.stage,
                     budget=active_budget, scope=self.scope,
                 )
-            if self.scope.get('scenario_id') == LONG200_SCENARIO:
+            if self.scope.get('scenario_id') in PREDICTION_GATE_SCENARIOS:
                 self.mark('phase_cell_staged_reserve', frame_id=stamp.frame_id if stamp else str(now),
                           frame_hrt_us=stamp.hrt_us if stamp else None, allowed=reason is None, reason=reason,
                           energy_gate=energy_gate_frame(self.scope, self.stage, active_budget,

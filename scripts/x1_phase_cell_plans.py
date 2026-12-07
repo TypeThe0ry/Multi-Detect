@@ -368,7 +368,7 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
         radius_tol = outward(fraction(base_radius_tol) + fraction(native['MPC_XY_VEL_MAX'])
                              * Fraction(scope['handover']['max_proof_age_ms'], 1000))
     height_tol = outward(tracking_max['vertical_tracking_m'])
-    cross_tol = outward(tracking_max['cross_track_m'])
+    cross_tol = scope.get('staging_cross_track_m', outward(tracking_max['cross_track_m']))
     loiter = target['radius_m']
     runup = seconds = 0
     witnesses = []
@@ -414,7 +414,7 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
                    fault_earliest_boot_s=(scope['initial_battery']['staging_not_before_ms'] if 'initial_battery' in scope
                                           else scope['inherited_physical_inputs']['at_ms']) / 1000,
                    stage_deadline_boot_quote_s=boot_origin_s + deadline)
-    if scope['scenario_id'] == pins.LONG200_SCENARIO:
+    if scope['scenario_id'] in pins.PREDICTION_GATE_SCENARIOS:
         prediction = pins.long200_prediction(scope, target, stage)
         plan['energy_prediction'] = prediction
         plan['energy_gate'] = pins.long200_plan_gate(scope, prediction['E_pred_wh'])
@@ -425,14 +425,6 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
         stage['native_time_upper_s'] = quote['totals']['time_upper_s']
         stage['native_energy_upper_wh'] = quote['totals']['energy_upper_wh']
         details['native_quote'] = quote
-        if direct:
-            plan['handover'] = scope['handover']
-            details['direct_rtl_geometry'] = dict(base_radius_tolerance_m=base_radius_tol,
-                pose_to_write_budget_ms=scope['handover']['max_proof_age_ms'],
-                survey_outer_along_m=outward(fraction(limit) + fraction(radius_tol)),
-                runup=rtl_runup_screen(stage, target, native, direct=True))
-        if scope['scenario_id'] == pins.V3B_SCENARIO:
-            plan['measurement_rationale'] = scope['measurement_rationale']
     else:
         # Preserve the signed legacy 57% measurement scope's original quote.
         height_hi = target['height_m'] + max(height_tol, phase['height_error_m']) + stress.HOME_DATUM_ERROR_M
@@ -446,6 +438,20 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
                      native_energy_upper_wh=outward(Fraction(terminal_s * terminal_w + transit_s * transit_w, 3600), 1000))
         details.update(pinned_terminal_time_s=terminal, terminal_height_upper_m=height_hi, terminal_time_s=terminal_s,
                        terminal_power_w=terminal_w, return_time_s=transit_s, return_power_w=transit_w)
+    if direct:
+        plan['handover'] = scope['handover']
+        details['direct_rtl_geometry'] = dict(base_radius_tolerance_m=base_radius_tol,
+            pose_to_write_budget_ms=scope['handover']['max_proof_age_ms'],
+            survey_outer_along_m=outward(fraction(limit) + fraction(radius_tol)),
+            runup=rtl_runup_screen(stage, target, native, direct=True))
+    if scope['scenario_id'] in pins.EXPLORATORY_SPEED_SCENARIOS:
+        plan['measurement_rationale'] = scope['measurement_rationale']
+    if scope['scenario_id'] == pins.V3C200_SCENARIO:
+        # The prediction prices energy; retain the direct protocol's longer time quote if it dominates.
+        quote = native_quote(cell, target, stage, native, phase)
+        details['native_quote'] = quote
+        plan['direct_native_time_upper_s'] = quote['totals']['time_upper_s']
+        stage['native_time_upper_s'] = max(stage['native_time_upper_s'], plan['direct_native_time_upper_s'])
     return plan, details
 
 
@@ -495,10 +501,10 @@ def static_checks(scope, cell, plan, details, site, survey, package, profile, te
         mission_time_s=budget['time_s'], deadline_boot_quote_rejection=quote_reason,
         same_datum_pad_check='runtime same-frame truth and position residual required' if cell['action'] == 'land-now' else None,
         measurement_status=FOLLOWUP)
-    if scope['scenario_id'] == pins.LONG200_SCENARIO or direct:
+    if scope['scenario_id'] in pins.PREDICTION_GATE_SCENARIOS or direct:
         runup = rtl_runup_screen(stage, target, scope['parameters'], direct=direct)
         verdict('moving_rtl_runup', runup['reason'])
-        if scope['scenario_id'] == pins.V3B_SCENARIO:
+        if scope['scenario_id'] in pins.EXPLORATORY_SPEED_SCENARIOS:
             command_speed = fraction(stage['command_speed_mps'])
             cap = fraction(scope['parameters']['MPC_XY_VEL_MAX'])
             entry_upper = min(fraction(cell['entry_speed_mps'][-1]),
@@ -733,7 +739,7 @@ def generate(args):
     scenario_id = getattr(args, 'scenario_id', pins.SCENARIO)
     scope = pins.checked_scope(scenario_id=scenario_id)
     full_pack = scenario_id in pins.FULL_PACK_SCENARIOS
-    long200 = scenario_id == pins.LONG200_SCENARIO
+    long200 = scenario_id in pins.PREDICTION_GATE_SCENARIOS
     direct = scenario_id in pins.DIRECT_RTL_SCENARIOS
     physical = scope['inherited_physical_inputs']
     scenario = pins.ROOT / ('configs/scenarios/realworld/delta_tailsitter_gimbal_cam/'
@@ -855,15 +861,20 @@ def generate(args):
             'staging.limit_along_m': 'trigger + radial tolerance + MPC_XY_VEL_MAX times the native ACK and confirm windows',
             'staging.stage_deadline_s': 'legacy approach clock quote with one mode window removed and 500 ms for the direct write'}
         evidence['unresolved'][0] = 'OFFBOARD speed attainment, direct RTL admission, capture and runout at the proposed points'
-    if scenario_id == pins.V3B_SCENARIO:
+    if scenario_id in pins.EXPLORATORY_SPEED_SCENARIOS:
         evidence['measurement_rationale'] = scope['measurement_rationale']
         evidence['provenance']['staging.command_speed_mps'] = 'exact signed exploratory OFFBOARD setpoint from scope'
     if long200:
         evidence['measurement_energy_gate'] = scope['measurement_energy_gate']
         evidence['prediction_policy'] = scope['prediction_policy']
-        evidence['provenance'] = {**PROVENANCE,
+        evidence['provenance'] = {**evidence['provenance'],
             'staging.native_time_upper_s': 'sum of the four path-time bounds in the plan energy_prediction',
             'staging.native_energy_upper_wh': 'E_pred with exact archived means and path times in the plan'}
+    if scenario_id == pins.V3C200_SCENARIO:
+        evidence['provenance'].update({
+            'staging.cross_track_m': 'unchanged v3b limit of 0.48 m, pinned in scope',
+            'staging.native_time_upper_s': 'maximum of the measured-phase time estimate and the direct RTL native quote',
+        })
     if full_pack and not long200:
         esc_receipt = sources['transit collection esc.jsonl']
         # Sample the outbound counter at both staged-entry clock quotes, in

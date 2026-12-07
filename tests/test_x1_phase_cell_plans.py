@@ -27,6 +27,7 @@ def inputs():
 
 @pytest.mark.parametrize(('scenario', 'expected_count'), [
     (pins.SCENARIO, 24), (pins.FULL_SCENARIO, 24), (pins.LONG200_SCENARIO, 3), (pins.V3_SCENARIO, 4), (pins.V3B_SCENARIO, 4),
+    (pins.V3C200_SCENARIO, 2),
 ])
 def test_all_cells_are_deterministic_and_validate_with_collector(inputs, tmp_path, scenario, expected_count):
     _, *derivation = inputs
@@ -296,3 +297,42 @@ def test_v3b_pins_only_exploratory_speed_and_preserves_v3_staging(inputs):
         bad_stage = {**plan['staging'], 'command_speed_mps': 5.14}
         with pytest.raises(ValueError, match='phase_cell_direct_rtl_plan_mismatch'):
             pins.plan_cell({**plan, 'staging': bad_stage}, scope)
+
+
+def test_v3c200_pins_geometry_and_rederives_prediction(inputs):
+    _, tracking, rows, phase = inputs
+    scope = pins.checked_scope(scenario_id=pins.V3C200_SCENARIO)
+    assert pins.PREARM_FULL_PCT_MIN == 95
+    assert scope['land_controls'] == []
+    assert [cell['cell_id'] for cell in scope['cells']] == ['rtl-200-h1-v3', 'rtl-200-h2-v3']
+    for cell, height in zip(scope['cells'], (84, 85.5), strict=True):
+        plan, details = plans.make_plan(scope, cell, tracking, rows, phase, 72.624, 44.66)
+        plan['evidence_sha256'] = '1' * 64
+        stage = plan['staging']
+        prediction = plan['energy_prediction']
+        assert plan['target'] == dict(radius_m=200, height_m=height, entry_speed_mps=5.05)
+        assert cell['entry_speed_mps'] == [5, 5.05, 5.1]
+        assert plan['handover'] == dict(protocol='offboard-direct-rtl-v1', command=20,
+            mode_before=[6, 0], mode_after=[4, 5], max_proof_age_ms=500, native_sends=1, retries=0)
+        assert 'no retry/re-tune after a miss' in scope['measurement_rationale'] == plan['measurement_rationale']
+        assert stage['command_speed_mps'] == 5.13 and stage['cross_track_m'] == 0.48
+        runout = stage['radius_tolerance_m'] + 5.5 * 13
+        assert stage['limit_along_m'] == pytest.approx(200 + runout)
+        assert details['direct_rtl_geometry']['survey_outer_along_m'] == pytest.approx(
+            stage['limit_along_m'] + stage['radius_tolerance_m'])
+        assert details['runup_witnesses'] and details['direct_rtl_geometry']['runup']['lead_s'] == 0
+        assert prediction == pins.long200_prediction(scope, plan['target'], stage)
+        assert prediction['progress_mps'] == 3.9 and len(prediction['sources']) == 7
+        assert stage['native_time_upper_s'] == max(prediction['native_time_upper_s'],
+            details['native_quote']['totals']['time_upper_s'])
+        assert plan['energy_gate']['required_wh'] == pytest.approx(1.25 * prediction['E_pred_wh'])
+        assert pins.plan_cell(plan, scope) == cell
+        for field, value, error in (
+            ('staging', {**stage, 'command_speed_mps': 5.0}, 'phase_cell_direct_rtl_plan_mismatch'),
+            ('staging', {**stage, 'cross_track_m': 0.485}, 'phase_cell_direct_rtl_cross_track_mismatch'),
+            ('handover', {**plan['handover'], 'retries': 1}, 'phase_cell_direct_rtl_plan_mismatch'),
+            ('energy_prediction', {**prediction, 'progress_mps': 4}, 'phase_cell_native_prediction_mismatch'),
+            ('energy_gate', {**plan['energy_gate'], 'energy_multiplier': 1.5}, 'phase_cell_energy_gate_mismatch'),
+        ):
+            with pytest.raises(ValueError, match=error):
+                pins.plan_cell({**plan, field: value}, scope)

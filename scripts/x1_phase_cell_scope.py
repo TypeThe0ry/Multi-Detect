@@ -34,7 +34,19 @@ V3B_SCENARIO = 'mc-return-longphase-v3b'
 V3B_PROFILE = 'x1-mc-return-longphase-v3b-v1'
 V3B_SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-v3b.json'
 V3B_COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-v3b.json'
-DIRECT_RTL_SCENARIOS = frozenset({V3_SCENARIO, V3B_SCENARIO})
+V3C200_SCENARIO = 'mc-return-longphase-v3c200'
+V3C200_PROFILE = 'x1-mc-return-longphase-v3c200-v1'
+V3C200_SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-v3c200.json'
+V3C200_COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-v3c200.json'
+EXPLORATORY_SPEED_SCENARIOS = frozenset({V3B_SCENARIO, V3C200_SCENARIO})
+DIRECT_RTL_SCENARIOS = frozenset({V3_SCENARIO}) | EXPLORATORY_SPEED_SCENARIOS
+PREDICTION_GATE_SCENARIOS = frozenset({LONG200_SCENARIO, V3C200_SCENARIO})
+V3C200_RATIONALE = (
+    'Exploratory SITL measurement at 200 m with the inherited 5.13 m/s OFFBOARD command. '
+    'An entry-speed miss is a safe pre-command abort and a measurement result: '
+    'no retry/re-tune after a miss. Any next attempt requires a new signed scope. '
+    'The inherited 0.48 m cross-track limit applies through native hand-over.'
+)
 V3B_RATIONALE = (
     'Exploratory SITL measurement. The rounded 5.13 m/s OFFBOARD setpoint is near the conditional '
     'unit-slope minimax 5.1344 m/s for the unchanged [5.00, 5.10] m/s entry bin. The four archived '
@@ -44,14 +56,14 @@ V3B_RATIONALE = (
 )
 V3_HANDOVER = dict(protocol='offboard-direct-rtl-v1', command=20, mode_before=[6, 0],
                    mode_after=[4, 5], max_proof_age_ms=500, native_sends=1, retries=0)
-FULL_PACK_SCENARIOS = frozenset({FULL_SCENARIO, LONG200_SCENARIO}) | DIRECT_RTL_SCENARIOS
+FULL_PACK_SCENARIOS = frozenset({FULL_SCENARIO}) | PREDICTION_GATE_SCENARIOS | DIRECT_RTL_SCENARIOS
 EMPTY_SCHEDULE = b'{\n  "schema": "x1.contingency.faults.v1",\n  "faults": []\n}\n'
 SCOPE_PATHS = {SCENARIO: SCOPE_PATH, FULL_SCENARIO: FULL_SCOPE_PATH, LONG200_SCENARIO: LONG200_SCOPE_PATH,
-               V3_SCENARIO: V3_SCOPE_PATH, V3B_SCENARIO: V3B_SCOPE_PATH}
+               V3_SCENARIO: V3_SCOPE_PATH, V3B_SCENARIO: V3B_SCOPE_PATH, V3C200_SCENARIO: V3C200_SCOPE_PATH}
 COUNTER_PATHS = {SCENARIO: COUNTER_PATH, FULL_SCENARIO: FULL_COUNTER_PATH, LONG200_SCENARIO: LONG200_COUNTER_PATH,
-                 V3_SCENARIO: V3_COUNTER_PATH, V3B_SCENARIO: V3B_COUNTER_PATH}
+                 V3_SCENARIO: V3_COUNTER_PATH, V3B_SCENARIO: V3B_COUNTER_PATH, V3C200_SCENARIO: V3C200_COUNTER_PATH}
 PROFILES = {SCENARIO: PROFILE, FULL_SCENARIO: FULL_PROFILE, LONG200_SCENARIO: LONG200_PROFILE,
-            V3_SCENARIO: V3_PROFILE, V3B_SCENARIO: V3B_PROFILE}
+            V3_SCENARIO: V3_PROFILE, V3B_SCENARIO: V3B_PROFILE, V3C200_SCENARIO: V3C200_PROFILE}
 AIRFRAME_PATH = ROOT / 'configs/airframes/delta_tailsitter_gimbal.json'
 REPORT_SHA = '717faee97ef9e6cb338171db97e40eb3c960288dfad3d43106542026c31e78d2'
 # Full-pack has no battery-drop fault to wait for; 20 s after scenario origin gives >=6.0 s of settled
@@ -162,7 +174,7 @@ def generate(*, mode, world, image, profile_path, scenario_id=SCENARIO):
             predicate='fresh battery.b[0] - process-bound ESC counter used_wh_upper > '
                       'initial_battery.nominal_floor_pct / 100 * pack_wh + reserve_energy_wh',
             rationale=FULL_GATE_RATIONALE)
-    if scenario_id == LONG200_SCENARIO:
+    if scenario_id in PREDICTION_GATE_SCENARIOS:
         doc.update(cells=long200_cells(), land_controls=[], measurement_energy_gate=dict(
             rule='native_energy_prediction', floor_wh=47.52, energy_multiplier=1.25,
             predicate='fresh battery.b[0] - process-bound ESC counter used_wh_upper > max(floor_wh, '
@@ -179,7 +191,12 @@ def generate(*, mode, world, image, profile_path, scenario_id=SCENARIO):
         selected = {f'rtl-r{r}-h{h}-v3' for r, h in product((1, 2), repeat=2)}
         doc.update(cells=[cell for cell in doc['cells'] if cell['cell_id'] in selected],
                    land_controls=[], handover=V3_HANDOVER)
-        if scenario_id == V3B_SCENARIO:
+        if scenario_id == V3C200_SCENARIO:
+            doc.update(staging_command_speed_mps=5.13, measurement_rationale=V3C200_RATIONALE,
+                       staging_cross_track_m=0.48)
+            doc['cells'] = [{**cell, 'cell_id': cell['cell_id'].replace('rtl-r2-', 'rtl-200-'), 'radius_m': [200]}
+                            for cell in cells() if cell['cell_id'] in ('rtl-r2-h1-v3', 'rtl-r2-h2-v3')]
+        elif scenario_id == V3B_SCENARIO:
             doc.update(staging_command_speed_mps=5.13, measurement_rationale=V3B_RATIONALE)
             doc['cells'] = [{**cell, 'cell_id': cell['cell_id'] + 'b'} for cell in doc['cells']]
     return {**doc, 'scope_sha256': canonical_sha256(doc)}
@@ -216,7 +233,7 @@ def finite(value):
 
 
 def battery_sufficiency_required_wh(scope, budget, stage=None):
-    if scope.get('scenario_id') == LONG200_SCENARIO:
+    if scope.get('scenario_id') in PREDICTION_GATE_SCENARIOS:
         predicted = stage.get('native_energy_upper_wh') if stage is not None else None
         if not finite(predicted) or predicted <= 0:
             return None
@@ -245,15 +262,18 @@ def long200_plan_gate(scope, predicted):
 
 def plan_cell(plan, scope):
     """Resolve a stable cell and exact reviewed test point (shared endpoints are legal)."""
-    long200 = scope['scenario_id'] == LONG200_SCENARIO
+    predicted_gate = scope['scenario_id'] in PREDICTION_GATE_SCENARIOS
     direct = scope['scenario_id'] in DIRECT_RTL_SCENARIOS
     fields = {'schema', 'scenario_id', 'scope_sha256', 'cell_id', 'target', 'staging', 'evidence_sha256'}
-    if long200:
+    if predicted_gate:
         fields.update(('energy_prediction', 'energy_gate'))
     if direct:
         fields.add('handover')
-    if scope['scenario_id'] == V3B_SCENARIO:
+    if scope['scenario_id'] in EXPLORATORY_SPEED_SCENARIOS:
         fields.add('measurement_rationale')
+    combined = scope['scenario_id'] == V3C200_SCENARIO
+    if combined:
+        fields.add('direct_native_time_upper_s')
     if not isinstance(plan, dict) or set(plan) != fields or (plan['schema'], plan['scenario_id'], plan['scope_sha256']) != (
         'x1.phase-cell-plan.v1', scope['scenario_id'], scope['scope_sha256'],
     ):
@@ -271,7 +291,7 @@ def plan_cell(plan, scope):
     if not isinstance(stage, dict) or set(stage) != required or not all(map(finite, stage.values())):
         raise ValueError('phase_cell_staging_values_invalid')
     positive = required - {'start_along_m', 'loiter_along_m', 'limit_along_m', 'command_speed_mps'}
-    command_cap = scope['parameters']['MPC_XY_VEL_MAX' if scope['scenario_id'] == V3B_SCENARIO
+    command_cap = scope['parameters']['MPC_XY_VEL_MAX' if scope['scenario_id'] in EXPLORATORY_SPEED_SCENARIOS
                                       else 'MPC_XY_CRUISE']
     if any(stage[k] <= 0 for k in positive) or not (
         0 <= abs(stage['command_speed_mps']) <= command_cap
@@ -280,7 +300,9 @@ def plan_cell(plan, scope):
         and (target['entry_speed_mps'] == 0) == (stage['command_speed_mps'] == 0)
     ):
         raise ValueError('phase_cell_staging_limits_invalid')
-    if scope['scenario_id'] == V3B_SCENARIO and plan['measurement_rationale'] != scope['measurement_rationale']:
+    if combined and stage['cross_track_m'] != scope['staging_cross_track_m']:
+        raise ValueError('phase_cell_direct_rtl_cross_track_mismatch')
+    if scope['scenario_id'] in EXPLORATORY_SPEED_SCENARIOS and plan['measurement_rationale'] != scope['measurement_rationale']:
         raise ValueError('phase_cell_exploratory_rationale_mismatch')
     start, loiter, limit = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'limit_along_m'))
     speed = stage['command_speed_mps']
@@ -295,10 +317,16 @@ def plan_cell(plan, scope):
     duration, energy = _native_terminal_floor(scope, target, stage)
     if stage['native_time_upper_s'] < duration or Fraction(str(stage['native_energy_upper_wh'])) < energy:
         raise ValueError('phase_cell_native_bound_below_pinned_terminal_floor')
-    if long200:
+    if predicted_gate:
         prediction = long200_prediction(scope, target, stage)
+        native_time = prediction['native_time_upper_s']
+        if combined:
+            direct_time = plan['direct_native_time_upper_s']
+            if not finite(direct_time) or direct_time <= 0:
+                raise ValueError('phase_cell_direct_rtl_time_invalid')
+            native_time = max(native_time, direct_time)
         if (canonical_sha256(plan['energy_prediction']) != canonical_sha256(prediction)
-                or stage['native_time_upper_s'] != prediction['native_time_upper_s']
+                or stage['native_time_upper_s'] != native_time
                 or stage['native_energy_upper_wh'] != prediction['E_pred_wh']):
             raise ValueError('phase_cell_native_prediction_mismatch')
         if canonical_sha256(plan['energy_gate']) != canonical_sha256(long200_plan_gate(scope, prediction['E_pred_wh'])):
