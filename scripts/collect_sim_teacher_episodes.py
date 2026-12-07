@@ -7549,6 +7549,9 @@ def run_episode(
             recorder.begin_mavlink_stream()
 
             def _record_mavlink(row: dict[str, Any]) -> None:
+                no_fly_failsafe = getattr(x1_scenario, "no_fly_failsafe", None)
+                if no_fly_failsafe is not None:
+                    no_fly_failsafe.observe(row)
                 if str(row.get("message_type", "")).upper() == "STATUSTEXT":
                     launch_status_texts.append(str(row.get("text", "")))
                 controller = horizon_stabilizer
@@ -8200,17 +8203,25 @@ def run_episode(
                     detector_loop = DetectorLoop(detector_config, detector_provider, capture_detector_rgb,
                                                  detector_readback, record_detector_frame,
                                                  record_census=recorder.record_mavlink)
+                def record_horizon(row):
+                    recorder.record_mavlink(row)
+                    if row["message_type"] == "host_horizon_expected_after_failsafe":
+                        recorder.meta["horizon_stabilization"]["expected_after_failsafe"] = {
+                            name: value for name, value in row.items() if name != "message_type"
+                        }
+
+                no_fly_failsafe = getattr(x1_scenario, "no_fly_failsafe", None)
                 horizon_loop = HostHorizonLoop(
                     horizon_stabilizer,
                     sample,
                     send_quaternion,
                     session=session,
-                    record=recorder.record_mavlink,
+                    record=record_horizon,
                     detector_loop=detector_loop,
                     readback_diagnostics=readback_diagnostics,
+                    failsafe_before=no_fly_failsafe.before if no_fly_failsafe is not None else None,
                 )
                 gimbal_send_gate.before_close = horizon_loop.close
-                horizon_loop.start()
                 recorder.meta["horizon_stabilization"] = {
                     "source": horizon_stabilizer.source,
                     "mode": horizon_stabilizer.mode,
@@ -8236,6 +8247,7 @@ def run_episode(
                                             if plan.gimbal_bridge_stabilize else
                                             "unverified; pinned timer is 5 Hz"),
                 }
+                horizon_loop.start()
                 # Settle before the first transition; startup slew is not a
                 # horizon-lock acceptance window. Only measured feedback admits it.
                 deadline = time.monotonic() + 30.0
@@ -10229,7 +10241,13 @@ def run_episode(
                 horizon_loop.check()
                 recorder.meta["horizon_stabilization"]["sent_count"] = horizon_loop.sent_count
             try:
-                _finish_teacher_gimbal(gimbal_session, episode_watchdog.check)
+                if horizon_loop is not None and horizon_loop.expected_after_failsafe is not None:
+                    # The shared manager session is closed. Check any last bridge send before teardown.
+                    while horizon_loop.ticket is not None and not horizon_loop.ticket.done.wait(0.02):
+                        episode_watchdog.check()
+                    horizon_loop.check()
+                else:
+                    _finish_teacher_gimbal(gimbal_session, episode_watchdog.check)
                 gimbal_send_gate.close()
                 if gimbal_session is not None:
                     recorder.record_mavlink({"message_type": "collector_gimbal_send_gate",

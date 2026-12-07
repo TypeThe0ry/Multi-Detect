@@ -19,6 +19,12 @@ GIMBAL_DEVICE_FLAGS_YAW_IN_VEHICLE_FRAME = 1
 GIMBAL_DEVICE_FLAGS_YAW_IN_EARTH_FRAME = 2
 
 
+class GimbalOwnershipLost(RuntimeError):
+    def __init__(self, receive_monotonic_ns: int) -> None:
+        super().__init__("gimbal manager ownership lost")
+        self.receive_monotonic_ns = receive_monotonic_ns
+
+
 class GimbalManagerSession:
     """Nonblocking, serialized gimbal manager transaction on the telemetry reader.
 
@@ -184,7 +190,7 @@ class GimbalManagerSession:
                             if self.phase == "command_ack":
                                 self.phase = "ready"
                             continue
-                        raise RuntimeError("gimbal manager ownership lost")
+                        raise GimbalOwnershipLost(stamp)
             self._check_deadline(self.clock_ns(), self.reader.state.vehicle_time_boot_ms)
             if self.phase == "idle" and self.pending:
                 self._start("configure_ack", 1001, (*self.identity, -1.0, -1.0, 0.0, 0.0, float(self.device_id)))

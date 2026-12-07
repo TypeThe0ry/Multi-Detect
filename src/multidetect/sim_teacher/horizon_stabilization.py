@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from enum import Enum
 
 from multidetect.camera_mount import _mat_mul, _mat_transpose, rpy_rotation
+from multidetect.gimbal_controller import GimbalOwnershipLost
 from .target_tracking import (
     WorldTarget, ingress_slew_joint, pointing_error_deg, solve_track_target, track_horizon_error_deg,
     unit, world_offset_ned, world_target_direction,
@@ -1055,11 +1056,13 @@ class HostHorizonLoop:
 
     def __init__(
         self, stabilizer, sample, send, *, session=None, record=None, clock=time.monotonic,
-        detector_loop=None, readback_diagnostics=False,
+        detector_loop=None, readback_diagnostics=False, failsafe_before=None,
     ):
         self.stabilizer, self.sample, self.send = stabilizer, sample, send
         self.detector_loop = detector_loop
         self.session, self.clock, self.record = session, clock, record
+        self.failsafe_before = failsafe_before
+        self.expected_after_failsafe = None
         self.stop_event = threading.Event()
         self.thread = None
         self.error = None
@@ -1085,14 +1088,29 @@ class HostHorizonLoop:
 
     def step(self):
         if self.session is not None:
-            self.session.poll()
+            try:
+                self.session.poll()
+            except GimbalOwnershipLost as exc:
+                stamp = exc.receive_monotonic_ns
+                failsafe = self.failsafe_before(stamp) if self.failsafe_before is not None else None
+                if failsafe is None:
+                    raise
+                self._check_transport()
+                event = {**failsafe, "event": "expected_after_failsafe", "reason": str(exc),
+                         "ownership_lost_monotonic_ns": stamp}
+                self.session.close()
+                self.session.owned = False
+                if self.record is not None:
+                    self.record({"message_type": "host_horizon_expected_after_failsafe", **event})
+                self.expected_after_failsafe = event
+                self.stop_event.set()
+                return
             if not self.session.owned:
                 raise RuntimeError("horizon stabilization lost gimbal manager ownership")
         if self.ticket is not None:
             if not self.ticket.done.is_set():
                 return
-            if self.ticket.error is not None:
-                raise RuntimeError("horizon transport failed") from self.ticket.error
+            self._check_transport()
             started_ns = getattr(self.ticket, "started_ns", None)
             started_vehicle_ms = getattr(self.ticket, "started_vehicle_ms", None)
             if not self._pending_lock:
@@ -1170,9 +1188,15 @@ class HostHorizonLoop:
         self.thread.start()
         return self
 
+    def _check_transport(self):
+        if self.ticket is not None and self.ticket.done.is_set() and self.ticket.error is not None:
+            raise RuntimeError("horizon transport failed") from self.ticket.error
+
     def check(self):
         if self.error is not None:
             raise RuntimeError("host horizon stabilization failed") from self.error
+        if self.expected_after_failsafe is not None:
+            self._check_transport()
 
     def close(self):
         self.stop_event.set()
