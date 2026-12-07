@@ -162,6 +162,20 @@ MC_LONGPHASE_WIND_MPS = 1.5
 class MCLongPhaseBinding:
     evidence_sha256: str
     position_truth_sha256: str
+    model_sha256: str | None = None
+
+
+def mc_longphase_frame_evidence_sha256(model_sha256, readback, home):
+    return canonical_sha256({
+        "model_sha256": model_sha256,
+        "frame": asdict(readback.frame),
+        "entry_ne_amsl": readback.point_ne_amsl,
+        "home_ne_amsl": home,
+        "position_truth_sha256": readback.position_truth_sha256,
+        "altitude_error_m": readback.altitude_error_m,
+        "entry_speed_mps": readback.ground_speed_upper_mps,
+        "wind_upper_mps": 0,
+    })
 
 
 def mc_longphase_entry_in_domain(entry, home, altitude_error, speed, wind):
@@ -217,6 +231,8 @@ class MCRecoveryEnvelope:
     def longphase_digest(self):
         payload = asdict(self)
         del payload["certification_sha256"]
+        if self.longphase is not None and self.longphase.model_sha256 is None:
+            del payload["longphase"]["model_sha256"]  # Preserve PR 270 certificates.
         return canonical_sha256(payload)
 
     def bounds(self, *, frame, entry, home, error, altitude_error, speed, wind, ground_speed_cap):
@@ -312,6 +328,8 @@ class PathReadback:
     mc_descent: MCImmediateDescentEnvelope | None = None
     # Independent pin supplied by the trusted readback port after admitting a certificate.
     mc_longphase_certification_sha256: str | None = None
+    # Only the opt-in goal SITL readback supplies the independent model pin.
+    mc_longphase_model_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
