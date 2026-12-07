@@ -762,7 +762,7 @@ def bounded_battery_reading(package, snapshot):
     return BatteryReading(float(pct), stamp, remaining_wh, absolute_error_wh, stamp)
 
 
-def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decision=False,
+def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decision=False, orin_emu_decision=False,
                     retask_cpu_decision=False, retask_deferred=False, retask_deferred_gpu=False,
                     host_prefetch_audit=None):
     """Publish readbacks and labelled SIM fixtures, never collector vehicle ports."""
@@ -813,6 +813,10 @@ def demo_perception(package, profile, dem, steps, *, max_calls=3, fl17_cpu_decis
         from multidetect.autonomy.x1_sitl_policy import FL17_CPU_DECISION_MS
 
         tool_timing = {"total_ms": FL17_CPU_DECISION_MS, "fl17_cpu_decision": True}
+    if orin_emu_decision:
+        from multidetect.autonomy.x1_sitl_policy import ORIN_EMU_DECISION_MS
+
+        tool_timing = {"total_ms": ORIN_EMU_DECISION_MS, "orin_emu_decision": True}
     if retask_cpu_decision or retask_deferred_gpu:
         from multidetect.autonomy.x1_sitl_policy import RETASK_CPU_DECISION_MS, RETASK_DEFERRED_DECISION_MS
 
@@ -1013,6 +1017,7 @@ def make_scenario(args, mission, steps, record):
             extra["tool_runner"], perception_tick = demo_perception(
                 package, profile, mission["terrain"], steps,
                 **({"fl17_cpu_decision": True} if fl17_cpu_decision else {}),
+                **({"orin_emu_decision": True} if orin_emu is not None else {}),
                 **({"retask_cpu_decision": True} if retask_cpu_decision else {}),
                 **({"retask_deferred": True} if retask_deferred else {}),
                 **({"retask_deferred_gpu": True} if retask_deferred_gpu else {}), **tool_options)

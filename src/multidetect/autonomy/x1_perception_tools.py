@@ -596,6 +596,7 @@ class ToolRunner:
         fl17_cpu_decision=False,
         retask_cpu_decision=False,
         retask_deferred=False,
+        orin_emu_decision=False,
         max_age_ms=_MAX_OBSERVATION_AGE_MS,
         clock_ms=_now_ms,
         detector_config: DetectorConfig | None = None,
@@ -610,7 +611,13 @@ class ToolRunner:
             not callable(host_prefetch_audit) or max_calls != len(RETASK_PREFETCH_TOOLS) or detector_config is not None
         ):
             raise ValueError("host retask prefetch requires two ordinary decision tool calls and an audit sink")
+        if orin_emu_decision and (fl17_cpu_decision or retask_cpu_decision):
+            raise ValueError("the orin-emu decision window excludes the CPU decision budgets")
         max_total_ms = FL17_CPU_DECISION_MS if fl17_cpu_decision and max_calls <= 1 else 3_000
+        if orin_emu_decision:
+            from .x1_sitl_policy import ORIN_EMU_DECISION_MS
+
+            max_total_ms = ORIN_EMU_DECISION_MS  # SITL-only: the whole event window, not only the ticket, is relaxed
         if retask_cpu_decision and max_calls <= 2:
             from .x1_sitl_policy import RETASK_DEFERRED_DECISION_MS
 

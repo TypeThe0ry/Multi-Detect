@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from test_x1_contingency import PROFILE, mission_and_executor, Vehicle
+from test_x1_fl17_cpu_decision import executor, request
 
 from multidetect.autonomy.airframe_profile import load_airframe_profile
 from multidetect.autonomy.x1_contingency_executor import MAX_DECISION_AGE_MS, X1ContingencyExecutor, X1Envelope
@@ -92,3 +93,31 @@ def test_deadline_report_counts_turns_that_would_also_fit_3_s(tmp_path):
     assert report["within_standard_ratio"] == pytest.approx(1 / 3)
     assert report["max_latency_ms"] == 9400.0 and report["orin_deadline_relaxed"] is True
     assert orin_deadline_report(tmp_path / "missing.jsonl") is None
+
+
+def test_orin_emu_tool_window_is_extended_only_with_the_orin_flag():
+    from multidetect.autonomy.x1_perception_tools import PerceptionSources, ToolProtocolError, ToolRunner
+
+    with pytest.raises(ValueError):
+        ToolRunner(PerceptionSources(), max_calls=1, total_ms=ORIN_EMU_DECISION_MS)  # default window stays <= 3 s
+    with pytest.raises(ValueError):
+        ToolRunner(PerceptionSources(), max_calls=1, total_ms=ORIN_EMU_DECISION_MS, orin_emu_decision=True,
+                   fl17_cpu_decision=True)
+
+    def run(enabled):
+        clock = [1000]
+        loop = ToolRunner(PerceptionSources(), max_calls=1, total_ms=ORIN_EMU_DECISION_MS if enabled else 2500,
+                          orin_emu_decision=enabled, clock_ms=lambda: clock[0])
+        req = {**request(), "deadline_ms": 13_000}
+
+        def respond(turn):
+            clock[0] = 10_500  # 9.5 s of paced Orin decode
+            return json.dumps(dict(schema=executor.DECISION_SCHEMA, request_id=turn["request_id"],
+                                   event_id=turn["event_id"], mission_id=turn["state"]["mission_id"],
+                                   revision=turn["state"]["revision"], action="return", params={}))
+
+        return loop.run(req, respond, 13_000)
+
+    assert json.loads(run(True))["action"] == "return"
+    with pytest.raises(ToolProtocolError, match="window_timeout"):
+        run(False)
