@@ -382,7 +382,7 @@ def _verify_attempt(attempt, *, draft_result=None):
         bound = {**bound, 'frame_id': last['frame_id'], 'frame_hrt_us': last['frame_hrt_us'],
                  'frame_received_us': last_ns // 1000, 'counter': reading,
                  'raw_voltage_v': sample.voltage_v, 'raw_voltage_source_us': sample.source_us}
-    if scenario_id == scope_api.LONG200_SCENARIO:
+    if scenario_id in scope_api.PREDICTION_GATE_SCENARIOS:
         if counter.review_sha256 is None:
             raise ValueError('phase_cell_prediction_counter_review_required')
         comparison = _prediction_reconciliation(root, result, truth, contact, sent, bound, plan)

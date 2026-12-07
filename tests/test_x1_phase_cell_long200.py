@@ -20,9 +20,10 @@ OLD_PACKAGE = ARCHIVE / 'rad-tol'
 BUDGET = dict(time_s=1000, reserve_time_s=120, energy_wh=97.68, reserve_energy_wh=19.536)
 
 
+@pytest.mark.parametrize('scenario', sorted(pins.PREDICTION_GATE_SCENARIOS))
 @pytest.mark.parametrize(('prediction', 'required'), [(30, '47.52'), (38.016, '47.52'), (40, '50')])
-def test_long200_strict_energy_and_unchanged_time_limit(prediction, required):
-    scope = pins.checked_scope(scenario_id=pins.LONG200_SCENARIO)
+def test_long200_strict_energy_and_unchanged_time_limit(scenario, prediction, required):
+    scope = pins.checked_scope(scenario_id=scenario)
     stage = dict(native_energy_upper_wh=prediction, native_time_upper_s=160)
     assert pins.battery_sufficiency_required_wh(scope, BUDGET, stage) == Fraction(required)
     at_equality = float(Fraction(required) + 20)

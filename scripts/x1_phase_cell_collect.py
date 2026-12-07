@@ -278,7 +278,7 @@ def finalize(output, scope, cell, landing, failure, *, requested_cell_id=None):
                                 if (output / name).is_file()},
                   decisions=artifact(output / 'decisions.json', output))
     result_path = output / 'flight/result.json'
-    if scope['scenario_id'] == scope_api.LONG200_SCENARIO:
+    if scope['scenario_id'] in scope_api.PREDICTION_GATE_SCENARIOS:
         result['energy_gate_frames'] = [
             {**row['energy_gate'], 'checkpoint': row['message_type'], 'frame_id': row['frame_id'],
              'frame_hrt_us': row.get('frame_hrt_us'), 'allowed': row['allowed'], 'reason': row['reason']}
@@ -286,7 +286,7 @@ def finalize(output, scope, cell, landing, failure, *, requested_cell_id=None):
             if row['message_type'] in ('phase_cell_staged_reserve', 'phase_cell_precommand_reserve')
             and 'energy_gate' in row
         ]
-    if scope['scenario_id'] == scope_api.LONG200_SCENARIO and result['status'] == 'collected':
+    if scope['scenario_id'] in scope_api.PREDICTION_GATE_SCENARIOS and result['status'] == 'collected':
         from scripts.x1_phase_cell_audit import _verify_attempt
 
         try:
@@ -330,7 +330,7 @@ def collect(args):
             archive_input(review, output, 'counter.validation.json')
         counter = scope_api.check_counter(counter_path, scope)
         if counter.review_sha256 is None:
-            if scenario_id == scope_api.LONG200_SCENARIO:
+            if scenario_id in scope_api.PREDICTION_GATE_SCENARIOS:
                 raise ValueError('phase_cell_prediction_counter_review_required')
             if scenario_id in scope_api.DIRECT_RTL_SCENARIOS:
                 raise ValueError('phase_cell_direct_rtl_counter_review_required')
