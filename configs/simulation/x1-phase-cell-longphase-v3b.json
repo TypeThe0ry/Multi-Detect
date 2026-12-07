@@ -1,0 +1,169 @@
+{
+  "schema": "x1.phase-cell-scope.v1",
+  "basis": "ASSUMED_SIM",
+  "scope": "SITL-only",
+  "scenario_id": "mc-return-longphase-v3b",
+  "profile_id": "x1-mc-return-longphase-v3b-v1",
+  "purpose": "measurement-only",
+  "source_report_sha256": "717faee97ef9e6cb338171db97e40eb3c960288dfad3d43106542026c31e78d2",
+  "world": "rw_farm_iowa_w6km__clear_noon",
+  "world_sha256": "4e09aa4febff6b78568201a94bc4552ac5bbc6420f2c128d0784e1845bb9999c",
+  "image_id": "sha256:871d3f3ea016a585834ce82e2f55c3116b7bf904940db45cbd7b4155de39c55d",
+  "px4_commit": "83c4f4e580558816f0e398918f66358988004696",
+  "dem_sha256": "4bb6d4a0d3bf3bd6adaf512af722135bbf99448907161a328326a0d620a97cae",
+  "airframe_profile_sha256": "5e9609a9f32c216b204185d1ef56fdb59af3056eb76a28b85ad8306c3c80997c",
+  "inherited_physical_inputs": {
+    "scenario_id": "rw_farm_iowa_w6km__clear_noon",
+    "scenario_sha256": "fb63bb40349c2d5f7ccb40a881354b7d801d9d0571a710bcf566cc16069d0428",
+    "runtime_sha256": "99ba5c5077af363082a762e90ebaefb1e89711601cd3ef2ced080e1f5ba80448",
+    "truth_sha256": "a1d005b5ebf8ef3b23d1f7783677b96f79f95efc106c029dd5586559f42ae69a",
+    "site_profile_sha256": "430d661c488f94589f355e12696c14013e5bcf307323311554242b3c8ba38f4f",
+    "seed": 91000,
+    "package_sha256": "601357dcad69f11f32a679afe58fec5063bd95d85d17ac9fc2de9b5809278aba",
+    "schedule_sha256": "6bfb093ba742925d2b56a9ab0eb3fb976fd436ebf58c4e1b5b5fff691fd23625",
+    "px4_profile": "pinned",
+    "home_ne_amsl_m": [
+      0.0,
+      0.0,
+      318.23
+    ],
+    "long57_template_sha256": "799810c7930935aaf63010c978ef515dbe7775a8ea58213f559be43aac41bb72"
+  },
+  "parameters": {
+    "RTL_TYPE": 0,
+    "RTL_CONE_ANG": 0,
+    "RTL_LAND_DELAY": 0,
+    "RTL_DESCEND_ALT": 73,
+    "MPC_XY_CRUISE": 5.0,
+    "MPC_Z_V_AUTO_DN": 1.5,
+    "MPC_LAND_SPEED": 0.7,
+    "NAV_ACC_RAD": 2.0,
+    "FW_AIRSPD_MIN": 12,
+    "FW_AIRSPD_TRIM": 15,
+    "FW_AIRSPD_MAX": 18,
+    "MPC_XY_VEL_MAX": 5.5,
+    "MPC_ACC_HOR": 3.0,
+    "MPC_ACC_HOR_MAX": 5.0,
+    "MPC_JERK_AUTO": 4.0,
+    "MPC_TILTMAX_AIR": 45.0,
+    "MPC_LAND_ALT1": 10.0,
+    "MPC_LAND_ALT3": 1.0,
+    "MPC_LAND_CRWL": 0.3,
+    "RTL_RETURN_ALT": 73
+  },
+  "pad": {
+    "radius_m": 16,
+    "elevation_error_m": 13.0
+  },
+  "approved_reserve_source": "601357dcad69f11f32a679afe58fec5063bd95d85d17ac9fc2de9b5809278aba",
+  "cells": [
+    {
+      "cell_id": "rtl-r1-h1-v3b",
+      "action": "return",
+      "radius_m": [
+        30,
+        65,
+        100
+      ],
+      "height_m": [
+        83,
+        84,
+        85
+      ],
+      "entry_speed_mps": [
+        5,
+        5.05,
+        5.1
+      ]
+    },
+    {
+      "cell_id": "rtl-r1-h2-v3b",
+      "action": "return",
+      "radius_m": [
+        30,
+        65,
+        100
+      ],
+      "height_m": [
+        85,
+        85.5,
+        86
+      ],
+      "entry_speed_mps": [
+        5,
+        5.05,
+        5.1
+      ]
+    },
+    {
+      "cell_id": "rtl-r2-h1-v3b",
+      "action": "return",
+      "radius_m": [
+        100,
+        150,
+        200
+      ],
+      "height_m": [
+        83,
+        84,
+        85
+      ],
+      "entry_speed_mps": [
+        5,
+        5.05,
+        5.1
+      ]
+    },
+    {
+      "cell_id": "rtl-r2-h2-v3b",
+      "action": "return",
+      "radius_m": [
+        100,
+        150,
+        200
+      ],
+      "height_m": [
+        85,
+        85.5,
+        86
+      ],
+      "entry_speed_mps": [
+        5,
+        5.05,
+        5.1
+      ]
+    }
+  ],
+  "land_controls": [],
+  "initial_battery": {
+    "mode": "nominal_full_pack",
+    "staging_not_before_ms": 20000,
+    "nominal_drain_s": 1800,
+    "nominal_floor_pct": 50
+  },
+  "measurement_energy_gate": {
+    "rule": "battery_sufficiency",
+    "pack_wh": 95.04,
+    "reserve_energy_wh": 19.536,
+    "predicate": "fresh battery.b[0] - process-bound ESC counter used_wh_upper > initial_battery.nominal_floor_pct / 100 * pack_wh + reserve_energy_wh",
+    "rationale": "These isolated SITL flights measure phase power and time without risking real hardware. The conservative model prices about 1,295 m of path for an 87 m radius cell and gives no braking credit. With the staged approach debit it screened out all 18 return cells before measurement. Native energy is informational and needs_measurement_followup. The quoted native time still gates dispatch."
+  },
+  "handover": {
+    "protocol": "offboard-direct-rtl-v1",
+    "command": 20,
+    "mode_before": [
+      6,
+      0
+    ],
+    "mode_after": [
+      4,
+      5
+    ],
+    "max_proof_age_ms": 500,
+    "native_sends": 1,
+    "retries": 0
+  },
+  "staging_command_speed_mps": 5.13,
+  "measurement_rationale": "Exploratory SITL measurement. The rounded 5.13 m/s OFFBOARD setpoint is near the conditional unit-slope minimax 5.1344 m/s for the unchanged [5.00, 5.10] m/s entry bin. The four archived 5.0 m/s commands do not identify command-speed response. An entry-speed miss is possible and is a safe pre-command abort and a measurement result. No retry, and no re-tuning of tolerances, grid or command speed after a miss. Any next attempt requires a new signed scope.",
+  "scope_sha256": "f35f6f85efec35e4c8678a9a28c26985108315327c81a05be0045f32b96aa2d6"
+}

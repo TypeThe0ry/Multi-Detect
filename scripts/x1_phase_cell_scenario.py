@@ -17,7 +17,7 @@ from multidetect.sim_teacher.streams import MavlinkReader
 from multidetect.sim_teacher.x1_scenario import CollectorScenario, SitlScenarioTransport, wind_baseline
 from multidetect.sim_teacher.x1_visible_provider import SitlVisibleProvider, _mav
 from scripts.x1_phase_cell_scope import (
-    FULL_PACK_SCENARIOS, LONG200_SCENARIO, PREARM_FULL_PCT_MIN, PROFILES, V3_SCENARIO,
+    DIRECT_RTL_SCENARIOS, FULL_PACK_SCENARIOS, LONG200_SCENARIO, PREARM_FULL_PCT_MIN, PROFILES,
     battery_sufficiency_required_wh, finite,
 )
 PREARM_STATIONARY_MPS = 0.01  # Existing touchdown certificate stationary-spawn predicate.
@@ -497,7 +497,7 @@ class PhaseCellScenario(CollectorScenario):
             self.abort('entry_proof_stale_at_dispatch', stream_ages_ms=stream_ages)
         snapshot = self.provider.parameters
         generation = 0 if self.full_pack else 1
-        direct = self.scope.get('scenario_id') == V3_SCENARIO
+        direct = self.scope.get('scenario_id') in DIRECT_RTL_SCENARIOS
         if frame.mode != (OFFBOARD if direct else AUTO_LOITER) or snapshot is None or snapshot.generation != generation:
             self.abort('entry_mode_or_fault_generation_changed', stream_ages_ms=stream_ages)
         if direct and args != (*self.target_peer, self.scope['handover']['command'], 0, *([0] * 7)):
@@ -973,7 +973,7 @@ class PhaseCellScenario(CollectorScenario):
 
     def start(self):
         stage, target = self.stage, self.plan['target']
-        direct = self.scope.get('scenario_id') == V3_SCENARIO
+        direct = self.scope.get('scenario_id') in DIRECT_RTL_SCENARIOS
         start, trigger, speed = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'command_speed_mps'))
         runup = rtl_runup_screen(stage, target, self.scope['parameters'], direct=direct) if self._rtl_moving() else None
         settle = RtlStartSettle()
@@ -1112,7 +1112,7 @@ class PhaseCellScenario(CollectorScenario):
     def dispatch(self, origin):
         # Warm wire-v2 tokenizer and extract static inputs BEFORE taking the proof frame
         # so the pinned 500 ms freshness window only covers frame-dependent checks.
-        direct = self.scope.get('scenario_id') == V3_SCENARIO
+        direct = self.scope.get('scenario_id') in DIRECT_RTL_SCENARIOS
         if not direct:  # prepare() already warmed the tokenizer before starting the OFFBOARD stream.
             self._warm_wire_v2()
         floor = self.scope.get('fault_floor_pct')

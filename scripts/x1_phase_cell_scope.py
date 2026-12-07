@@ -30,16 +30,28 @@ V3_SCENARIO = 'mc-return-longphase-v3'
 V3_PROFILE = 'x1-mc-return-longphase-v3-v1'
 V3_SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-v3.json'
 V3_COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-v3.json'
+V3B_SCENARIO = 'mc-return-longphase-v3b'
+V3B_PROFILE = 'x1-mc-return-longphase-v3b-v1'
+V3B_SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-v3b.json'
+V3B_COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-v3b.json'
+DIRECT_RTL_SCENARIOS = frozenset({V3_SCENARIO, V3B_SCENARIO})
+V3B_RATIONALE = (
+    'Exploratory SITL measurement. The rounded 5.13 m/s OFFBOARD setpoint is near the conditional '
+    'unit-slope minimax 5.1344 m/s for the unchanged [5.00, 5.10] m/s entry bin. The four archived '
+    '5.0 m/s commands do not identify command-speed response. An entry-speed miss is possible '
+    'and is a safe pre-command abort and a measurement result. No retry, and no re-tuning of '
+    'tolerances, grid or command speed after a miss. Any next attempt requires a new signed scope.'
+)
 V3_HANDOVER = dict(protocol='offboard-direct-rtl-v1', command=20, mode_before=[6, 0],
                    mode_after=[4, 5], max_proof_age_ms=500, native_sends=1, retries=0)
-FULL_PACK_SCENARIOS = frozenset({FULL_SCENARIO, LONG200_SCENARIO, V3_SCENARIO})
+FULL_PACK_SCENARIOS = frozenset({FULL_SCENARIO, LONG200_SCENARIO}) | DIRECT_RTL_SCENARIOS
 EMPTY_SCHEDULE = b'{\n  "schema": "x1.contingency.faults.v1",\n  "faults": []\n}\n'
 SCOPE_PATHS = {SCENARIO: SCOPE_PATH, FULL_SCENARIO: FULL_SCOPE_PATH, LONG200_SCENARIO: LONG200_SCOPE_PATH,
-               V3_SCENARIO: V3_SCOPE_PATH}
+               V3_SCENARIO: V3_SCOPE_PATH, V3B_SCENARIO: V3B_SCOPE_PATH}
 COUNTER_PATHS = {SCENARIO: COUNTER_PATH, FULL_SCENARIO: FULL_COUNTER_PATH, LONG200_SCENARIO: LONG200_COUNTER_PATH,
-                 V3_SCENARIO: V3_COUNTER_PATH}
+                 V3_SCENARIO: V3_COUNTER_PATH, V3B_SCENARIO: V3B_COUNTER_PATH}
 PROFILES = {SCENARIO: PROFILE, FULL_SCENARIO: FULL_PROFILE, LONG200_SCENARIO: LONG200_PROFILE,
-            V3_SCENARIO: V3_PROFILE}
+            V3_SCENARIO: V3_PROFILE, V3B_SCENARIO: V3B_PROFILE}
 AIRFRAME_PATH = ROOT / 'configs/airframes/delta_tailsitter_gimbal.json'
 REPORT_SHA = '717faee97ef9e6cb338171db97e40eb3c960288dfad3d43106542026c31e78d2'
 # Full-pack has no battery-drop fault to wait for; 20 s after scenario origin gives >=6.0 s of settled
@@ -163,10 +175,13 @@ def generate(*, mode, world, image, profile_path, scenario_id=SCENARIO):
             prediction_policy=dict(progress_mps=3.9, headwind_mps=0, path_margin_m=1,
                                    phase_time_multiplier=1.1, archive_sha256=LONG200_SUMMARY_SHA256,
                                    source_results={attempt: digest for _, attempt, digest, _, _ in LONG200_MEASUREMENTS}))
-    if scenario_id == V3_SCENARIO:
+    if scenario_id in DIRECT_RTL_SCENARIOS:
         selected = {f'rtl-r{r}-h{h}-v3' for r, h in product((1, 2), repeat=2)}
         doc.update(cells=[cell for cell in doc['cells'] if cell['cell_id'] in selected],
                    land_controls=[], handover=V3_HANDOVER)
+        if scenario_id == V3B_SCENARIO:
+            doc.update(staging_command_speed_mps=5.13, measurement_rationale=V3B_RATIONALE)
+            doc['cells'] = [{**cell, 'cell_id': cell['cell_id'] + 'b'} for cell in doc['cells']]
     return {**doc, 'scope_sha256': canonical_sha256(doc)}
 
 
@@ -206,7 +221,7 @@ def battery_sufficiency_required_wh(scope, budget, stage=None):
         if not finite(predicted) or predicted <= 0:
             return None
         return max(long200_gate_terms(scope, predicted))
-    if scope.get('scenario_id') not in (FULL_SCENARIO, V3_SCENARIO):
+    if scope.get('scenario_id') not in FULL_PACK_SCENARIOS:
         return None
     gate = scope.get('measurement_energy_gate')
     if not gate or budget.get('reserve_energy_wh') != gate['reserve_energy_wh']:
@@ -231,12 +246,14 @@ def long200_plan_gate(scope, predicted):
 def plan_cell(plan, scope):
     """Resolve a stable cell and exact reviewed test point (shared endpoints are legal)."""
     long200 = scope['scenario_id'] == LONG200_SCENARIO
-    direct = scope['scenario_id'] == V3_SCENARIO
+    direct = scope['scenario_id'] in DIRECT_RTL_SCENARIOS
     fields = {'schema', 'scenario_id', 'scope_sha256', 'cell_id', 'target', 'staging', 'evidence_sha256'}
     if long200:
         fields.update(('energy_prediction', 'energy_gate'))
     if direct:
         fields.add('handover')
+    if scope['scenario_id'] == V3B_SCENARIO:
+        fields.add('measurement_rationale')
     if not isinstance(plan, dict) or set(plan) != fields or (plan['schema'], plan['scenario_id'], plan['scope_sha256']) != (
         'x1.phase-cell-plan.v1', scope['scenario_id'], scope['scope_sha256'],
     ):
@@ -254,16 +271,21 @@ def plan_cell(plan, scope):
     if not isinstance(stage, dict) or set(stage) != required or not all(map(finite, stage.values())):
         raise ValueError('phase_cell_staging_values_invalid')
     positive = required - {'start_along_m', 'loiter_along_m', 'limit_along_m', 'command_speed_mps'}
+    command_cap = scope['parameters']['MPC_XY_VEL_MAX' if scope['scenario_id'] == V3B_SCENARIO
+                                      else 'MPC_XY_CRUISE']
     if any(stage[k] <= 0 for k in positive) or not (
-        0 <= abs(stage['command_speed_mps']) <= scope['parameters']['MPC_XY_CRUISE']
+        0 <= abs(stage['command_speed_mps']) <= command_cap
         and stage['cross_track_m'] <= 20.5  # long-phase report horizontal entry allowance
         and stage['height_tolerance_m'] <= 3  # long-phase report altitude error ceiling
         and (target['entry_speed_mps'] == 0) == (stage['command_speed_mps'] == 0)
     ):
         raise ValueError('phase_cell_staging_limits_invalid')
+    if scope['scenario_id'] == V3B_SCENARIO and plan['measurement_rationale'] != scope['measurement_rationale']:
+        raise ValueError('phase_cell_exploratory_rationale_mismatch')
     start, loiter, limit = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'limit_along_m'))
     speed = stage['command_speed_mps']
-    if direct and (plan['handover'] != scope['handover'] or speed != 5.0 or loiter != target['radius_m']
+    if direct and (plan['handover'] != scope['handover']
+                   or speed != scope.get('staging_command_speed_mps', 5.0) or loiter != target['radius_m']
                    or any(target[key] != cell[key][len(cell[key]) // 2] for key in axes)):
         raise ValueError('phase_cell_direct_rtl_plan_mismatch')
     ordered = 0 <= start <= loiter <= limit if speed >= 0 else limit <= loiter <= start

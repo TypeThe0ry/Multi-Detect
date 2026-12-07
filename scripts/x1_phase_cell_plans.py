@@ -351,10 +351,11 @@ def native_quote(cell, target, staging, native, phase):
 def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault_seen_s):
     target = {axis: cell[axis][len(cell[axis]) // 2] for axis in AXES}
     full_pack = scope['scenario_id'] in pins.FULL_PACK_SCENARIOS
-    direct = scope['scenario_id'] == pins.V3_SCENARIO
+    direct = scope['scenario_id'] in pins.DIRECT_RTL_SCENARIOS
     is_return = cell['action'] == 'return'
     native = scope['parameters']
-    speed = min(target['entry_speed_mps'], native['MPC_XY_CRUISE'])
+    replay_speed = min(target['entry_speed_mps'], native['MPC_XY_CRUISE'])
+    speed = scope.get('staging_command_speed_mps', replay_speed)
     speed_tol = outward(max(tracking_max['cruise_speed_error_mps'],
                              tracking_max['near_home_speed_error_mps']))
     base_radius_tol = outward(tracking_max['radial_tracking_m'] +
@@ -372,9 +373,9 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
     runup = seconds = 0
     witnesses = []
     if speed:
-        # Use the first measured attainment of command-speed magnitude in each outbound replay.
+        # Preserve the v3 approach geometry and deadline from the original replay threshold.
         for source in speed_rows:
-            along, raw_speed, boot, line = next(row for row in source if row[1] >= speed)
+            along, raw_speed, boot, line = next(row for row in source if row[1] >= replay_speed)
             first_along, _, first_boot, _ = source[0]
             witnesses.append(dict(distance_m=max(0, along - first_along), time_s=(boot - first_boot) / 1000,
                                   raw_speed_mps=raw_speed, velocity_line=line))
@@ -430,6 +431,8 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
                 pose_to_write_budget_ms=scope['handover']['max_proof_age_ms'],
                 survey_outer_along_m=outward(fraction(limit) + fraction(radius_tol)),
                 runup=rtl_runup_screen(stage, target, native, direct=True))
+        if scope['scenario_id'] == pins.V3B_SCENARIO:
+            plan['measurement_rationale'] = scope['measurement_rationale']
     else:
         # Preserve the signed legacy 57% measurement scope's original quote.
         height_hi = target['height_m'] + max(height_tol, phase['height_error_m']) + stress.HOME_DATUM_ERROR_M
@@ -469,7 +472,7 @@ def static_checks(scope, cell, plan, details, site, survey, package, profile, te
     stage, target = plan['staging'], plan['target']
     pad = scope['pad']['radius_m']
     full_pack = scope['scenario_id'] in pins.FULL_PACK_SCENARIOS
-    direct = scope['scenario_id'] == pins.V3_SCENARIO
+    direct = scope['scenario_id'] in pins.DIRECT_RTL_SCENARIOS
     pct = 100 if full_pack else scope['fault_floor_pct']
     frame = StageFrame(target['radius_m'], target['height_m'], stage['loiter_along_m'], 0,
                        stage['command_speed_mps'], target['entry_speed_mps'], OFFBOARD if direct else AUTO_LOITER,
@@ -495,6 +498,16 @@ def static_checks(scope, cell, plan, details, site, survey, package, profile, te
     if scope['scenario_id'] == pins.LONG200_SCENARIO or direct:
         runup = rtl_runup_screen(stage, target, scope['parameters'], direct=direct)
         verdict('moving_rtl_runup', runup['reason'])
+        if scope['scenario_id'] == pins.V3B_SCENARIO:
+            command_speed = fraction(stage['command_speed_mps'])
+            cap = fraction(scope['parameters']['MPC_XY_VEL_MAX'])
+            entry_upper = min(fraction(cell['entry_speed_mps'][-1]),
+                              fraction(target['entry_speed_mps']) + fraction(stage['speed_tolerance_mps']))
+            verdict('exploratory_xy_velocity_cap', None if max(command_speed, entry_upper) <= cap
+                    else 'phase_cell_exploratory_xy_velocity_cap')
+            result['xy_velocity_screen'] = dict(
+                cap_mps=float(cap), command_mps=float(command_speed), gated_entry_upper_mps=float(entry_upper),
+                command_to_cap_mps=float(cap - command_speed), gated_entry_to_cap_mps=float(cap - entry_upper))
         verdict('reserve_at_stage_deadline_boot_quote', quote_reason)
         result.update(status='statically_infeasible' if any(row['status'] == 'rejected' for row in checks.values())
                       else 'no_static_veto', runup=runup,
@@ -721,7 +734,7 @@ def generate(args):
     scope = pins.checked_scope(scenario_id=scenario_id)
     full_pack = scenario_id in pins.FULL_PACK_SCENARIOS
     long200 = scenario_id == pins.LONG200_SCENARIO
-    direct = scenario_id == pins.V3_SCENARIO
+    direct = scenario_id in pins.DIRECT_RTL_SCENARIOS
     physical = scope['inherited_physical_inputs']
     scenario = pins.ROOT / ('configs/scenarios/realworld/delta_tailsitter_gimbal_cam/'
                             f'{scope["world"]}.scenario.json')
@@ -842,6 +855,9 @@ def generate(args):
             'staging.limit_along_m': 'trigger + radial tolerance + MPC_XY_VEL_MAX times the native ACK and confirm windows',
             'staging.stage_deadline_s': 'legacy approach clock quote with one mode window removed and 500 ms for the direct write'}
         evidence['unresolved'][0] = 'OFFBOARD speed attainment, direct RTL admission, capture and runout at the proposed points'
+    if scenario_id == pins.V3B_SCENARIO:
+        evidence['measurement_rationale'] = scope['measurement_rationale']
+        evidence['provenance']['staging.command_speed_mps'] = 'exact signed exploratory OFFBOARD setpoint from scope'
     if long200:
         evidence['measurement_energy_gate'] = scope['measurement_energy_gate']
         evidence['prediction_policy'] = scope['prediction_policy']
