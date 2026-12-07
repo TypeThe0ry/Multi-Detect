@@ -24,6 +24,71 @@ ENTRY_GAPS = frozenset(("return", reason) for reason in (
     "mc_phase_envelope_does_not_cover_entry", "mc_phase_envelope_missing", "mc_position_truth_missing",
 ))
 MAX_APPROVAL_BYTES = 256 * 1024
+# The goal harness itself is deliberately not an evidence-verifier input: pinning
+# it would invalidate an approval for unrelated harness maintenance edits.
+VERIFIER_SOURCE_PATHS = (
+    "scripts/x1_mc_long_envelope.py", "scripts/x1_mc_native_energy.py",
+    "scripts/x1_phase_cell_audit.py", "scripts/x1_touchdown_certification.py",
+    "scripts/x1_phase_cell_scope.py", "scripts/x1_phase_cell_collect.py",
+    "src/multidetect/sim_teacher/x1_sitl_electrical_counter.py",
+    "src/multidetect/autonomy/x1_visible_recovery.py",
+    "src/multidetect/sim_teacher/x1_visible_paths.py",
+)
+
+
+def approval_content_sha256(model, decision):
+    """Bind the human decision to the model pin without changing the model payload."""
+    return canonical_sha256({"decision": decision, "model": model})
+
+
+def current_verifier_source_sha256():
+    root = Path(__file__).resolve().parents[3]
+    return {name: sha256((root / name).read_bytes()).hexdigest() for name in VERIFIER_SOURCE_PATHS}
+
+
+def _valid_decision(decision):
+    if not isinstance(decision, dict):
+        return False
+    if any(not isinstance(decision.get(key), str) or not decision[key].strip()
+           for key in ("approved_by", "date", "reference")):
+        return False
+    scope = decision.get("scope")
+    return (isinstance(scope, str) and "sitl-only" in scope.casefold()
+            and "still-air" in scope.casefold())
+
+
+def _model_evidence_matches(model):
+    # Import the verifier helpers only during approval load, not at module import.
+    from scripts import x1_mc_long_envelope as replay
+
+    evidence = model["evidence"]
+    cells = evidence["cells"]
+    if not isinstance(cells, list) or len(cells) != 10 or len(replay.CELL_REVIEWS) != 10:
+        return False
+    expected_cells = [{"cell": cell, "compute_review_sha256": digest}
+                      for cell, digest in sorted(replay.CELL_REVIEWS.items())]
+    if model["approved_cells"] != expected_cells:
+        return False
+    observed_cells = sorted(
+        ({"cell": cell["cell"], "compute_review_sha256": cell["compute_review_sha256"]} for cell in cells),
+        key=lambda item: item["cell"],
+    )
+    if observed_cells != expected_cells:
+        return False
+    if evidence["verifier_source_sha256"] != current_verifier_source_sha256():
+        return False
+
+    home = tuple(model["home_ne_amsl"])
+    pins = model["pins"]
+    if any(tuple(cell["home_ne_amsl"]) != home or cell["pins"] != pins for cell in cells):
+        return False
+    fit = dict(replay._fit(cells), entry_speed_mps=MC_LONGPHASE_SPEED_MPS,
+               cruise_min_progress_mps=replay.PROGRESS_MPS,
+               cruise_max_path_speed_mps=replay.PATH_SPEED_MPS)
+    if model["fit"] != fit:
+        return False
+    unbound = MCRecoveryEnvelope(None, "0" * 64, home, home, wind_upper_mps=0, **fit)
+    return model["coverage"] == replay._coverage(unbound, cells)
 
 
 @dataclass(frozen=True)
@@ -44,16 +109,22 @@ class GoalLongPhase:
             if len(data) > MAX_APPROVAL_BYTES or sha256(data).hexdigest() != expected_file_sha256:
                 return None
             approval = strict_json_loads(data, name="goal longphase approval")
-            if set(approval) != {"schema", "decision", "model_sha256", "model"} or approval["schema"] != APPROVAL_SCHEMA:
+            if (not isinstance(approval, dict)
+                    or set(approval) != {"schema", "decision", "model_sha256", "model"}
+                    or approval["schema"] != APPROVAL_SCHEMA):
                 return None
-            model = approval["model"]
+            decision, model = approval["decision"], approval["model"]
             model_pin = approval["model_sha256"]
-            if (model["schema"] != MODEL_SCHEMA or model["basis"] != BASIS or model["label"] != LABEL
+            if (not _valid_decision(decision)
+                    or not isinstance(model, dict)
+                    or model["schema"] != MODEL_SCHEMA or model["basis"] != BASIS or model["label"] != LABEL
                     or model["profile_id"] != MC_LONG_RETURN_PROFILE or model["limits"] != LIMITS
-                    or canonical_sha256(model) != model_pin):
+                    or approval_content_sha256(model, decision) != model_pin
+                    or not _model_evidence_matches(model)):
                 return None
             return cls(model_pin, tuple(model["home_ne_amsl"]), model["pins"], model["fit"])
-        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        except Exception:
+            # Approval input is untrusted. Any malformed evidence or verifier failure abstains.
             return None
 
     def bind(self, captured):
@@ -102,14 +173,20 @@ class GoalLongPhase:
                        mc_longphase_model_sha256=self.model_sha256)
         return replace(captured, capture=replace(captured.capture, path=path))
 
-    def preview_row(self, baseline, preview, frame):
+    def preview_row(self, baseline, preview, frame, *, on_error=None):
         if baseline is None or ENTRY_GAPS.isdisjoint(baseline.gaps):
             return None
         inputs = frame.mission_first_inputs
         capture = self.bind(inputs.visible_proof)
         if capture is None:
             return None
-        candidate = preview(replace(frame, mission_first_inputs=replace(inputs, visible_proof=capture)), goal_only=True)
+        try:
+            candidate = preview(replace(frame, mission_first_inputs=replace(inputs, visible_proof=capture)),
+                                goal_only=True)
+        except Exception as exc:
+            if on_error is not None:
+                on_error(exc)
+            return None
         expected = capture.capture.path.mc_longphase_certification_sha256
         if candidate is None:
             return None

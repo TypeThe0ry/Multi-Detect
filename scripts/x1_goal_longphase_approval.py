@@ -4,11 +4,12 @@ import argparse
 from hashlib import sha256
 from pathlib import Path
 
-from multidetect.autonomy.serialization import canonical_json, canonical_sha256
+from multidetect.autonomy.serialization import canonical_json
 from multidetect.autonomy.x1_sitl_policy import MC_LONG_RETURN_PROFILE
 from multidetect.autonomy.x1_visible_recovery import MC_LONGPHASE_SPEED_MPS, MCRecoveryEnvelope
 from multidetect.sim_teacher.x1_goal_longphase import (
     APPROVAL_SCHEMA, BASIS, LABEL, LIMITS, MAX_APPROVAL_BYTES, MODEL_SCHEMA,
+    approval_content_sha256,
 )
 from scripts import x1_mc_long_envelope as replay
 
@@ -16,6 +17,7 @@ DECISION = {
     "date": "2026-12-07",
     "approved_by": "coordinator",
     "delegated_by": "TT",
+    "scope": "SITL-only; still-air only",
     "reference": (
         "Decision (TT delegated to the coordinator; coordinator decided 12-07): ADOPT the long-distance MC return "
         "envelope (merged PR 270: scripts/x1_mc_long_envelope.py, MC_LONGPHASE_PROVENANCE and "
@@ -47,7 +49,8 @@ def make_approval(evidence):
                  margins=dict(power_multiplier=float(replay.POWER_MARGIN), time_multiplier=float(replay.TIME_MARGIN),
                               c1_entry_error_floor_m=replay.C1_ENTRY_ERROR_M, home_datum_error_m=1),
                  wind_declaration="The ten reviewed measurements and this adoption cover still air only (0 m/s).")
-    return dict(schema=APPROVAL_SCHEMA, decision=DECISION, model_sha256=canonical_sha256(model), model=model)
+    return dict(schema=APPROVAL_SCHEMA, decision=DECISION,
+                model_sha256=approval_content_sha256(model, DECISION), model=model)
 
 
 def main():
