@@ -1371,6 +1371,9 @@ def finish_flight(episode, steps, record):
             record["flight"]["takeoff_complete_to_landing_sim_s"] = end - start
     if native is not None:
         record["flight"]["native_handoff"] = native
+    goal_row = goal_acceptance_row(mavlink, positions, record)
+    if goal_row is not None:
+        record["flight"]["goal_acceptance"] = goal_row
     complete = (takeoff and landed and metadata.get("status") == "complete" and all(observed.values())
                 and prefix_ok and mc_only_confirmed)
     if scenario.get("mission_first_profile") is not None:
@@ -1475,6 +1478,34 @@ def _native_outcome(mavlink, markers, positions, superseded, record):
     if summary is not None:
         result["goal_summary"] = summary
     return result
+
+
+def goal_acceptance_row(mavlink, positions, record):
+    """--goal-mode verdict written after goal_summary: goal_complete after a confirmed landing, home proximity, who returned.
+
+    landing_offset_m is the horizontal distance between the first and last LOCAL_POSITION_NED samples (the
+    take-off pad to the PX4 touchdown position, the same quantity ``_native_outcome`` reports).  home_radius_m is
+    the mission package's ``x1_live_evidence.landing_pad.radius_m``; without it the home check stays unverified.
+    """
+    summary = next((r for r in reversed(mavlink) if r.get("message_type") == "goal_summary"), None)
+    if summary is None:
+        return None
+    from multidetect.autonomy.goal_acceptance import evaluate_goal_flight
+
+    radius, source = None, "none: the mission package has no landing_pad.radius_m"
+    package_path = record.get("contingency_scenario", {}).get("live_evidence", {}).get("package_path")
+    if package_path:
+        try:
+            pad = read_object(Path(package_path)).get("x1_live_evidence", {}).get("landing_pad") or {}
+        except (OSError, ValueError):
+            pad = {}
+        if type(pad.get("radius_m")) in (int, float):
+            radius, source = float(pad["radius_m"]), "mission package x1_live_evidence.landing_pad.radius_m"
+    offset = math.dist(positions[0][:2], positions[-1][:2]) if positions else None
+    return {"message_type": "goal_acceptance", **evaluate_goal_flight(
+        summary, landing_offset_m=offset, home_radius_m=radius),
+        "landing_offset_m": offset, "home_radius_m": radius, "home_radius_source": source,
+        "landing_offset_source": "PX4 LOCAL_POSITION_NED, first sample to last sample"}
 
 
 def goal_summary_with_certification(mavlink, certification):
@@ -1866,6 +1897,10 @@ def run(args, *, post, launch=fly):
             if goal_summary is not None:
                 goal_summary["orin_emu_basis"] = args.orin_emu_basis
         record["flight"]["status"] = "pass" if passed else "fail"
+        acceptance = record["flight"].get("goal_acceptance")
+        if acceptance is not None:
+            with (args.output / "goal_acceptance.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(acceptance, ensure_ascii=False, allow_nan=False) + "\n")
         return 0 if passed else 1
     except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
         failure = {"code": getattr(exc, "code", type(exc).__name__), "reason": str(exc)}
