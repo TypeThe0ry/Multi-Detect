@@ -104,6 +104,7 @@ def test_pacing_timeout_records_partial_latency_and_hides_reply(profile):
         orin.paced_completion(req, timeout_s=.1, profile=profile, audit=audit,
                               clock=clock, sleep=clock.sleep, open_response=lambda *a, **kw: io.BytesIO(raw))
     assert audit["pacing_complete"] is False
+    assert audit["upstream_output"] == "decision"  # audit only; the decision path still gets the timeout, not the reply
     assert audit["total_ms"] == pytest.approx(100)
     assert audit["n_prompt_tokens"] == 20
     assert audit["prefill_charge"] == "computed" and audit["n_prefill_charged_tokens"] == 5
