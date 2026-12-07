@@ -26,7 +26,7 @@ from scripts.realworld import long_range_flight as long_range, x1_site_evidence
 from scripts.x1_long57_transit_audit import PEER, read_attempt
 from scripts.x1_phase_cell_collect import check_static_geometry
 from scripts.x1_phase_cell_scenario import (
-    ACK_TIMEOUT_S, AUTO_LOITER, CONFIRM_TIMEOUT_S, PRESTREAM_S, STREAM_PERIOD_S,
+    ACK_TIMEOUT_S, AUTO_LOITER, CONFIRM_TIMEOUT_S, OFFBOARD, PRESTREAM_S, STREAM_PERIOD_S,
     StageFrame, reserve_rejection, rtl_runup_screen, stage_rejection,
 )
 
@@ -351,6 +351,7 @@ def native_quote(cell, target, staging, native, phase):
 def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault_seen_s):
     target = {axis: cell[axis][len(cell[axis]) // 2] for axis in AXES}
     full_pack = scope['scenario_id'] in pins.FULL_PACK_SCENARIOS
+    direct = scope['scenario_id'] == pins.V3_SCENARIO
     is_return = cell['action'] == 'return'
     native = scope['parameters']
     speed = min(target['entry_speed_mps'], native['MPC_XY_CRUISE'])
@@ -361,6 +362,10 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
     radius_tol = (outward(max(fraction(base_radius_tol),
                               abs(fraction(target['entry_speed_mps'])) * MOVING_RADIUS_TOLERANCE_LATENCY_S))
                   if full_pack and speed else base_radius_tol)
+    if direct:
+        # Tracking + one trigger tick + total pose-receipt-to-write latency.
+        radius_tol = outward(fraction(base_radius_tol) + fraction(native['MPC_XY_VEL_MAX'])
+                             * Fraction(scope['handover']['max_proof_age_ms'], 1000))
     height_tol = outward(tracking_max['vertical_tracking_m'])
     cross_tol = outward(tracking_max['cross_track_m'])
     loiter = target['radius_m']
@@ -378,6 +383,11 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
     start = max(0, loiter - runup) if is_return else runup
     # Cover ACK+mode timeout plus one stream interval at the pinned controller speed limit.
     runout = outward(native['MPC_XY_VEL_MAX'] * (ACK_TIMEOUT_S + CONFIRM_TIMEOUT_S + STREAM_PERIOD_S))
+    if direct:
+        # Keep post-write containment through both native readback windows,
+        # starting at the outermost admissible entry. No pre-write mode wait.
+        runout = outward(fraction(radius_tol) + fraction(native['MPC_XY_VEL_MAX'])
+                         * fraction(ACK_TIMEOUT_S + CONFIRM_TIMEOUT_S))
     if not speed:
         limit = loiter
     elif is_return:
@@ -392,7 +402,8 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
     # Use boot duration as a planning quote for a longer wall-clock deadline.
     # The collector still has to verify the runtime relationship to the boot clock.
     deadline = ceil(fault_seen_s + positioning_s + seconds + PRESTREAM_S +
-                    2 * (ACK_TIMEOUT_S + CONFIRM_TIMEOUT_S))
+                    (ACK_TIMEOUT_S + CONFIRM_TIMEOUT_S) * (1 if direct else 2)
+                    + (scope['handover']['max_proof_age_ms'] / 1000 if direct else 0))
     stage = dict(radius_tolerance_m=radius_tol, height_tolerance_m=height_tol, speed_tolerance_mps=speed_tol,
                  cross_track_m=cross_tol, start_along_m=start, loiter_along_m=loiter, limit_along_m=limit,
                  command_speed_mps=speed if is_return else -speed if speed else 0, stage_deadline_s=deadline)
@@ -413,6 +424,12 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
         stage['native_time_upper_s'] = quote['totals']['time_upper_s']
         stage['native_energy_upper_wh'] = quote['totals']['energy_upper_wh']
         details['native_quote'] = quote
+        if direct:
+            plan['handover'] = scope['handover']
+            details['direct_rtl_geometry'] = dict(base_radius_tolerance_m=base_radius_tol,
+                pose_to_write_budget_ms=scope['handover']['max_proof_age_ms'],
+                survey_outer_along_m=outward(fraction(limit) + fraction(radius_tol)),
+                runup=rtl_runup_screen(stage, target, native, direct=True))
     else:
         # Preserve the signed legacy 57% measurement scope's original quote.
         height_hi = target['height_m'] + max(height_tol, phase['height_error_m']) + stress.HOME_DATUM_ERROR_M
@@ -452,11 +469,14 @@ def static_checks(scope, cell, plan, details, site, survey, package, profile, te
     stage, target = plan['staging'], plan['target']
     pad = scope['pad']['radius_m']
     full_pack = scope['scenario_id'] in pins.FULL_PACK_SCENARIOS
+    direct = scope['scenario_id'] == pins.V3_SCENARIO
     pct = 100 if full_pack else scope['fault_floor_pct']
     frame = StageFrame(target['radius_m'], target['height_m'], stage['loiter_along_m'], 0,
-                       stage['command_speed_mps'], target['entry_speed_mps'], AUTO_LOITER, True, True, True, pct)
+                       stage['command_speed_mps'], target['entry_speed_mps'], OFFBOARD if direct else AUTO_LOITER,
+                       True, True, True, pct)
     stage_check = 'nominal_stage_full_pack' if full_pack else 'nominal_stage_at_pinned_floor'
-    verdict(stage_check, stage_rejection(frame, stage, cell, target, floor=scope.get('fault_floor_pct'), pad_radius=pad))
+    verdict(stage_check, stage_rejection(frame, stage, cell, target, floor=scope.get('fault_floor_pct'),
+                                         pad_radius=pad, direct=direct))
     budget = package.document['budget']
     voltage_ceiling_wh = _wh_wire(Fraction(pct, 100) * _CAPACITY, _CAPACITY)[0]
     reason = reserve_rejection(elapsed_s=details['fault_earliest_boot_s'], battery_lower_wh=voltage_ceiling_wh,
@@ -472,8 +492,8 @@ def static_checks(scope, cell, plan, details, site, survey, package, profile, te
         mission_time_s=budget['time_s'], deadline_boot_quote_rejection=quote_reason,
         same_datum_pad_check='runtime same-frame truth and position residual required' if cell['action'] == 'land-now' else None,
         measurement_status=FOLLOWUP)
-    if scope['scenario_id'] == pins.LONG200_SCENARIO:
-        runup = rtl_runup_screen(stage, target, scope['parameters'])
+    if scope['scenario_id'] == pins.LONG200_SCENARIO or direct:
+        runup = rtl_runup_screen(stage, target, scope['parameters'], direct=direct)
         verdict('moving_rtl_runup', runup['reason'])
         verdict('reserve_at_stage_deadline_boot_quote', quote_reason)
         result.update(status='statically_infeasible' if any(row['status'] == 'rejected' for row in checks.values())
@@ -701,6 +721,7 @@ def generate(args):
     scope = pins.checked_scope(scenario_id=scenario_id)
     full_pack = scenario_id in pins.FULL_PACK_SCENARIOS
     long200 = scenario_id == pins.LONG200_SCENARIO
+    direct = scenario_id == pins.V3_SCENARIO
     physical = scope['inherited_physical_inputs']
     scenario = pins.ROOT / ('configs/scenarios/realworld/delta_tailsitter_gimbal_cam/'
                             f'{scope["world"]}.scenario.json')
@@ -812,6 +833,15 @@ def generate(args):
     candidates = [make_plan(scope, cell, tracking_max, speeds, phase, boot_origin, fault_seen)
                   for cell in scope['cells'] + scope['land_controls']]
     counter_estimate = None
+    if direct:
+        evidence['handover'] = scope['handover']
+        evidence['provenance'] = {**PROVENANCE,
+            'staging.radius_tolerance_m': 'round up replay radial tracking + 50 ms at MPC_XY_VEL_MAX, then add '
+                                         '500 ms pose-receipt-to-write travel at MPC_XY_VEL_MAX and round up',
+            'staging.loiter_along_m': 'legacy field name for the direct RTL trigger at nominal radius, with zero lead',
+            'staging.limit_along_m': 'trigger + radial tolerance + MPC_XY_VEL_MAX times the native ACK and confirm windows',
+            'staging.stage_deadline_s': 'legacy approach clock quote with one mode window removed and 500 ms for the direct write'}
+        evidence['unresolved'][0] = 'OFFBOARD speed attainment, direct RTL admission, capture and runout at the proposed points'
     if long200:
         evidence['measurement_energy_gate'] = scope['measurement_energy_gate']
         evidence['prediction_policy'] = scope['prediction_policy']
@@ -849,7 +879,7 @@ def generate(args):
     for cell, (plan, details) in zip(scope['cells'] + scope['land_controls'], candidates, strict=True):
         safety = static_checks(scope, cell, plan, details, site, survey, package, profile, template,
                                counter_estimate=counter_estimate)
-        if long200 and safety['deadline_boot_quote_rejection'] == 'time_reserve':
+        if (long200 or direct) and safety['deadline_boot_quote_rejection'] == 'time_reserve':
             raise ValueError(f'{plan["cell_id"]}: {safety["deadline_plus_native_and_reserve_s"]} s > '
                              f'{safety["mission_time_s"]} s package budget')
         candidate_rows.append((plan, details, safety))
@@ -869,7 +899,7 @@ def generate(args):
         files[f'plans/{plan["cell_id"]}.json'] = data
         rows.append((plan, details, safety, digest))
     files['safety.json'] = pins.manifest_bytes([dict(safety, plan_sha256=digest) for _, _, safety, digest in rows])
-    if not getattr(args, 'omit_review_request', False):
+    if not direct and not getattr(args, 'omit_review_request', False):
         previous_digests = _previous_digests(getattr(args, 'previous_package', None))
         new_digests = {'scope_sha256': scope['scope_sha256'],
                        **{name: pins.digest(data) for name, data in files.items()}}

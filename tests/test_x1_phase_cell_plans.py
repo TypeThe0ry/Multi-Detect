@@ -25,8 +25,10 @@ def inputs():
     return scope, tracking, rows, phase
 
 
-@pytest.mark.parametrize('scenario', tuple(pins.SCOPE_PATHS))
-def test_all_cells_are_deterministic_and_validate_with_collector(inputs, tmp_path, scenario):
+@pytest.mark.parametrize(('scenario', 'expected_count'), [
+    (pins.SCENARIO, 24), (pins.FULL_SCENARIO, 24), (pins.LONG200_SCENARIO, 3), (pins.V3_SCENARIO, 4),
+])
+def test_all_cells_are_deterministic_and_validate_with_collector(inputs, tmp_path, scenario, expected_count):
     _, *derivation = inputs
     scope = pins.checked_scope(scenario_id=scenario)
     evidence = tmp_path / 'evidence.json'
@@ -52,7 +54,7 @@ def test_all_cells_are_deterministic_and_validate_with_collector(inputs, tmp_pat
         # Exercise the exact live loader with a test-only input in memory.
         assert pins.check_plan(scope, path, SimpleNamespace(read_bytes=BytesIO(review).read), evidence) == (plan, cell)
         ids.add(plan['cell_id'])
-    assert len(ids) == (3 if scenario == pins.LONG200_SCENARIO else 24)
+    assert len(ids) == expected_count
     assert tuple(path.read_bytes() for path in paths) == before
 
 

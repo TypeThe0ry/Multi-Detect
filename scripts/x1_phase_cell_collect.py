@@ -82,6 +82,9 @@ def check_static_geometry(scope, plan, site, survey, package, profile, template,
     vertical_pad = rtl[0]['padding_alt_m']
     start = min(0, stage['limit_along_m'], stage['start_along_m'])
     end = max(0, stage['limit_along_m'], stage['start_along_m'])
+    if scope['scenario_id'] == scope_api.V3_SCENARIO:
+        # The live route fence permits this extra tolerance after the write.
+        end += stage['radius_tolerance_m']
     a, b = package.document['places']['poi:yard']
     a, b = a / hypot(a, b), b / hypot(a, b)
     height = plan['target']['height_m']
@@ -155,7 +158,8 @@ def _prepare_live(args, output, scope, plan, cell, counter, site_bounds, survey_
     demo.verify_retask_home_survey(site.terrain, home[:2], template, survey)
     swept_transit_cross_track_m = check_static_geometry(scope, plan, site, survey, package, profile, template)
     if scope['scenario_id'] in scope_api.FULL_PACK_SCENARIOS and cell['action'] == 'return' and plan['staging']['command_speed_mps'] > 0:
-        runup = rtl_runup_screen(plan['staging'], plan['target'], scope['parameters'])
+        runup = rtl_runup_screen(plan['staging'], plan['target'], scope['parameters'],
+                                 direct=scope['scenario_id'] == scope_api.V3_SCENARIO)
         if runup['reason'] is not None:
             raise ValueError(f'staging_runup_infeasible:{plan["cell_id"]}:{json.dumps(runup, sort_keys=True)}')
     prearm = {**scope['parameters'], 'BAT1_CAPACITY': scope_api.pinned.SITL_BATTERY_CAPACITY_MAH,
@@ -325,8 +329,11 @@ def collect(args):
         if review.is_file():
             archive_input(review, output, 'counter.validation.json')
         counter = scope_api.check_counter(counter_path, scope)
-        if scenario_id == scope_api.LONG200_SCENARIO and counter.review_sha256 is None:
-            raise ValueError('phase_cell_prediction_counter_review_required')
+        if counter.review_sha256 is None:
+            if scenario_id == scope_api.LONG200_SCENARIO:
+                raise ValueError('phase_cell_prediction_counter_review_required')
+            if scenario_id == scope_api.V3_SCENARIO:
+                raise ValueError('phase_cell_direct_rtl_counter_review_required')
         plan_path = archive_input(args.plan, output, 'plan.json')
         review_path = archive_input(args.review, output, 'plan-review.json')
         evidence_path = archive_input(args.evidence, output, 'plan-evidence')
