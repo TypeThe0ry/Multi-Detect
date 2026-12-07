@@ -116,3 +116,11 @@ def test_idle_continue_on_finished_plan_is_bounded():
     assert s.step(b).move is GoalMove.CONTINUE
     assert s.step(b).move is GoalMove.CONTINUE
     assert s.step(b).move is GoalMove.RETURN and s.phase is GoalPhase.RETURNING
+
+
+def test_continue_under_a_standing_blocker_is_bounded():
+    s = GoalSession(lambda o, s: GoalDecision(GoalMove.CONTINUE, "t"), GoalConfig(max_idle=2))
+    b = GoalObservation(plan_finished=False, blocker=Blocker.OCCLUDED)
+    assert s.step(b).move is GoalMove.CONTINUE
+    assert s.step(b).move is GoalMove.CONTINUE
+    assert s.step(b).move is GoalMove.RETURN
