@@ -925,7 +925,8 @@ def make_scenario(args, mission, steps, record):
                                    **({"retask_deferred": True} if retask_deferred else {}),
                                    **({"retask_deferred_gpu": True} if retask_deferred_gpu else {}),
                                    **({"constrained_json": True} if getattr(args, "decision_constrained_json", False) else {}),
-                                   **({"compact_output": True} if getattr(args, "decision_compact_output", False) else {}))
+                                   **({"compact_output": True} if getattr(args, "decision_compact_output", False) else {}),
+                                   **({"rq2t_prompt": args.rq2t_prompt} if hasattr(args, "rq2t_prompt") else {}))
                    if fixture is None
                    else evidence_follow_backend(fixture, cadence=bool(cadence_s)))
         profile = load_airframe_profile(PROFILE)
@@ -1964,7 +1965,7 @@ def run(args, *, post, launch=fly):
         print(result)
 
 
-def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None):
+def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None, rq2t_prompt=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sentence", required=True)
     parser.add_argument("--decision-sentence", metavar="TEXT",
@@ -2032,6 +2033,10 @@ def main(argv=None, *, shared_post=None, orin_emu=None, orin_emu_goal_case=None)
     parser.add_argument("--retask-variant", choices=assumptions.RETASK_EVENT_VARIANTS, metavar="NN",
                         help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if rq2t_prompt is not None:
+        if orin_emu_goal_case is None or not getattr(args, "decision_compact_output", False):
+            parser.error("RQ2T requires a suite-owned Orin goal case and compact decision output")
+        args.rq2t_prompt = rq2t_prompt
     if orin_emu is not None:
         if (shared_post is None or args.decision_port is None or args.decision_port != args.planner_port
                 or args.recorded_retask is not None):

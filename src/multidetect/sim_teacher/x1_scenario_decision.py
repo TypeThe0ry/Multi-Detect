@@ -106,8 +106,11 @@ def constrained_json_schema(tools, menu_plan=None):
 
 def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_decision=False,
                     retask_cpu_decision=False, retask_deferred=False, retask_deferred_gpu=False,
-                    constrained_json=False, decision_device=None, orin_emu=None, compact_output=False):
+                    constrained_json=False, decision_device=None, orin_emu=None, compact_output=False,
+                    rq2t_prompt=None):
     """Return a backend that can synchronously audit each outbound model turn."""
+    if rq2t_prompt is not None and (not compact_output or orin_emu is None or wire_version != 1):
+        raise ValueError("RQ2T requires compact output and the Orin v1 decision backend")
     if retask_deferred_gpu and (retask_cpu_decision or retask_deferred or fl17_cpu_decision):
         raise ValueError("retask_deferred_gpu is mutually exclusive with CPU decision flags")
     if decision_device is not None and decision_device not in ("cpu", "gpu"):
@@ -177,6 +180,12 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
                 "yaw_deg. Select only a defensible action given the observations and available evidence.")) + tools},
             {"role": "user", "content": rendered.user_content},
         ]}
+        if rq2t_prompt is not None:
+            system, compact_user = rq2t_prompt
+            body["messages"] = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": compact_user(strict_json_loads(rendered.user_content))},
+            ]
         req = Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
                       {"Content-Type": "application/json"})
         timeout_s = 2.5
@@ -200,6 +209,7 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
                         messages=body["messages"], body=body, body_json=req.data.decode("utf-8"),
                         **({"sent_monotonic_ns": time.monotonic_ns()} if fl17_cpu_decision or retask_budget else {}),
                         **({"decision_device": decision_device} if decision_device is not None else {}),
+                        **({"request_format": "rq2t"} if rq2t_prompt is not None else {}),
                         **orin_provenance)
         started_ns = time.monotonic_ns()
         wire = None
