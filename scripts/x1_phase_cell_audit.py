@@ -1,5 +1,6 @@
 """Verify the independent phase-cell archive before the native energy replay."""
 
+from fractions import Fraction
 from pathlib import Path
 
 from multidetect.autonomy.x1_visible_calibration import (
@@ -148,9 +149,13 @@ def _verify_raw_capture(root, rows, prearm, settle):
     return truth
 
 def verify_attempt(attempt):
+    return _verify_attempt(attempt)
+
+
+def _verify_attempt(attempt, *, draft_result=None):
     root = attempt.resolve()
     result_path = root / 'flight/result.json'
-    result = _load(result_path)
+    result = _load(result_path) if draft_result is None else draft_result
     scenario_id = result['scenario_id']
     if ((result['schema'], result['basis'], result['scope'], result['retries']) != (
             RESULT_SCHEMA, 'ASSUMED_SIM', 'SITL-only', 0) or type(result['retries']) is not int
@@ -159,12 +164,13 @@ def verify_attempt(attempt):
     inputs = result['inputs']
     scope_path = _checked_file(root, inputs['scope.json'], expected_path='inputs/scope.json')
     scope = scope_api.checked_scope(scope_path, scenario_id=scenario_id)
-    full_pack = scenario_id == scope_api.FULL_SCENARIO
+    full_pack = scenario_id in scope_api.FULL_PACK_SCENARIOS
     if result['scope_sha256'] != scope['scope_sha256']:
         raise ValueError('phase_cell_result_scope_mismatch')
     trace = dict(attempt=str(root), basis='ASSUMED_SIM', scope='SITL-only',
                  scope_sha256=scope['scope_sha256'], cell_id=result['cell_id'], action=result['action'],
-                 flight_result_sha256=artifact(result_path, root)['sha256'], coverage='unknown')
+                 flight_result_sha256=(artifact(result_path, root)['sha256'] if draft_result is None else None),
+                 coverage='unknown')
     if result['status'] != 'collected':
         return dict(trace, reason=result['reason'] or 'phase_cell_not_collected'), None
     _verify_pins(root, inputs, scope)
@@ -346,11 +352,35 @@ def verify_attempt(attempt):
         bound = {**bound, 'frame_id': last['frame_id'], 'frame_hrt_us': last['frame_hrt_us'],
                  'frame_received_us': last_ns // 1000, 'counter': reading,
                  'raw_voltage_v': sample.voltage_v, 'raw_voltage_source_us': sample.source_us}
+    if scenario_id == scope_api.LONG200_SCENARIO:
+        if counter.review_sha256 is None:
+            raise ValueError('phase_cell_prediction_counter_review_required')
+        comparison = _prediction_reconciliation(root, result, truth, contact, sent, bound, plan)
+        if draft_result is None and (
+            result.get('prediction_exceeded') is not comparison['prediction_exceeded']
+            or result.get('energy_prediction_observation') != comparison['energy_prediction_observation']
+        ):
+            raise ValueError('phase_cell_prediction_result_mismatch')
+        trace.update(comparison)
     trace.update(mavlink=str(mavlink), mavlink_sha256=result['mavlink']['sha256'],
                  touchdown_state=contact['state'], native_send_ns=sent, settle=settle,
                  counter_review_sha256=counter.review_sha256, mode=wanted[2])
     return trace, (result, rows, truth, contact, bound)
 
+
+def _prediction_reconciliation(root, result, truth, contact, sent, bound, plan):
+    """Compare the independently replayed command-to-certified-contact ESC upper bound."""
+    esc = result['raw_logs']['esc']
+    path = _checked_file(root, esc, expected_path='esc.jsonl')
+    energy = audit_native_energy(contact, truth, action=result['action'], sent_ns=sent,
+                                 esc_log={**esc, 'path': str(path)}, counter_meta=bound)
+    used = energy.get('energy_upper_hj')
+    if energy.get('state') != 'covered' or type(used) is not int or used < 0:
+        raise ValueError('phase_cell_prediction_counter_uncovered:' + energy.get('reason', 'missing_upper_bound'))
+    prediction = plan['energy_prediction']['E_pred_wh']
+    return dict(prediction_exceeded=Fraction(used, 36) > Fraction(str(prediction)),
+                energy_prediction_observation=dict(E_pred_wh=prediction, energy_upper_hj=used,
+                    interval='native command to certified contact', billed_interval_hrt_us=energy['billed_interval_hrt_us']))
 
 
 # Required native-flight ULog evidence. Raw truth remains an independent join.

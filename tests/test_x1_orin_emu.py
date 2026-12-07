@@ -327,12 +327,12 @@ def test_goal_orin_cli_admits_only_selected_unbound_case(fault, scenario):
     ["--case", "target_lost", "--case", "no_fly", *GOAL_ORIN],
     ["--case", "ramped-wind", *GOAL_ORIN],
     ["--case", "ramped-wind", *GOAL_ORIN[1:]],
-    ["--case", "long-range-wind", *GOAL_ORIN],
     ["--case", "corridor-dogleg", "--wire-v2", *GOAL_ORIN[1:]],
-    ["--case", suite.assumptions.RETASK_EVENT_CASE, "--wire-v2", *GOAL_ORIN],
     ["--case", suite.assumptions.RETASK_EVENT_CASE, "--wire-v2", *GOAL_ORIN[1:]],
     GOAL_ORIN,
 ])
+# goal-sitl branch: --goal-mode on bound ASSUMED cases (long-range-wind, evidence-follow) is the branch's own goal-mode path,
+# kept by tests/test_goal_orin_integration.py::test_goal_tip_keeps_*; main's rejection of those two argvs does not apply here.
 def test_goal_orin_cli_rejects_unscoped_and_bound_modes(argv):
     with pytest.raises(SystemExit) as exc:
         suite.parse_args(["--list-cases", *argv])

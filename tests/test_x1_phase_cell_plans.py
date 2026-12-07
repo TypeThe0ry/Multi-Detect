@@ -52,7 +52,7 @@ def test_all_cells_are_deterministic_and_validate_with_collector(inputs, tmp_pat
         # Exercise the exact live loader with a test-only input in memory.
         assert pins.check_plan(scope, path, SimpleNamespace(read_bytes=BytesIO(review).read), evidence) == (plan, cell)
         ids.add(plan['cell_id'])
-    assert len(ids) == 24
+    assert len(ids) == (3 if scenario == pins.LONG200_SCENARIO else 24)
     assert tuple(path.read_bytes() for path in paths) == before
 
 

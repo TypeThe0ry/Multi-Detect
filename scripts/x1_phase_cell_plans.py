@@ -27,7 +27,7 @@ from scripts.x1_long57_transit_audit import PEER, read_attempt
 from scripts.x1_phase_cell_collect import check_static_geometry
 from scripts.x1_phase_cell_scenario import (
     ACK_TIMEOUT_S, AUTO_LOITER, CONFIRM_TIMEOUT_S, PRESTREAM_S, STREAM_PERIOD_S,
-    StageFrame, reserve_rejection, stage_rejection,
+    StageFrame, reserve_rejection, rtl_runup_screen, stage_rejection,
 )
 
 AXES = ('radius_m', 'height_m', 'entry_speed_mps')
@@ -350,7 +350,7 @@ def native_quote(cell, target, staging, native, phase):
 
 def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault_seen_s):
     target = {axis: cell[axis][len(cell[axis]) // 2] for axis in AXES}
-    full_pack = scope['scenario_id'] == pins.FULL_SCENARIO
+    full_pack = scope['scenario_id'] in pins.FULL_PACK_SCENARIOS
     is_return = cell['action'] == 'return'
     native = scope['parameters']
     speed = min(target['entry_speed_mps'], native['MPC_XY_CRUISE'])
@@ -402,7 +402,13 @@ def make_plan(scope, cell, tracking_max, speed_rows, phase, boot_origin_s, fault
                    fault_earliest_boot_s=(scope['initial_battery']['staging_not_before_ms'] if 'initial_battery' in scope
                                           else scope['inherited_physical_inputs']['at_ms']) / 1000,
                    stage_deadline_boot_quote_s=boot_origin_s + deadline)
-    if full_pack:
+    if scope['scenario_id'] == pins.LONG200_SCENARIO:
+        prediction = pins.long200_prediction(scope, target, stage)
+        plan['energy_prediction'] = prediction
+        plan['energy_gate'] = pins.long200_plan_gate(scope, prediction['E_pred_wh'])
+        stage.update(native_time_upper_s=prediction['native_time_upper_s'],
+                     native_energy_upper_wh=prediction['E_pred_wh'])
+    elif full_pack:
         quote = native_quote(cell, target, stage, native, phase)
         stage['native_time_upper_s'] = quote['totals']['time_upper_s']
         stage['native_energy_upper_wh'] = quote['totals']['energy_upper_wh']
@@ -445,7 +451,7 @@ def static_checks(scope, cell, plan, details, site, survey, package, profile, te
     check_static_geometry(scope, plan, site, survey, package, profile, template, check=check)
     stage, target = plan['staging'], plan['target']
     pad = scope['pad']['radius_m']
-    full_pack = scope['scenario_id'] == pins.FULL_SCENARIO
+    full_pack = scope['scenario_id'] in pins.FULL_PACK_SCENARIOS
     pct = 100 if full_pack else scope['fault_floor_pct']
     frame = StageFrame(target['radius_m'], target['height_m'], stage['loiter_along_m'], 0,
                        stage['command_speed_mps'], target['entry_speed_mps'], AUTO_LOITER, True, True, True, pct)
@@ -466,8 +472,17 @@ def static_checks(scope, cell, plan, details, site, survey, package, profile, te
         mission_time_s=budget['time_s'], deadline_boot_quote_rejection=quote_reason,
         same_datum_pad_check='runtime same-frame truth and position residual required' if cell['action'] == 'land-now' else None,
         measurement_status=FOLLOWUP)
+    if scope['scenario_id'] == pins.LONG200_SCENARIO:
+        runup = rtl_runup_screen(stage, target, scope['parameters'])
+        verdict('moving_rtl_runup', runup['reason'])
+        verdict('reserve_at_stage_deadline_boot_quote', quote_reason)
+        result.update(status='statically_infeasible' if any(row['status'] == 'rejected' for row in checks.values())
+                      else 'no_static_veto', runup=runup,
+                      deadline_plus_native_and_reserve_s=round(details['stage_deadline_boot_quote_s']
+                          + stage['native_time_upper_s'] + budget['reserve_time_s'], 3))
+        del result['reserve_energy_wh']  # The inherited package reserve still applies to the separate launch sweep.
     if full_pack:
-        required = pins.battery_sufficiency_required_wh(scope, budget)
+        required = pins.battery_sufficiency_required_wh(scope, budget, stage)
         if required is None:
             raise ValueError('phase_cell_battery_sufficiency_package_mismatch')
         counter_limit = fraction(voltage_ceiling_wh) - required
@@ -579,6 +594,18 @@ def _previous_digests(previous_package):
 
 
 def review_request(scope, rows, sources, evidence_sha, *, previous_digests=None, new_digests=None):
+    if scope['scenario_id'] == pins.LONG200_SCENARIO:
+        lines = ['# Unsigned 200 m SITL phase-cell package', '', scope['measurement_energy_gate']['rationale'], '',
+                 f'Canonical scope SHA-256 `{scope["scope_sha256"]}`',
+                 f'Counter manifest SHA-256 `{sources["counter manifest"]["sha256"]}`',
+                 f'Evidence SHA-256 `{evidence_sha}`', '',
+                 '| Plan path | SHA-256 | Static result | E_pred (Wh) | Strict R (Wh) | Native time (s) |',
+                 '|---|---|---|---:|---:|---:|']
+        for plan, _, safety, digest in rows:
+            lines.append(f'| `plans/{plan["cell_id"]}.json` | `{digest}` | {safety["status"]} | '
+                         f'{plan["staging"]["native_energy_upper_wh"]} | {safety["required_lower_bound_wh"]} | '
+                         f'{plan["staging"]["native_time_upper_s"]} |')
+        return '\n'.join(lines) + '\n'
     full_pack = scope['scenario_id'] == pins.FULL_SCENARIO
     lines = ['# SITL phase-cell review request', '',
              'Independent compute-line review requested. Hold cells with a static veto. All plans carry '
@@ -672,7 +699,8 @@ def review_request(scope, rows, sources, evidence_sha, *, previous_digests=None,
 def generate(args):
     scenario_id = getattr(args, 'scenario_id', pins.SCENARIO)
     scope = pins.checked_scope(scenario_id=scenario_id)
-    full_pack = scenario_id == pins.FULL_SCENARIO
+    full_pack = scenario_id in pins.FULL_PACK_SCENARIOS
+    long200 = scenario_id == pins.LONG200_SCENARIO
     physical = scope['inherited_physical_inputs']
     scenario = pins.ROOT / ('configs/scenarios/realworld/delta_tailsitter_gimbal_cam/'
                             f'{scope["world"]}.scenario.json')
@@ -701,6 +729,19 @@ def generate(args):
                      'scripts/x1_closed_loop_mc.py', 'src/multidetect/autonomy/x1_visible_calibration.py',
                      'src/multidetect/sim_teacher/x1_sitl_electrical_counter.py'):
         sources[filename] = receipt(pins.ROOT / filename)
+    if long200:
+        if args.phase_power_archive is None:
+            raise ValueError('200 m generation requires --phase-power-archive')
+        archive = args.phase_power_archive
+        sources['covered phase measurements'] = receipt(archive, pins.LONG200_SUMMARY_SHA256)
+        if document(archive) != pins.long200_summary_rows():
+            raise ValueError('phase_cell_prediction_archive_differs_from_pins')
+        for cell, attempt, digest, _, _ in pins.LONG200_MEASUREMENTS:
+            annotation = document(archive.with_name(f'{cell}.annot.json'))
+            attempt_path = Path(annotation['attempt'])
+            if attempt_path.name != attempt or annotation['flight_result_sha256'] != digest:
+                raise ValueError(f'phase_cell_prediction_archive_attempt_mismatch:{cell}')
+            sources[f'prediction witness {cell}'] = receipt(attempt_path / 'flight/result.json', digest)
     if full_pack:
         filename = 'scripts/x1_phase_cell_audit.py'
         sources[filename] = receipt(pins.ROOT / filename)
@@ -771,7 +812,13 @@ def generate(args):
     candidates = [make_plan(scope, cell, tracking_max, speeds, phase, boot_origin, fault_seen)
                   for cell in scope['cells'] + scope['land_controls']]
     counter_estimate = None
-    if full_pack:
+    if long200:
+        evidence['measurement_energy_gate'] = scope['measurement_energy_gate']
+        evidence['prediction_policy'] = scope['prediction_policy']
+        evidence['provenance'] = {**PROVENANCE,
+            'staging.native_time_upper_s': 'sum of the four path-time bounds in the plan energy_prediction',
+            'staging.native_energy_upper_wh': 'E_pred with exact archived means and path times in the plan'}
+    if full_pack and not long200:
         esc_receipt = sources['transit collection esc.jsonl']
         # Sample the outbound counter at both staged-entry clock quotes, in
         # addition to the requested short arm-relative reference. One reading
@@ -802,6 +849,9 @@ def generate(args):
     for cell, (plan, details) in zip(scope['cells'] + scope['land_controls'], candidates, strict=True):
         safety = static_checks(scope, cell, plan, details, site, survey, package, profile, template,
                                counter_estimate=counter_estimate)
+        if long200 and safety['deadline_boot_quote_rejection'] == 'time_reserve':
+            raise ValueError(f'{plan["cell_id"]}: {safety["deadline_plus_native_and_reserve_s"]} s > '
+                             f'{safety["mission_time_s"]} s package budget')
         candidate_rows.append((plan, details, safety))
     evidence['derivations'] = {plan['cell_id']: details for plan, details, _ in candidate_rows}
     evidence_bytes = pins.manifest_bytes(evidence)
@@ -819,13 +869,14 @@ def generate(args):
         files[f'plans/{plan["cell_id"]}.json'] = data
         rows.append((plan, details, safety, digest))
     files['safety.json'] = pins.manifest_bytes([dict(safety, plan_sha256=digest) for _, _, safety, digest in rows])
-    previous_digests = _previous_digests(getattr(args, 'previous_package', None))
-    new_digests = {'scope_sha256': scope['scope_sha256'],
-                   **{name: pins.digest(data) for name, data in files.items()}}
-    files['REVIEW_REQUEST.md'] = review_request(
-        scope, rows, sources, evidence_sha,
-        previous_digests=previous_digests, new_digests=new_digests,
-    ).encode()
+    if not getattr(args, 'omit_review_request', False):
+        previous_digests = _previous_digests(getattr(args, 'previous_package', None))
+        new_digests = {'scope_sha256': scope['scope_sha256'],
+                       **{name: pins.digest(data) for name, data in files.items()}}
+        files['REVIEW_REQUEST.md'] = review_request(
+            scope, rows, sources, evidence_sha,
+            previous_digests=previous_digests, new_digests=new_digests,
+        ).encode()
     files['SHA256SUMS'] = ''.join(f'{pins.digest(data)}  {name}\n' for name, data in sorted(files.items())).encode()
     return files
 
@@ -838,10 +889,12 @@ def main(argv=None):
     parser.add_argument('--witness-attempt', required=True, type=Path)
     parser.add_argument('--transit', required=True, type=Path, help='archived long57 transit audit JSON')
     parser.add_argument('--transit-attempt', type=Path, help='relocate the exact archived transit attempt')
+    parser.add_argument('--phase-power-archive', type=Path, help='pinned covered phase summary for the 200 m scope')
     parser.add_argument('--survey', type=Path, help='defaults to the certified witness site bounds')
     parser.add_argument('--models-root', default=os.environ.get(x1_site_evidence.MODELS_ENV, ''))
     parser.add_argument('--rtf-model-root', default=os.environ.get('MULTIDETECT_RTF_MODEL_ROOT', ''))
     parser.add_argument('--previous-package', type=Path, help='optional prior unsigned package for old/new digest table')
+    parser.add_argument('--omit-review-request', action='store_true', help='exclude the unsigned review request document')
     parser.add_argument('--output', required=True, type=Path, help='fresh directory in an existing parent')
     args = parser.parse_args(argv)
     try:
