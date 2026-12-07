@@ -159,9 +159,13 @@ class NativeHandoffPort:
         return self.pending is not None and self.pending["status"] == "confirmed" and (
             not actions or self.pending["action"] in actions)
 
-    def rtl(self):
+    def rtl(self, *, accept_active=False):
+        """Send RTL.  ``accept_active`` (goal-mode backstop only): if PX4 is already in AUTO.RTL, e.g. after its
+        own failsafe, an accepted ACK plus a fresh AUTO.RTL heartbeat confirms the return as
+        ``already_active_ack_accepted`` instead of failing as unverifiable.  Off for every executor path."""
         return self._command("return", CommandSpec(MAV_CMD_NAV_RETURN_TO_LAUNCH, (0.0,) * 7,
-                                                   "MAV_CMD_NAV_RETURN_TO_LAUNCH"), AUTO_RTL)
+                                                   "MAV_CMD_NAV_RETURN_TO_LAUNCH"), AUTO_RTL,
+                             accept_active=accept_active)
 
     def land(self):
         return self._command("land-now", _set_mode(PX4_CUSTOM_SUB_MODE_AUTO_LAND, "MAV_CMD_DO_SET_MODE(AUTO.LAND)"),
@@ -204,7 +208,7 @@ class NativeHandoffPort:
             return None
         return row["lat"] / 1e7, row["lon"] / 1e7
 
-    def _command(self, action, spec, expected, *, hold=None):
+    def _command(self, action, spec, expected, *, hold=None, accept_active=False):
         if self.gate.owner is None:
             raise RuntimeError("native command requires the route writer claim")
         if self.pending is not None and self.pending["status"] == "pending":
@@ -223,7 +227,8 @@ class NativeHandoffPort:
                    "params": list(spec.params), "expected_mode": list(expected),
                    "mode_before": list(self._mode(state) or ()) or None, "hold_target": list(target) if target else None,
                    "sent_monotonic_ns": sent_ns, "ack_monotonic_ns": ack_ns, "ack_result": result,
-                   "deadline_monotonic_ns": ack_ns + int(self.confirm_timeout_s * 1e9), "status": "pending"}
+                   "deadline_monotonic_ns": ack_ns + int(self.confirm_timeout_s * 1e9), "status": "pending",
+                   "accept_active": bool(accept_active)}
         self.pending = pending
         self.history.append(pending)
         self.record({"message_type": "scenario_native_command", "receive_monotonic_ns": ack_ns,
@@ -287,6 +292,9 @@ class NativeHandoffPort:
             elif tuple(pending["mode_before"] or ()) != expected:
                 readback = {'readback_monotonic_ns': received} if self.audit_wire_v2 else {}
                 self._finish("confirmed", "mode_observed", observed_mode=list(mode), **readback)
+                return self.status
+            elif pending.get("accept_active") and pending.get("ack_result") in ACK_ACCEPTED:
+                self._finish("confirmed", "already_active_ack_accepted", observed_mode=list(mode))
                 return self.status
         if self.monotonic_ns() >= pending["deadline_monotonic_ns"]:
             if mode == expected and pending["hold_target"] is not None:

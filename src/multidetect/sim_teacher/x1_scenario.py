@@ -1650,7 +1650,7 @@ class CollectorScenario:
         if native is not None:
             try:
                 native.claim()
-                receipt = native.rtl()
+                receipt = native.rtl(accept_active=True)
                 row["ack_ok"] = bool(getattr(receipt, "ok", False))
             except Exception as exc:  # the route claim stands; PX4 failsafe remains the floor
                 goal["fallback"] = "failed"
