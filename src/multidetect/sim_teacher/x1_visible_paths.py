@@ -21,6 +21,8 @@ from multidetect.autonomy.x1_visible_recovery import (
     AlternateLandingPreview,
     JMask,
     MCImmediateDescentEnvelope,
+    MC_LONGPHASE_PROVENANCE,
+    MCLongPhaseBinding,
     MCRecoveryEnvelope,
     PathPreview,
     PathReadback,
@@ -189,6 +191,18 @@ def _overbound_leg(leg, ne, z):
     )
 
 
+def _mc_return_envelope_bound(readback, envelope):
+    if (envelope.provenance != MC_LONGPHASE_PROVENANCE and envelope.longphase is None
+            and readback.mc_longphase_certification_sha256 is None):
+        return True  # Existing collectors retain their existing admission path.
+    return (envelope.provenance == MC_LONGPHASE_PROVENANCE
+            and type(envelope.longphase) is MCLongPhaseBinding
+            and envelope.longphase.position_truth_sha256 == readback.position_truth_sha256
+            and envelope.certification_sha256 == readback.mc_longphase_certification_sha256
+            and readback.frame == envelope.frame
+            and readback.point_ne_amsl == envelope.entry_ne_amsl)
+
+
 def _bound_path(
     live, decision, frame, sweep, errors, constants, primitive, *,
     terminal=False, executable=False, retask_anchors=None, scope=None, readback=None,
@@ -265,7 +279,8 @@ def _bound_path(
         envelope = readback.mc_recovery if readback is not None else None
         descent = readback.mc_descent if readback is not None else None
         if (decision.action == "return" and type(envelope) is MCRecoveryEnvelope and scope is not None
-                and _digest(readback.position_truth_sha256)):
+                and _digest(readback.position_truth_sha256)
+                and _mc_return_envelope_bound(readback, envelope)):
             tightened = envelope.bounds(
                 frame=scope.frame, entry=frame.position_ne_amsl, home=live.pad.point,
                 error=_scalar(constants.distance_error_m), altitude_error=vertical,
