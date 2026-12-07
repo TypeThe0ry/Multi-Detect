@@ -1525,7 +1525,13 @@ class CollectorScenario:
         baseline = preview(frame)
         goal = getattr(self, "goal", None)
         if goal is not None and goal.get("longphase") is not None:
-            row = goal["longphase"].preview_row(baseline, preview, frame)
+            def log_preview_fallback(exc):
+                self.record({"message_type": "goal_longphase_preview_fallback",
+                             "label": "goal_longphase_preview_failed",
+                             "reason": f"{type(exc).__name__}: {exc}", "baseline_retained": True,
+                             "receive_monotonic_ns": time.monotonic_ns()})
+
+            row = goal["longphase"].preview_row(baseline, preview, frame, on_error=log_preview_fallback)
             if row is not None:
                 goal["longphase_row"] = goal["last_longphase_row"] = row
                 self.record({"message_type": "goal_return_bound", **row, "receive_monotonic_ns": time.monotonic_ns()})
