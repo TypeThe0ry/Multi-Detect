@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from enum import Enum, IntFlag
 from fractions import Fraction
 from math import ceil, floor
 from typing import TYPE_CHECKING
 
+from .serialization import canonical_sha256
 from .x1_mission_first import Bounds, HardClock, HardClockStatus, Resources
 from .x1_visible_battery import _scalar
 from .x1_visible_calibration import BASIS, FrameStamp, _digest, chord_upper_m
@@ -150,6 +151,35 @@ class JMask(IntFlag):
     IMMEDIATE = 1 << 7
 
 
+MC_LONGPHASE_PROVENANCE = "x1-mc-return-longphase/v1"
+MC_LONGPHASE_DISTANCE_M = 208
+MC_LONGPHASE_SPEED_MPS = 3.5  # Center of the highest collected grid point, v2.
+MC_LONGPHASE_HEIGHT_M = (83, 86)  # Contiguous h1 [83, 85] and h2 [85, 86].
+MC_LONGPHASE_WIND_MPS = 1.5
+
+
+@dataclass(frozen=True, slots=True)
+class MCLongPhaseBinding:
+    evidence_sha256: str
+    position_truth_sha256: str
+
+
+def mc_longphase_entry_in_domain(entry, home, altitude_error, speed, wind):
+    """The model's 208 m limit applies to the chord. bounds() charges error separately."""
+    try:
+        entry = tuple(map(_scalar, entry))
+        home = tuple(map(_scalar, home))
+        height = entry[2] - home[2]
+        low, high = MC_LONGPHASE_HEIGHT_M
+        return (len(entry) == len(home) == 3
+                and chord_upper_m(entry[:2], home[:2]) <= MC_LONGPHASE_DISTANCE_M
+                and 0 <= altitude_error <= min(height - low, high - height)
+                and 0 <= speed <= MC_LONGPHASE_SPEED_MPS
+                and 0 <= wind <= MC_LONGPHASE_WIND_MPS)
+    except (IndexError, TypeError, ValueError):
+        return False
+
+
 @dataclass(frozen=True, slots=True)
 class MCRecoveryEnvelope:
     """Trusted collector input for one native RTL, through touchdown (ASSUMED_SIM).
@@ -182,6 +212,12 @@ class MCRecoveryEnvelope:
     basis: str = BASIS
     provenance: str | None = None
     capture_radius_m: float | None = None
+    longphase: MCLongPhaseBinding | None = None
+
+    def longphase_digest(self):
+        payload = asdict(self)
+        del payload["certification_sha256"]
+        return canonical_sha256(payload)
 
     def bounds(self, *, frame, entry, home, error, altitude_error, speed, wind, ground_speed_cap):
         if (self.basis != BASIS or self.frame != frame or not _digest(self.certification_sha256)
@@ -199,6 +235,15 @@ class MCRecoveryEnvelope:
                     and cruise + w <= ground_speed_cap and capture > 0 and touchdown > 0
                     and min(p1, p2, p3) > 0):
                 return None
+            if self.longphase is not None or self.provenance == MC_LONGPHASE_PROVENANCE:
+                if (self.provenance != MC_LONGPHASE_PROVENANCE
+                        or type(self.longphase) is not MCLongPhaseBinding
+                        or not _digest(self.longphase.evidence_sha256)
+                        or not _digest(self.longphase.position_truth_sha256)
+                        or self.certification_sha256 != self.longphase_digest()
+                        or self.capture_radius_m is not None
+                        or not mc_longphase_entry_in_domain(entry, home, altitude_error, v, w)):
+                    return None
             # Charge the capture displacement again as potential extra cruise progress.
             capture_speed = _scalar(self.capture_max_path_speed_mps)
             landing_speed = _scalar(self.touchdown_max_path_speed_mps)
@@ -265,6 +310,8 @@ class PathReadback:
     mc_recovery: MCRecoveryEnvelope | None = None
     position_truth_sha256: str | None = None
     mc_descent: MCImmediateDescentEnvelope | None = None
+    # Independent pin supplied by the trusted readback port after admitting a certificate.
+    mc_longphase_certification_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
