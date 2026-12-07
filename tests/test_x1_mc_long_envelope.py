@@ -1,4 +1,4 @@
-"""Offline long-phase arithmetic, admission and optional replay of all ten archives."""
+"""Offline long-phase arithmetic, admission and replay of the ten archived cells."""
 
 from dataclasses import asdict, replace
 from fractions import Fraction
@@ -175,6 +175,41 @@ def test_deterministic_and_certificate_tamper(measured, entry):
         longphase.read_certificate(encode(doc), expected_sha256=envelope.certification_sha256)
 
 
+@pytest.mark.parametrize('tamper,reason', [
+    ('pending', 'must be approved'),
+    ('missing_ref', 'missing explicit compute-line approval message reference'),
+    ('blank_ref', 'missing explicit compute-line approval message reference'),
+    ('fit', 'envelope fields do not match the evidence fit'),
+    ('stored_coverage', 'stored coverage does not match the evidence replay'),
+    ('uncovered', 'measured phase, total or time margin not covered'),
+])
+def test_reader_refuses_pinned_inconsistency(measured, entry, tamper, reason):
+    doc, _ = certify(entry)
+    evidence, payload = doc['evidence'], doc['envelope']
+    approval = evidence['cell_record']
+    if tamper == 'pending':
+        approval['status'] = 'pending_compute_line_confirmation'
+    elif tamper == 'missing_ref':
+        del approval['cells'][-1]['message_ref']
+    elif tamper == 'blank_ref':
+        approval['cells'][-1]['message_ref'] = '   '
+    elif tamper == 'fit':
+        payload['touchdown_max_path_speed_mps'] += 1
+    elif tamper == 'stored_coverage':
+        evidence['coverage']['rtl-r1-h1-v1']['measured_wh'] += 1
+    elif tamper == 'uncovered':
+        evidence['cells'][0]['total_upper_hj'] += 10_000
+
+    # A test-only pin over the tampered certificate isolates the consistency checks.
+    evidence['cell_record_sha256'] = sha256(encode(approval)).hexdigest()
+    evidence_sha = canonical_sha256(evidence)
+    doc['evidence_sha256'] = payload['longphase']['evidence_sha256'] = evidence_sha
+    del payload['certification_sha256']
+    expected_sha = payload['certification_sha256'] = canonical_sha256(payload)
+    with pytest.raises(ValueError, match=reason):
+        longphase.read_certificate(encode(doc), expected_sha256=expected_sha)
+
+
 def test_existing_return_consumer(measured, entry):
     _, envelope = certify(entry)
     pad = LandingPad(entry.home_ne_amsl, 16, 13)
@@ -215,10 +250,11 @@ def test_existing_return_consumer(measured, entry):
 
 
 def test_replay_real_archive():
-    archive = environ.get('X1_LONGPHASE_ARCHIVE')
-    if not archive:
-        pytest.skip('set X1_LONGPHASE_ARCHIVE to replay the archived ten-cell campaign')
-    evidence = longphase.collect_evidence(Path(archive))
+    archive = Path(environ.get('X1_LONGPHASE_ARCHIVE') or '/data/scratch/cx/altair/dispatch1125').resolve()
+    try:
+        evidence = longphase.collect_evidence(archive)
+    except FileNotFoundError as exc:
+        pytest.skip(f'archived long-phase replay input missing: {exc.filename}')
     for cell in evidence['cells']:
         distance, total, values = MEASUREMENTS[cell['cell']]
         assert hypot(*cell['truth']['entry_ne_amsl'][:2]) == pytest.approx(distance, abs=0.0001)

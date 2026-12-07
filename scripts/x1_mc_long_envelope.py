@@ -1,4 +1,16 @@
-"""Offline X1 long-phase envelope replay. Run with python -m scripts.x1_mc_long_envelope."""
+"""Offline X1 long-phase envelope replay. Run with python -m scripts.x1_mc_long_envelope.
+
+Obtain the certificate pin from an out-of-band approved source (a source-pinned
+allowlist or a caller-supplied trusted pin). Never derive the expected pin from
+an envelope. The approval rows' ``message_ref`` is free text whose authenticity
+rests on that external pin.
+
+All ten cells were measured in still air. The 1.5 m/s wind limit is a model
+extension without measured wind evidence. The 5.1 m/s cruise speed cap is only
+0.6% above the measured 5.0713 m/s maximum, and the 3.9 m/s progress floor is
+1.6% below the measured 3.961 m/s minimum. The tightest per-phase headroom is
+0.363 Wh in the rtl-r2-h1-v2 braking phase.
+"""
 
 from __future__ import annotations
 
@@ -120,6 +132,11 @@ def approval_record(data, expected_sha256, *, preview):
     if not preview or expected_sha256 is not None:
         require(digest == expected_sha256, 'approval input lacks a matching external SHA-256 pin')
     record = strict_json_loads(data, name='compute-line cell record')
+    _validate_cell_record(record, preview=preview)
+    return record, digest
+
+
+def _validate_cell_record(record, *, preview):
     require(record['schema'] == 'x1.mc-longphase-cell-record.v1' and record['source'] == 'compute line',
             'invalid compute-line cell record')
     state = 'pending_compute_line_confirmation' if preview else 'approved'
@@ -133,7 +150,6 @@ def approval_record(data, expected_sha256, *, preview):
         if not preview:
             require(isinstance(row.get('message_ref'), str) and row['message_ref'].strip(),
                     f'{row["cell"]}: missing explicit compute-line approval message reference')
-    return record, digest
 
 
 def truth_metrics(truth, rows, energy, home, package):
@@ -445,6 +461,18 @@ def read_certificate(data, *, expected_sha256):
                                 error=0, altitude_error=request.altitude_error_m, speed=request.entry_speed_mps,
                                 wind=request.wind_upper_mps, ground_speed_cap=21) is not None,
             'certificate digest, entry limits or frame binding mismatch')
+    _validate_cell_record(evidence['cell_record'], preview=False)
+    cells = evidence['cells']
+    require(all(getattr(envelope, field) == value for field, value in _fit(cells).items()),
+            'certificate envelope fields do not match the evidence fit')
+    require((envelope.entry_speed_mps, envelope.cruise_min_progress_mps, envelope.cruise_max_path_speed_mps)
+            == (MC_LONGPHASE_SPEED_MPS, PROGRESS_MPS, PATH_SPEED_MPS),
+            'certificate envelope fields do not match the fixed pins')
+    # Replay measured entries on the pre-binding model, as build() does. The
+    # certificate digest is specific to the requested entry, not the ten cells.
+    model = replace(envelope, certification_sha256='0' * 64, longphase=None, provenance=None)
+    require(evidence['coverage'] == _coverage(model, cells),
+            'certificate stored coverage does not match the evidence replay')
     return envelope
 
 
