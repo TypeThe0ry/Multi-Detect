@@ -243,6 +243,7 @@ def _runtime_http_json() -> Callable[..., Any]:
 class OnboardPolicy(RuntimeAdmissionMixin):
     # Optional subsystems default to "absent" (tests build bare instances).
     supervisor: MissionSupervisor | None = None
+    goal = None  # OnboardGoal when the signed package enables goal_mode (default off)
     downlink: DownlinkQueue | None = None
     sim_timeline: SimGroundTimeline | None = None
     mission_plan: MissionPlan | None = None
@@ -1099,6 +1100,8 @@ class OnboardPolicy(RuntimeAdmissionMixin):
             update_estimates = getattr(self.supervisor, "update_estimates", None)
             if update_estimates is not None:
                 update_estimates(**observation.get("mission_estimates", {}))
+            if self.goal is not None:
+                self.goal.step(landed=bool(observation.get("landed")))
             evaluate = getattr(self.supervisor, "evaluate", None)
             if evaluate is not None and evaluate(pose_ned=pose_ned) != "continue":
                 action, info = self.supervisor.next_action(

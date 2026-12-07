@@ -27,6 +27,7 @@ from multidetect.autonomy.airframe_profile import CameraMountProfile
 from multidetect.autonomy.obstacle_source import CompositeSource, StaticMapSource
 from multidetect.autonomy.onboard_loop import CameraModel, LoopConfig, OnboardLoop
 from multidetect.autonomy.onboard_mission_log import DownlinkQueue, OnboardMissionLog
+from multidetect.autonomy.onboard_policy_parts.goal import attach_goal
 from multidetect.autonomy.onboard_policy_parts.helpers import labelled_refs
 from multidetect.autonomy.onboard_policy_parts.planning_http import planning_http
 from multidetect.autonomy.plan_validation import validate_plan_for_execution
@@ -663,6 +664,9 @@ def assemble_runtime_executor(
     enabled: Callable[[Any], bool],
 ) -> None:
     """Compile/admit the startup plan and assemble its executor and supervisor."""
+    # Kept for an operator-link package installed later (goal mode binds the Altair runner at install).
+    self._goal_loaders = (load_http_json, load_runner_type)
+    self.goal = None
     split_planning = runner_state.split_planning
     planner_start_error = runner_state.planner_start_error
     start_identity_runner = runner_state.start_identity_runner
@@ -1002,6 +1006,10 @@ def assemble_runtime_executor(
             # (see _energy_vehicle_estimator); it drifts when the sim is slow.
             self._energy_receipt_clock_offset = self.supervisor._now - time.monotonic()
             self.executor = self.supervisor
+            self._goal_loaders = (load_http_json, load_runner_type)
+            self.goal = attach_goal(
+                self, self.supervisor, self.mission_package,
+                load_http_json=load_http_json, load_runner_type=load_runner_type)
             for event in options.get("ground_events", []):
                 self.supervisor.ground_event(event)
     self.slow_calls = 0

@@ -25,6 +25,7 @@ from multidetect.autonomy.mission_package import (
 from multidetect.autonomy.mission_plan import PlanDecision
 from multidetect.autonomy.mission_supervisor import MissionSupervisor
 from multidetect.autonomy.onboard_mission_log import DownlinkQueue, OnboardMissionLog
+from multidetect.autonomy.onboard_policy_parts.goal import attach_goal
 from multidetect.autonomy.onboard_policy_parts.helpers import labelled_refs
 from multidetect.autonomy.onboard_policy_parts.planning_http import planning_http
 from multidetect.autonomy.safety_envelope import SafetyEnvelope, SafetyEnvelopeConfig
@@ -254,6 +255,9 @@ class RuntimeAdmissionMixin:
             ]
             retarget(" ".join([task_text, *queries]))
         self.supervisor, self.executor, self.downlink = supervisor, supervisor, supervisor.downlink
+        loaders = getattr(self, "_goal_loaders", None)
+        self.goal = (attach_goal(self, supervisor, supervisor.package, load_http_json=loaders[0],
+                                 load_runner_type=loaders[1]) if loaders is not None else None)
         self.operator_link_waiting = False
 
     def acknowledge_payload_release(self, request_id: str, *, released: bool = True) -> bool:
