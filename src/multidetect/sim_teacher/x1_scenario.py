@@ -1536,6 +1536,32 @@ class CollectorScenario:
         self._goal_native_return(goal, float("inf"))
         return self.native_active
 
+    def goal_after_landing(self, land_result):
+        """The collector landed the vehicle after the route finished on its own (no goal return was needed).
+
+        goal_complete still needs a confirmed landing; this records the plan's own landing as that
+        confirmation and writes the summary with ``completion="plan_landed"``, so a goal flight that
+        simply finishes its plan is not left without a result.  No-op unless --goal-mode, or when the
+        summary already exists (native-return paths write it from ``_goal_step``).
+        """
+        goal = getattr(self, "goal", None)
+        if goal is None or goal["summary_written"] or (land_result or {}).get("status") != "landed":
+            return False
+        from multidetect.autonomy.goal_session import GoalPhase
+
+        session = goal["session"]
+        session.phase = GoalPhase.COMPLETE
+        session.log.append({"move": "return", "reason": "plan finished and landed", "forced": False,
+                            "phase": session.phase.value})
+        goal["port"].finish("goal_complete")
+        goal["summary_written"] = True
+        self.record({"message_type": "goal_summary", "status": "goal_complete", "phase": session.phase.value,
+                     "completion": "plan_landed", "decisions": session.decisions, "fallback": goal["fallback"],
+                     "decision_latency": self._goal_decision_latency(goal),
+                     "elapsed_s": time.monotonic() - goal["started"], "log": list(session.log),
+                     "last_move": "return", "receive_monotonic_ns": time.monotonic_ns()})
+        return True
+
     def _goal_native_return(self, goal, now):
         """Backstop: GoalSession chose RETURN but the X1 executor dispatched no return.
 

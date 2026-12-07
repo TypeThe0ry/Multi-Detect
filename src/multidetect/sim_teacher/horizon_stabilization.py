@@ -1150,6 +1150,11 @@ class HostHorizonLoop:
                     self.step()
                 except Exception as exc:
                     self.error = exc
+                    # The collector only re-raises "host horizon stabilization failed"; keep the cause.
+                    import sys
+                    import traceback
+
+                    print("HORIZON_THREAD_ERROR " + repr(exc) + "\n" + traceback.format_exc(), file=sys.stderr, flush=True)
                     return
                 finally:
                     if self.sample_failure is not None:
