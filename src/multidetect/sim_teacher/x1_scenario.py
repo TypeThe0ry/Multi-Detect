@@ -1702,7 +1702,8 @@ class CollectorScenario:
     def _compact_goal_decider(self, compact_reply, config):
         from multidetect.autonomy.goal_compact_decider import make_compact_goal_decider
 
-        return make_compact_goal_decider(compact_reply, config, self.record)
+        # self.record only exists after bind(); resolve it when a reply is audited, not when the goal is attached.
+        return make_compact_goal_decider(compact_reply, config, lambda row: self.record(row))
 
     def _goal_zone_relation(self):
         """"inside": the uploaded no-fly circle covers the mission destination (the last repositioned target);

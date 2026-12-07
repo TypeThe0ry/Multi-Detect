@@ -210,3 +210,18 @@ def test_nofly_detail_names_a_target_inside_the_zone(monkeypatch):
 def test_nofly_detail_strings_are_the_fl18_text_exactly():
     assert gs.NO_FLY_TARGET_INSIDE == "目标位于禁飞区内"
     assert gs.NO_FLY_OBSERVATION_INTERSECT == "禁飞区与观测范围相交"
+
+
+def test_compact_decider_audits_through_a_record_bound_after_attach(monkeypatch):
+    from multidetect.sim_teacher.x1_scenario import CollectorScenario
+
+    sc = CollectorScenario((), clearance=None)
+    assert not hasattr(sc, "record")  # attach_goal runs before bind() in the demo
+    sc.attach_goal(compact_reply=lambda obs, session, **kw: '{"a":"continue"}', config={"max_wait_s": 30.0})
+    rows = []
+    sc.record = rows.append  # bind() sets it later
+    from multidetect.autonomy.goal_session import GoalObservation, GoalSession
+
+    decision = sc.goal["session"].decider(GoalObservation(plan_finished=True), sc.goal["session"])
+    assert decision.move.value == "continue"
+    assert [r["message_type"] for r in rows] == ["goal_compact_turn"]
