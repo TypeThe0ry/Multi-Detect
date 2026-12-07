@@ -2232,12 +2232,14 @@ def test_dispatch_retries_a_stale_control_frame_for_stationary_cells_only():
     assert 'abort_on_stale' not in inspect.getsource(scenario_api.PhaseCellScenario.send_native)
 
 
-def test_v3_direct_rtl_start_has_no_loiter(monkeypatch):
+@pytest.mark.parametrize('scenario_id', sorted(scope_api.DIRECT_RTL_SCENARIOS))
+def test_v3_direct_rtl_start_has_no_loiter(monkeypatch, scenario_id):
     driver, _ = _full_pack_moving_rtl_model(monkeypatch, start=55)
-    scope = scope_api.checked_scope(scenario_id=scope_api.V3_SCENARIO)
-    driver.scope.update(scenario_id=scope_api.V3_SCENARIO)
+    scope = scope_api.checked_scope(scenario_id=scenario_id)
+    driver.scope.update(scenario_id=scenario_id)
     driver.cell = scope['cells'][0]
-    driver.stage['command_speed_mps'] = 5.0
+    command_speed = scope.get('staging_command_speed_mps', 5.0)
+    driver.stage['command_speed_mps'] = command_speed
     driver.plan['target']['entry_speed_mps'] = 5.05
     now_ms = 0
     observed = []
@@ -2265,11 +2267,12 @@ def test_v3_direct_rtl_start_has_no_loiter(monkeypatch):
     driver._read_staging_frame = frame
     driver.start()
     assert [event for event in observed if event in (scenario_api.OFFBOARD, scenario_api.AUTO_LOITER)] == [scenario_api.OFFBOARD]
-    assert observed[-2:] == [('setpoint', 5.0), ('dispatch', 0, 2_200_000_000)]
+    assert observed[-2:] == [('setpoint', command_speed), ('dispatch', 0, 2_200_000_000)]
 
 
 @pytest.mark.parametrize(('mutation', 'rejection'), [
     (None, None),
+    ('entry_speed', 'entry_speed_mps_miss'),
     ('frame_mode', 'entry_mode_or_fault_generation_changed'),
     ('late_mode', 'entry_mode_or_fault_generation_changed'),
     ('proof_age', 'entry_proof_stale_at_dispatch'),
@@ -2277,12 +2280,15 @@ def test_v3_direct_rtl_start_has_no_loiter(monkeypatch):
     ('energy_edge', 'energy_reserve'),
     ('ack_denied', 'native_ack_not_accepted'),
 ])
-def test_v3_direct_rtl_write_and_confirm(monkeypatch, mutation, rejection):
+@pytest.mark.parametrize('scenario_id', sorted(scope_api.DIRECT_RTL_SCENARIOS))
+def test_v3_direct_rtl_write_and_confirm(monkeypatch, mutation, rejection, scenario_id):
     from scripts.x1_phase_cell_audit import _direct_handover_ns
     from multidetect.sim_teacher.x1_native_handoff import AUTO_RTL
 
-    driver, rows, sent, claim_calls, _, advance_ms = _dispatch_retry_driver(monkeypatch, command_speed_mps=5.0)
-    driver.scope = scope_api.checked_scope(scenario_id=scope_api.V3_SCENARIO)
+    driver_scope = scope_api.checked_scope(scenario_id=scenario_id)
+    command_speed = driver_scope.get('staging_command_speed_mps', 5.0)
+    driver, rows, sent, claim_calls, _, advance_ms = _dispatch_retry_driver(monkeypatch, command_speed_mps=command_speed)
+    driver.scope = driver_scope
     driver.full_pack = True
     driver.cell = driver.scope['cells'][0]
     driver.plan['target']['entry_speed_mps'] = 5.05
@@ -2313,7 +2319,8 @@ def test_v3_direct_rtl_write_and_confirm(monkeypatch, mutation, rejection):
         if precommand and mutation == 'pose_age':
             state.received_monotonic_ns['GLOBAL_POSITION_INT'] = now - 499_000_000
         mode = scenario_api.AUTO_LOITER if precommand and mutation == 'frame_mode' else scenario_api.OFFBOARD
-        return replace(frame, mode=mode, battery_pct=98), state, now, point, samples
+        speed_upper = 4.99 if mutation == 'entry_speed' else 5.05
+        return replace(frame, mode=mode, battery_pct=98, speed_upper_mps=speed_upper), state, now, point, samples
 
     def peer_state():
         mode, ns = heartbeat

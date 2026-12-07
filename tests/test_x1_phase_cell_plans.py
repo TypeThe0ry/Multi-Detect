@@ -26,7 +26,7 @@ def inputs():
 
 
 @pytest.mark.parametrize(('scenario', 'expected_count'), [
-    (pins.SCENARIO, 24), (pins.FULL_SCENARIO, 24), (pins.LONG200_SCENARIO, 3), (pins.V3_SCENARIO, 4),
+    (pins.SCENARIO, 24), (pins.FULL_SCENARIO, 24), (pins.LONG200_SCENARIO, 3), (pins.V3_SCENARIO, 4), (pins.V3B_SCENARIO, 4),
 ])
 def test_all_cells_are_deterministic_and_validate_with_collector(inputs, tmp_path, scenario, expected_count):
     _, *derivation = inputs
@@ -273,3 +273,26 @@ def test_full_pack_recomputed_static_safety_accepts_all_moving_tolerances(inputs
         assert result['status'] == 'no_static_veto'
         assert result['checks']['nominal_stage_full_pack']['status'] == 'passed'
         assert result['checks']['reserve_at_wire_ceiling_zero_counter_earliest_boot']['status'] == 'passed'
+
+
+def test_v3b_pins_only_exploratory_speed_and_preserves_v3_staging(inputs):
+    _, *derivation = inputs
+    previous = pins.checked_scope(scenario_id=pins.V3_SCENARIO)
+    scope = pins.checked_scope(scenario_id=pins.V3B_SCENARIO)
+    for key in ('parameters', 'measurement_energy_gate', 'handover', 'initial_battery'):
+        assert previous[key] == scope[key]
+    for old_cell, cell in zip(previous['cells'], scope['cells'], strict=True):
+        assert {**old_cell, 'cell_id': old_cell['cell_id'] + 'b'} == cell
+        old_plan, _ = plans.make_plan(previous, old_cell, *derivation, 72.624, 44.66)
+        plan, details = plans.make_plan(scope, cell, *derivation, 72.624, 44.66)
+        plan['evidence_sha256'] = '0' * 64
+        assert plan['measurement_rationale'] == scope['measurement_rationale']
+        assert plan['staging']['command_speed_mps'] == scope['staging_command_speed_mps'] == 5.13
+        assert old_plan['staging']['command_speed_mps'] == 5.0
+        assert plan['target'] == old_plan['target']
+        for key in plan['staging'].keys() - {'command_speed_mps', 'native_time_upper_s', 'native_energy_upper_wh'}:
+            assert plan['staging'][key] == old_plan['staging'][key]
+        assert details['direct_rtl_geometry']['runup']['reason'] is None
+        bad_stage = {**plan['staging'], 'command_speed_mps': 5.14}
+        with pytest.raises(ValueError, match='phase_cell_direct_rtl_plan_mismatch'):
+            pins.plan_cell({**plan, 'staging': bad_stage}, scope)

@@ -187,7 +187,7 @@ def _verify_attempt(attempt, *, draft_result=None):
     scope_path = _checked_file(root, inputs['scope.json'], expected_path='inputs/scope.json')
     scope = scope_api.checked_scope(scope_path, scenario_id=scenario_id)
     full_pack = scenario_id in scope_api.FULL_PACK_SCENARIOS
-    direct = scenario_id == scope_api.V3_SCENARIO
+    direct = scenario_id in scope_api.DIRECT_RTL_SCENARIOS
     if result['scope_sha256'] != scope['scope_sha256']:
         raise ValueError('phase_cell_result_scope_mismatch')
     trace = dict(attempt=str(root), basis='ASSUMED_SIM', scope='SITL-only',
