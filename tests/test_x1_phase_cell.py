@@ -2230,3 +2230,148 @@ def test_dispatch_retries_a_stale_control_frame_for_stationary_cells_only():
     src = inspect.getsource(scenario_api.PhaseCellScenario.dispatch)
     assert 'abort_on_stale=False' in src and 'is_stationary and attempt < max_attempts' in src
     assert 'abort_on_stale' not in inspect.getsource(scenario_api.PhaseCellScenario.send_native)
+
+
+def test_v3_direct_rtl_start_has_no_loiter(monkeypatch):
+    driver, _ = _full_pack_moving_rtl_model(monkeypatch, start=55)
+    scope = scope_api.checked_scope(scenario_id=scope_api.V3_SCENARIO)
+    driver.scope.update(scenario_id=scope_api.V3_SCENARIO)
+    driver.cell = scope['cells'][0]
+    driver.stage['command_speed_mps'] = 5.0
+    driver.plan['target']['entry_speed_mps'] = 5.05
+    now_ms = 0
+    observed = []
+
+    def sleep(seconds):
+        nonlocal now_ms
+        now_ms += round(seconds * 1000)
+
+    monkeypatch.setattr(scenario_api, 'time', SimpleNamespace(
+        monotonic=lambda: now_ms / 1000, monotonic_ns=lambda: now_ms * 1_000_000, sleep=sleep,
+    ))
+    driver.clock = lambda: now_ms
+    driver.route.mav.command_long_send = lambda *_: pytest.fail('unexpected staging command')
+    driver.stage_mode = lambda mode, *_a, **_kw: observed.append(mode)
+    driver.dispatch = lambda origin: observed.append(('dispatch', origin, driver._direct_last_setpoint_ns))
+    driver.send_setpoint = lambda _datum, _along, speed, **_kw: observed.append(('setpoint', speed))
+    driver._update_staging_integral = lambda *_a, **_kw: None
+
+    def frame(**_kw):
+        # 64 m would have passed the old 2 m lead. The direct path waits for 65 m.
+        along, speed = ((55, 0) if not driver.crossing else (64 if now_ms < 2200 else 65, 5.05))
+        return (StageFrame(along, driver.plan['target']['height_m'], along, 0, speed, speed,
+                           scenario_api.OFFBOARD, True, True, True, 98, 0), {'local_boot_ms': now_ms})
+
+    driver._read_staging_frame = frame
+    driver.start()
+    assert [event for event in observed if event in (scenario_api.OFFBOARD, scenario_api.AUTO_LOITER)] == [scenario_api.OFFBOARD]
+    assert observed[-2:] == [('setpoint', 5.0), ('dispatch', 0, 2_200_000_000)]
+
+
+@pytest.mark.parametrize(('mutation', 'rejection'), [
+    (None, None),
+    ('frame_mode', 'entry_mode_or_fault_generation_changed'),
+    ('late_mode', 'entry_mode_or_fault_generation_changed'),
+    ('proof_age', 'entry_proof_stale_at_dispatch'),
+    ('pose_age', 'entry_proof_stale_at_dispatch'),
+    ('energy_edge', 'energy_reserve'),
+    ('ack_denied', 'native_ack_not_accepted'),
+])
+def test_v3_direct_rtl_write_and_confirm(monkeypatch, mutation, rejection):
+    from scripts.x1_phase_cell_audit import _direct_handover_ns
+    from multidetect.sim_teacher.x1_native_handoff import AUTO_RTL
+
+    driver, rows, sent, claim_calls, _, advance_ms = _dispatch_retry_driver(monkeypatch, command_speed_mps=5.0)
+    driver.scope = scope_api.checked_scope(scenario_id=scope_api.V3_SCENARIO)
+    driver.full_pack = True
+    driver.cell = driver.scope['cells'][0]
+    driver.plan['target']['entry_speed_mps'] = 5.05
+    driver.provider.parameters.generation = 0
+    base_evidence = driver.provider.evidence
+    base_read = driver.read_frame
+    time_ns = scenario_api.time.monotonic_ns
+    driver._direct_last_setpoint_ns = time_ns()
+    heartbeat = [scenario_api.OFFBOARD, time_ns()]
+    driver.provider.wait_for_fresh_uorb = lambda: pytest.fail('direct RTL waited while crossing')
+
+    @dataclass
+    class RawVoltage:
+        voltage_v: float
+        source_us: int
+
+    def evidence(*args):
+        stamp, path, truth, raw, _, counter = base_evidence(*args)[0]
+        pack = 68.056 if mutation == 'energy_edge' else 95.0
+        path.ground_speed_upper_mps = 5.05
+        stamp.fault_generation = 0
+        return (stamp, path, truth, RawVoltage(raw.voltage_v, raw.source_us),
+                SimpleNamespace(b=(pack, pack + .1)), counter), None
+
+    def read_frame(**kwargs):
+        frame, state, now, point, samples = base_read(**kwargs)
+        precommand = driver.route_gate.owner == 'native'
+        if precommand and mutation == 'pose_age':
+            state.received_monotonic_ns['GLOBAL_POSITION_INT'] = now - 499_000_000
+        mode = scenario_api.AUTO_LOITER if precommand and mutation == 'frame_mode' else scenario_api.OFFBOARD
+        return replace(frame, mode=mode, battery_pct=98), state, now, point, samples
+
+    def peer_state():
+        mode, ns = heartbeat
+        row = dict(custom_mode=mode[0] << 16 | mode[1] << 24, base_mode=128,
+                   _source_system=1, _source_component=1, receive_monotonic_ns=ns)
+        return SimpleNamespace(get=lambda name: row if name == 'HEARTBEAT' else None,
+                               received_monotonic_ns={'HEARTBEAT': ns})
+
+    def fresh_heartbeat(name):
+        if mutation == 'late_mode':
+            heartbeat[:] = scenario_api.AUTO_LOITER, time_ns()
+        return peer_state().get(name)
+
+    def wait_ack(command, _timeout, *, after_ns):
+        assert command == 20 and len(sent) == 1 and after_ns <= time_ns()
+        advance_ms(5)
+        return {'result': 2 if mutation == 'ack_denied' else 0}
+
+    def send_native(*args):
+        if mutation == 'proof_age':
+            advance_ms(510)
+        return driver.send_native(*args)
+
+    driver.provider.evidence = evidence
+    driver.read_frame = read_frame
+    driver._fresh_sample = fresh_heartbeat
+    driver.mark('phase_cell_stage_mode_confirmed', mode=list(scenario_api.OFFBOARD), heartbeat_ns=heartbeat[1])
+    driver.native = scenario_api.NativeHandoffPort(
+        SimpleNamespace(mav=SimpleNamespace(command_long_send=send_native)),
+        SimpleNamespace(latest_control_state=peer_state), driver.route_gate, rows.append,
+        wait_ack=wait_ack, peer=(1, 1), monotonic_ns=time_ns,
+    )
+    driver.native.audit_wire_v2 = True
+    if rejection:
+        with pytest.raises(PhaseAbort, match=rejection):
+            driver.dispatch(10_000)
+        assert len(sent) == (mutation == 'ack_denied')
+        assert not any(row['message_type'] == 'phase_cell_dispatch_retry' for row in rows)
+        return
+
+    driver.dispatch(10_000)
+    command, = [row for row in rows if row['message_type'] == 'scenario_native_command']
+    assert command['mode_before'] == [6, 0] and command['expected_mode'] == [4, 5]
+    assert sent == [(1, 1, 20, 0, *([0] * 7))] and claim_calls['native'] == 1
+    assert driver.native.poll() == 'pending'
+    heartbeat[:] = AUTO_RTL, command['ack_monotonic_ns']  # Simultaneous is not a fresh readback.
+    assert driver.native.poll() == 'pending'
+    advance_ms(10)
+    heartbeat[:] = AUTO_RTL, time_ns()
+    assert driver.native.poll() == 'confirmed'
+    with pytest.raises(PhaseAbort, match='route_ownership_unavailable'):
+        driver.native.rtl()
+    assert len(sent) == 1
+    handoff, = [row for row in rows if row['message_type'] == 'scenario_native_handoff']
+    decision, = [row for row in rows if row['message_type'] == 'phase_cell_decision']
+    precommand, = [row for row in rows if row['message_type'] == 'phase_cell_precommand_reserve']
+    times = (int(decision['frame_id']), int(precommand['frame_id']), driver.scope['handover'])
+    assert _direct_handover_ns(rows, command, handoff, *times) <= times[0]
+    loiter = dict(message_type='phase_cell_stage_mode_send', requested=[4, 3])
+    with pytest.raises(ValueError, match='phase_cell_direct_rtl_handover_unproven'):
+        _direct_handover_ns(rows + [loiter], command, handoff, *times)

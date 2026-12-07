@@ -17,7 +17,8 @@ from multidetect.sim_teacher.streams import MavlinkReader
 from multidetect.sim_teacher.x1_scenario import CollectorScenario, SitlScenarioTransport, wind_baseline
 from multidetect.sim_teacher.x1_visible_provider import SitlVisibleProvider, _mav
 from scripts.x1_phase_cell_scope import (
-    FULL_PACK_SCENARIOS, LONG200_SCENARIO, PREARM_FULL_PCT_MIN, PROFILES, battery_sufficiency_required_wh, finite,
+    FULL_PACK_SCENARIOS, LONG200_SCENARIO, PREARM_FULL_PCT_MIN, PROFILES, V3_SCENARIO,
+    battery_sufficiency_required_wh, finite,
 )
 PREARM_STATIONARY_MPS = 0.01  # Existing touchdown certificate stationary-spawn predicate.
 
@@ -110,14 +111,15 @@ class StageFrame:
     cross_velocity_mps: float | None = None
 
 
-def rtl_runup_screen(stage, target, parameters):
-    """Necessary geometry and a nominal pre-LOITER screen, not a control model."""
+def rtl_runup_screen(stage, target, parameters, *, direct=False):
+    """Check necessary acceleration distance before the mode command."""
     start, trigger, limit = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'limit_along_m'))
     command, speed = stage['command_speed_mps'], target['entry_speed_mps']
     nominal, ceiling, jerk, vmax = (parameters[k] for k in (
         'MPC_ACC_HOR', 'MPC_ACC_HOR_MAX', 'MPC_JERK_AUTO', 'MPC_XY_VEL_MAX',
     ))
-    runup, lead = trigger - start, command * LOITER_HANDOVER_LEAD_S
+    lead_s = 0 if direct else LOITER_HANDOVER_LEAD_S
+    runup, lead = trigger - start, command * lead_s
     ideal, hard = speed**2 / (2 * nominal), speed**2 / (2 * ceiling)
     # Reference distance if acceleration ramps from zero at the AUTO jerk pin.
     # OFFBOARD velocity setpoints are not assumed to follow that AUTO profile.
@@ -130,9 +132,10 @@ def rtl_runup_screen(stage, target, parameters):
     elif runup < hard:
         reason = 'hard_acceleration_distance'
     elif runup - lead < ideal:
-        reason = 'nominal_acceleration_distance_before_loiter_send'
+        reason = ('nominal_acceleration_distance_before_rtl_send' if direct
+                  else 'nominal_acceleration_distance_before_loiter_send')
     return dict(reason=reason, start_along_m=start, loiter_along_m=trigger, limit_along_m=limit,
-                runup_m=runup, runout_m=limit - trigger, lead_s=LOITER_HANDOVER_LEAD_S, lead_m=lead,
+                runup_m=runup, runout_m=limit - trigger, lead_s=lead_s, lead_m=lead,
                 before_send_m=runup - lead, target_speed_mps=speed, command_speed_mps=command,
                 command_margin_mps=round(command - speed, 6), xy_velocity_cap_mps=vmax,
                 hard_min_m=hard, nominal_min_m=ideal, auto_jerk_reference_m=jerk_reference,
@@ -155,10 +158,11 @@ class RtlStartSettle:
         return pose_ms - self.since_ms >= RTL_START_SETTLE_MS
 
 
-def stage_rejection(frame, stage, cell, target, *, floor, pad_radius):
-    """Evaluate a post-LOITER frame against both its grid bin and reviewed point."""
-    if not frame.control_ok or frame.mode != AUTO_LOITER:
-        return 'airborne_mc_or_auto_loiter_unconfirmed'
+def stage_rejection(frame, stage, cell, target, *, floor, pad_radius, direct=False):
+    """Evaluate the entry frame against its grid bin and reviewed point."""
+    if not frame.control_ok or frame.mode != (OFFBOARD if direct else AUTO_LOITER):
+        return 'airborne_mc_or_offboard_unconfirmed' if direct else 'airborne_mc_or_auto_loiter_unconfirmed'
+    speed_miss = 'entry_speed_mps_miss' if direct else 'loiter_transition_removed_target_speed'
     if not frame.corridor_ok or not finite(frame.cross_m) or abs(frame.cross_m) > stage['cross_track_m']:
         return 'route_fence'
     if not frame.geofence_ok:
@@ -174,11 +178,11 @@ def stage_rejection(frame, stage, cell, target, *, floor, pad_radius):
         if not finite(value) or abs(value - target[axis]) > stage[tol] or (
             len(grid) > 1 and not grid[0] <= value <= grid[-1]
         ):
-            return 'loiter_transition_removed_target_speed' if axis == 'entry_speed_mps' else f'{axis}_miss'
+            return speed_miss if axis == 'entry_speed_mps' else f'{axis}_miss'
     if cell['action'] == 'land-now' and (frame.radius_m >= pad_radius or frame.speed_upper_mps > 2):
         return 'same_datum_pad_or_speed'
     if target['entry_speed_mps'] and frame.along_velocity_mps * stage['command_speed_mps'] <= 0:
-        return 'loiter_transition_removed_target_speed'
+        return speed_miss
     return None
 
 
@@ -493,10 +497,14 @@ class PhaseCellScenario(CollectorScenario):
             self.abort('entry_proof_stale_at_dispatch', stream_ages_ms=stream_ages)
         snapshot = self.provider.parameters
         generation = 0 if self.full_pack else 1
-        if frame.mode != AUTO_LOITER or snapshot is None or snapshot.generation != generation:
+        direct = self.scope.get('scenario_id') == V3_SCENARIO
+        if frame.mode != (OFFBOARD if direct else AUTO_LOITER) or snapshot is None or snapshot.generation != generation:
             self.abort('entry_mode_or_fault_generation_changed', stream_ages_ms=stream_ages)
+        if direct and args != (*self.target_peer, self.scope['handover']['command'], 0, *([0] * 7)):
+            self.abort('entry_native_command_mismatch', stream_ages_ms=stream_ages)
         reason = stage_rejection(frame, self.stage, self.cell, self.plan['target'],
-                                 floor=self.scope.get('fault_floor_pct'), pad_radius=self.scope['pad']['radius_m'])
+                                 floor=self.scope.get('fault_floor_pct'), pad_radius=self.scope['pad']['radius_m'],
+                                 direct=direct)
         if reason:
             self.abort(reason, stream_ages_ms=stream_ages)
         if self.full_pack:
@@ -511,7 +519,7 @@ class PhaseCellScenario(CollectorScenario):
             stamp, path, truth, raw, battery, reading = evidence
             frame = replace(frame, speed_upper_mps=path.ground_speed_upper_mps)
             reason = stage_rejection(frame, self.stage, self.cell, self.plan['target'],
-                                     floor=None, pad_radius=self.scope['pad']['radius_m'])
+                                     floor=None, pad_radius=self.scope['pad']['radius_m'], direct=direct)
             if self.cell['action'] not in path.verified_native_actions:
                 reason = reason or 'native_action_readback_unverified'
             if self.cell['action'] == 'land-now' and (
@@ -535,6 +543,28 @@ class PhaseCellScenario(CollectorScenario):
                       allowed=reason is None, reason=reason, stream_ages_ms=stream_ages, **gate_mark)
             if reason:
                 self.abort(reason, stream_ages_ms=stream_ages)
+        if direct:
+            # Route ownership is already native. Re-read the peer mode after
+            # the reserve check and charge both pose receipt and proof age to the write.
+            heartbeat = self._fresh_sample('HEARTBEAT')
+            if heartbeat is None or px4_mode(heartbeat['custom_mode']) != OFFBOARD or not heartbeat['base_mode'] & 128:
+                self.abort('entry_mode_or_fault_generation_changed', stream_ages_ms=stream_ages)
+            sources = dict(decision_ns=self.dispatch_frame_ns, precommand_ns=now,
+                           local_ns=state.received_monotonic_ns.get('LOCAL_POSITION_NED'),
+                           global_ns=state.received_monotonic_ns.get('GLOBAL_POSITION_INT'),
+                           setpoint_ns=getattr(self, '_direct_last_setpoint_ns', None))
+            t_write = time.monotonic_ns()
+            proof_age_ns = self.scope['handover']['max_proof_age_ms'] * 1_000_000
+            if any(type(source_ns) is not int or not 0 <= t_write - source_ns <= proof_age_ns
+                   for source_ns in sources.values()):
+                self.abort('entry_proof_stale_at_dispatch', stream_ages_ms=stream_ages)
+            self.dispatched = True
+            self.connection.mav.command_long_send(*args)
+            self.mark('phase_cell_native_write', frame_id=str(now), stream_ages_ms=stream_ages,
+                      stream_bounds_ms=dict(CONTROL_STREAM_BOUNDS_MS), attempt=self._dispatch_attempt,
+                      write_ns=t_write, mode_before=list(OFFBOARD), heartbeat_ns=heartbeat['receive_monotonic_ns'],
+                      **sources)
+            return
         t_write = time.monotonic_ns()
         timings = dict(getattr(self, '_dispatch_timings', None) or {})
         supersede_ns = getattr(self, '_dispatch_supersede_ns', None)
@@ -943,8 +973,9 @@ class PhaseCellScenario(CollectorScenario):
 
     def start(self):
         stage, target = self.stage, self.plan['target']
+        direct = self.scope.get('scenario_id') == V3_SCENARIO
         start, trigger, speed = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'command_speed_mps'))
-        runup = rtl_runup_screen(stage, target, self.scope['parameters']) if self._rtl_moving() else None
+        runup = rtl_runup_screen(stage, target, self.scope['parameters'], direct=direct) if self._rtl_moving() else None
         settle = RtlStartSettle()
         if runup is not None:
             self.mark('phase_cell_staging_runup_screen', cell_id=self.cell.get('cell_id'), **runup)
@@ -957,9 +988,10 @@ class PhaseCellScenario(CollectorScenario):
         # The mode-confirm latency of the AUTO.LOITER hand-over is the HEARTBEAT period (~1.2 s at 1 Hz), which makes the
         # radius at the command frame of moving cells random (land-h85-moving: 1.03 s, land-h83-moving: 0.36 s). Ask PX4 for a
         # 10 Hz HEARTBEAT (MAV_CMD_SET_MESSAGE_INTERVAL); the request and the observed rate are recorded either way.
-        self.route.mav.command_long_send(*self.target_peer, MAV_CMD_SET_MESSAGE_INTERVAL, 0, 0, HEARTBEAT_INTERVAL_US,
-                                         0, 0, 0, 0, 0)
-        self.mark('phase_cell_heartbeat_interval_request', message_id=0, interval_us=HEARTBEAT_INTERVAL_US)
+        if not direct:
+            self.route.mav.command_long_send(*self.target_peer, MAV_CMD_SET_MESSAGE_INTERVAL, 0, 0, HEARTBEAT_INTERVAL_US,
+                                             0, 0, 0, 0, 0)
+            self.mark('phase_cell_heartbeat_interval_request', message_id=0, interval_us=HEARTBEAT_INTERVAL_US)
         deadline = time.monotonic() + stage['stage_deadline_s']
         self._staging_deadline = deadline
         self._staging_stale_since = None
@@ -1042,17 +1074,21 @@ class PhaseCellScenario(CollectorScenario):
                                   dwell_ms=pose_ms - settle.since_ms, frame=asdict(frame))
                 if ready:
                     self.crossing = True
-            # Lead the loiter trigger by the AUTO.LOITER hand-over latency so the vehicle is at the plan's trigger point at the
-            # command frame (observed PX4 mode confirm latency 0.36 s at 2 m/s moved the vehicle ~0.7 m past the trigger,
-            # beyond the 0.82 m radius tolerance, in land-h83-moving). The strict entry-state check at the write is unchanged.
-            lead = abs(speed) * LOITER_HANDOVER_LEAD_S
+            # Legacy cells lead the trigger to account for LOITER mode-confirm latency.
+            # Direct RTL uses the nominal crossing and checks the entry state before writing.
+            lead = 0 if direct else abs(speed) * LOITER_HANDOVER_LEAD_S
             crossed = frame.along_m + lead >= trigger if speed > 0 else frame.along_m - lead <= trigger
             if battery_ready and ((self.crossing and crossed) or (not speed and at_start)):
-                if runup is not None:
+                if direct:
+                    self.mark('phase_cell_direct_rtl_trigger', cell_id=self.cell['cell_id'], frame=asdict(frame))
+                    self._direct_last_setpoint_ns = time.monotonic_ns()
+                    self.send_setpoint(datum, start, speed)
+                elif runup is not None:
                     self.mark('phase_cell_loiter_trigger', cell_id=self.cell.get('cell_id'),
                               lead_s=runup['lead_s'], lead_m=lead, command_speed_mps=speed,
                               command_margin_mps=runup['command_margin_mps'], frame=asdict(frame))
-                self.stage_mode(AUTO_LOITER, frame.mode)
+                if not direct:
+                    self.stage_mode(AUTO_LOITER, frame.mode)
                 self.dispatch(origin)
                 return
             cmd_speed = speed if self.crossing else 0
@@ -1076,7 +1112,9 @@ class PhaseCellScenario(CollectorScenario):
     def dispatch(self, origin):
         # Warm wire-v2 tokenizer and extract static inputs BEFORE taking the proof frame
         # so the pinned 500 ms freshness window only covers frame-dependent checks.
-        self._warm_wire_v2()
+        direct = self.scope.get('scenario_id') == V3_SCENARIO
+        if not direct:  # prepare() already warmed the tokenizer before starting the OFFBOARD stream.
+            self._warm_wire_v2()
         floor = self.scope.get('fault_floor_pct')
         pad_radius = self.scope['pad']['radius_m']
         target = self.plan['target']
@@ -1094,7 +1132,7 @@ class PhaseCellScenario(CollectorScenario):
             # Let the persistent uORB poller commit a fresh raw-voltage/reset sample BEFORE the proof frame is taken
             # (0 ms when already fresh; bounded wait; never accepts a stale/missing sample: FrameStamp.age still vetoes).
             wait_fresh = getattr(self.provider, 'wait_for_fresh_uorb', None)
-            if callable(wait_fresh):
+            if callable(wait_fresh) and not direct:
                 wait_fresh()
             t_start = time.monotonic_ns()
             if is_stationary and attempt < max_attempts:
@@ -1112,16 +1150,16 @@ class PhaseCellScenario(CollectorScenario):
             t_frame = time.monotonic_ns()
             stream_ages = self._current_stream_ages_ms(now, state)
             reason = stage_rejection(frame, self.stage, self.cell, target,
-                                     floor=floor, pad_radius=pad_radius)
+                                     floor=floor, pad_radius=pad_radius, direct=direct)
             evidence, gap = self.provider.evidence(state, now, point)
             t_evidence = time.monotonic_ns()
             stamp = path = truth = raw = battery = reading = None
             if evidence is not None:
                 stamp, path, truth, raw, battery, reading = evidence
-                if reason in (None, 'loiter_transition_removed_target_speed'):
+                if reason in (None, 'loiter_transition_removed_target_speed', 'entry_speed_mps_miss'):
                     frame = replace(frame, speed_upper_mps=path.ground_speed_upper_mps)
                     reason = stage_rejection(frame, self.stage, self.cell, target,
-                                             floor=floor, pad_radius=pad_radius)
+                                             floor=floor, pad_radius=pad_radius, direct=direct)
                 if action not in path.verified_native_actions:
                     reason = reason or 'native_action_readback_unverified'
                 if action == 'land-now' and (

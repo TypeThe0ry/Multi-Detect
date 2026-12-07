@@ -26,11 +26,20 @@ LONG200_SCENARIO = 'mc-return-longphase-200'
 LONG200_PROFILE = 'x1-mc-return-longphase-200-v1'
 LONG200_SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-200.json'
 LONG200_COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-200.json'
-FULL_PACK_SCENARIOS = frozenset({FULL_SCENARIO, LONG200_SCENARIO})
+V3_SCENARIO = 'mc-return-longphase-v3'
+V3_PROFILE = 'x1-mc-return-longphase-v3-v1'
+V3_SCOPE_PATH = CONFIG / 'x1-phase-cell-longphase-v3.json'
+V3_COUNTER_PATH = CONFIG / 'x1-sitl-electrical-counter-longphase-v3.json'
+V3_HANDOVER = dict(protocol='offboard-direct-rtl-v1', command=20, mode_before=[6, 0],
+                   mode_after=[4, 5], max_proof_age_ms=500, native_sends=1, retries=0)
+FULL_PACK_SCENARIOS = frozenset({FULL_SCENARIO, LONG200_SCENARIO, V3_SCENARIO})
 EMPTY_SCHEDULE = b'{\n  "schema": "x1.contingency.faults.v1",\n  "faults": []\n}\n'
-SCOPE_PATHS = {SCENARIO: SCOPE_PATH, FULL_SCENARIO: FULL_SCOPE_PATH, LONG200_SCENARIO: LONG200_SCOPE_PATH}
-COUNTER_PATHS = {SCENARIO: COUNTER_PATH, FULL_SCENARIO: FULL_COUNTER_PATH, LONG200_SCENARIO: LONG200_COUNTER_PATH}
-PROFILES = {SCENARIO: PROFILE, FULL_SCENARIO: FULL_PROFILE, LONG200_SCENARIO: LONG200_PROFILE}
+SCOPE_PATHS = {SCENARIO: SCOPE_PATH, FULL_SCENARIO: FULL_SCOPE_PATH, LONG200_SCENARIO: LONG200_SCOPE_PATH,
+               V3_SCENARIO: V3_SCOPE_PATH}
+COUNTER_PATHS = {SCENARIO: COUNTER_PATH, FULL_SCENARIO: FULL_COUNTER_PATH, LONG200_SCENARIO: LONG200_COUNTER_PATH,
+                 V3_SCENARIO: V3_COUNTER_PATH}
+PROFILES = {SCENARIO: PROFILE, FULL_SCENARIO: FULL_PROFILE, LONG200_SCENARIO: LONG200_PROFILE,
+            V3_SCENARIO: V3_PROFILE}
 AIRFRAME_PATH = ROOT / 'configs/airframes/delta_tailsitter_gimbal.json'
 REPORT_SHA = '717faee97ef9e6cb338171db97e40eb3c960288dfad3d43106542026c31e78d2'
 # Full-pack has no battery-drop fault to wait for; 20 s after scenario origin gives >=6.0 s of settled
@@ -154,6 +163,10 @@ def generate(*, mode, world, image, profile_path, scenario_id=SCENARIO):
             prediction_policy=dict(progress_mps=3.9, headwind_mps=0, path_margin_m=1,
                                    phase_time_multiplier=1.1, archive_sha256=LONG200_SUMMARY_SHA256,
                                    source_results={attempt: digest for _, attempt, digest, _, _ in LONG200_MEASUREMENTS}))
+    if scenario_id == V3_SCENARIO:
+        selected = {f'rtl-r{r}-h{h}-v3' for r, h in product((1, 2), repeat=2)}
+        doc.update(cells=[cell for cell in doc['cells'] if cell['cell_id'] in selected],
+                   land_controls=[], handover=V3_HANDOVER)
     return {**doc, 'scope_sha256': canonical_sha256(doc)}
 
 
@@ -193,7 +206,7 @@ def battery_sufficiency_required_wh(scope, budget, stage=None):
         if not finite(predicted) or predicted <= 0:
             return None
         return max(long200_gate_terms(scope, predicted))
-    if scope.get('scenario_id') != FULL_SCENARIO:
+    if scope.get('scenario_id') not in (FULL_SCENARIO, V3_SCENARIO):
         return None
     gate = scope.get('measurement_energy_gate')
     if not gate or budget.get('reserve_energy_wh') != gate['reserve_energy_wh']:
@@ -218,9 +231,12 @@ def long200_plan_gate(scope, predicted):
 def plan_cell(plan, scope):
     """Resolve a stable cell and exact reviewed test point (shared endpoints are legal)."""
     long200 = scope['scenario_id'] == LONG200_SCENARIO
+    direct = scope['scenario_id'] == V3_SCENARIO
     fields = {'schema', 'scenario_id', 'scope_sha256', 'cell_id', 'target', 'staging', 'evidence_sha256'}
     if long200:
         fields.update(('energy_prediction', 'energy_gate'))
+    if direct:
+        fields.add('handover')
     if not isinstance(plan, dict) or set(plan) != fields or (plan['schema'], plan['scenario_id'], plan['scope_sha256']) != (
         'x1.phase-cell-plan.v1', scope['scenario_id'], scope['scope_sha256'],
     ):
@@ -247,6 +263,9 @@ def plan_cell(plan, scope):
         raise ValueError('phase_cell_staging_limits_invalid')
     start, loiter, limit = (stage[k] for k in ('start_along_m', 'loiter_along_m', 'limit_along_m'))
     speed = stage['command_speed_mps']
+    if direct and (plan['handover'] != scope['handover'] or speed != 5.0 or loiter != target['radius_m']
+                   or any(target[key] != cell[key][len(cell[key]) // 2] for key in axes)):
+        raise ValueError('phase_cell_direct_rtl_plan_mismatch')
     ordered = 0 <= start <= loiter <= limit if speed >= 0 else limit <= loiter <= start
     if (not ordered or (cell['action'] == 'return' and min(start, loiter, limit) < 0)
             or (cell['action'] == 'land-now' and speed > 0)):

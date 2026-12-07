@@ -152,6 +152,28 @@ def verify_attempt(attempt):
     return _verify_attempt(attempt)
 
 
+def _direct_handover_ns(rows, command, handoff, frame_ns, precommand_ns, handover):
+    offboard = _one(rows, 'phase_cell_stage_mode_confirmed', lambda row: row['mode'] == handover['mode_before'])
+    write = _one(rows, 'phase_cell_native_write')
+    stamp = write['write_ns']
+    max_age_ns = handover['max_proof_age_ms'] * 1_000_000
+    if (any((row.get('message_type') == 'phase_cell_stage_mode_send' and row.get('requested') == [4, 3])
+            or (row.get('message_type') == 'phase_cell_stage_mode_confirmed' and row.get('mode') == [4, 3])
+            for row in rows)
+            or write['mode_before'] != handover['mode_before'] or write['attempt'] != 1
+            or write['decision_ns'] != frame_ns or write['precommand_ns'] != precommand_ns
+            or write['frame_id'] != str(precommand_ns)
+            or not offboard['heartbeat_ns'] <= write['heartbeat_ns'] <= stamp
+            or stamp - write['heartbeat_ns'] > 1_500_000_000
+            or not command['sent_monotonic_ns'] <= precommand_ns <= stamp <= command['ack_monotonic_ns']
+            or any(type(write[key]) is not int or not 0 <= stamp - write[key] <= max_age_ns
+                   for key in ('decision_ns', 'precommand_ns', 'local_ns', 'global_ns', 'setpoint_ns'))
+            or not command['ack_monotonic_ns'] < handoff['readback_monotonic_ns'] <= handoff['receive_monotonic_ns']
+            or handoff['observed_mode'] != handover['mode_after']):
+        raise ValueError('phase_cell_direct_rtl_handover_unproven')
+    return offboard['heartbeat_ns']
+
+
 def _verify_attempt(attempt, *, draft_result=None):
     root = attempt.resolve()
     result_path = root / 'flight/result.json'
@@ -165,6 +187,7 @@ def _verify_attempt(attempt, *, draft_result=None):
     scope_path = _checked_file(root, inputs['scope.json'], expected_path='inputs/scope.json')
     scope = scope_api.checked_scope(scope_path, scenario_id=scenario_id)
     full_pack = scenario_id in scope_api.FULL_PACK_SCENARIOS
+    direct = scenario_id == scope_api.V3_SCENARIO
     if result['scope_sha256'] != scope['scope_sha256']:
         raise ValueError('phase_cell_result_scope_mismatch')
     trace = dict(attempt=str(root), basis='ASSUMED_SIM', scope='SITL-only',
@@ -183,6 +206,8 @@ def _verify_attempt(attempt, *, draft_result=None):
     elif counter_path.with_suffix('.validation.json').exists():
         raise ValueError('phase_cell_counter_review_unarchived')
     counter = scope_api.check_counter(counter_path, scope)
+    if direct and counter.review_sha256 is None:
+        raise ValueError('phase_cell_direct_rtl_counter_review_required')
     plan, cell = scope_api.check_plan(scope, *(
         _checked_file(root, inputs[name], expected_path='inputs/' + name)
         for name in ('plan.json', 'plan-review.json', 'plan-evidence')
@@ -204,7 +229,6 @@ def _verify_attempt(attempt, *, draft_result=None):
     handoff = _one(rows, 'scenario_native_handoff')
     superseded = _one(rows, 'collector_route_superseded')
     prearm = _one(rows, 'phase_cell_prearm')
-    loiter = _one(rows, 'phase_cell_stage_mode_confirmed', lambda row: row['mode'] == [4, 3])
     decision = _one(rows, 'phase_cell_decision')
     wire = _one(rows, 'phase_cell_wire_v2')
     if [row for row in rows if row.get('message_type') == 'phase_cell_abort']:
@@ -213,16 +237,22 @@ def _verify_attempt(attempt, *, draft_result=None):
     sent = command['sent_monotonic_ns']
     frame_id = decision['frame_id']
     frame_ns = int(frame_id)
+    mode_before = scope['handover']['mode_before'] if direct else [4, 3]
+    if direct:
+        last = _one(rows, 'phase_cell_precommand_reserve')
+        stage_mode_ns = _direct_handover_ns(rows, command, handoff, frame_ns, int(last['frame_id']), scope['handover'])
+    else:
+        stage_mode_ns = _one(rows, 'phase_cell_stage_mode_confirmed', lambda row: row['mode'] == mode_before)['heartbeat_ns']
     settle = _one(rows, 'phase_cell_settle')
     if (settle['end_boot_ms'] - settle['start_boot_ms'] < TOUCHDOWN_SETTLE_S * 1000
             or not handoff['receive_monotonic_ns'] <= settle['start_ns'] <= settle['end_ns']
-            or type(sent) is not int or command['ack_result'] != 0 or command['mode_before'] != [4, 3]
+            or type(sent) is not int or command['ack_result'] != 0 or command['mode_before'] != mode_before
             or command['action'] != action or (command['command'], command['params'], command['expected_mode']) != wanted
             or handoff['status'] != 'confirmed' or handoff['action'] != action or handoff['command'] != wanted[0]
             or handoff['sent_monotonic_ns'] != sent or handoff['expected_mode'] != wanted[2]
             or handoff['ack_monotonic_ns'] != command['ack_monotonic_ns']
             or not 0 <= sent - frame_ns <= MAX_AGE_US * 1000
-            or not (loiter['heartbeat_ns'] <= frame_ns < superseded['receive_monotonic_ns'] <= sent
+            or not (stage_mode_ns <= frame_ns < superseded['receive_monotonic_ns'] <= sent
                     <= command['ack_monotonic_ns'] <= handoff['receive_monotonic_ns'] <= settle['end_ns'])
             or superseded['owner'] != 'native' or superseded['phase'] != 'phase_cell'
             or prearm['scope_sha256'] != scope['scope_sha256'] or prearm['peer'] != [1, 1]
@@ -258,7 +288,7 @@ def _verify_attempt(attempt, *, draft_result=None):
     data = decision['frame']
     frame = StageFrame(**{**data, 'mode': tuple(data['mode'])})
     if stage_rejection(frame, plan['staging'], cell, plan['target'],
-                       floor=scope.get('fault_floor_pct'), pad_radius=scope['pad']['radius_m']):
+                       floor=scope.get('fault_floor_pct'), pad_radius=scope['pad']['radius_m'], direct=direct):
         raise ValueError('phase_cell_staging_contract_unproven')
     package = _load(root / 'inputs/package.json')
     budget = package['budget']
@@ -338,7 +368,7 @@ def _verify_attempt(attempt, *, draft_result=None):
             )),
             ('stage_rejection', lambda: not stage_rejection(
                 last_frame, plan['staging'], cell, plan['target'],
-                floor=None, pad_radius=scope['pad']['radius_m'],
+                floor=None, pad_radius=scope['pad']['radius_m'], direct=direct,
             )),
             ('reserve_rejection', lambda: not reserve_rejection(
                 elapsed_s=last['elapsed_s'], battery_lower_wh=battery.b[0],
