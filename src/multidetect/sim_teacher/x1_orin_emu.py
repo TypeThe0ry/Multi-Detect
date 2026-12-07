@@ -195,6 +195,8 @@ def paced_completion(req, *, timeout_s, profile, audit, clock=time.monotonic, sl
             wire, usage, timings = read_completion(response, stream=stream)
         if not isinstance(wire, str):
             raise ValueError("Orin decision response must contain text")
+        # Keep the upstream reply even when pacing is cut by the HTTP/ticket deadline (the caller only sees the error).
+        audit["upstream_output"] = wire[:2000]
         phases = pace_plan(usage, timings, profile)
         audit["n_prefill_computed_tokens"] = phases["prefill"][1]
         audit["n_prefill_charged_tokens"] = phases["prefill"][2]
