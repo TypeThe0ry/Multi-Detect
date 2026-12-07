@@ -50,9 +50,10 @@ each at or above the measured total of the cell at its own entry (23.1-23.4 Wh a
 so the separately certified wind limit must be at most ~1.5 m/s. The signer recomputes these numbers; they are not signed values.
 
 ## Validity limits (what the certificate may and may not claim)
-1. Distance: measured points are ~63, ~149 and ~200 m (three cells at ~200 m: native cruise 39.2-39.5 s, total 30.2-31.1 Wh, below both E_pred 42.2-42.7 Wh and the model envelope ~47 Wh); the 202 m entry is now +1% beyond the longest measurement. Before the 200 m cells this was an extrapolation whose
-   cruise-time side is covered only through the conservative 3.9 m/s pin. Capture and terminal do not scale with distance in the data
-   (6.8-6.9 s, 62-64 s). The distance limit is 208 m (1.4 x 149) only if reviewers accept a 3% margin; the independent review recommends measuring a ~200 m cell first.
+1. Distance: measured points are ~63, ~149 and ~200 m (three cells at ~200 m: native cruise 39.2-39.5 s, total 30.2-31.1 Wh, below both
+   E_pred 42.2-42.7 Wh and the model envelope ~47 Wh). The 202 m entry is +1% beyond the longest measurement; the certificate limit is 208 m
+   (3% above the 202 m entry; still needs reviewer acceptance). Capture and terminal do not scale with distance in the data (6.8-6.9 s, 62-64 s).
+   The 3.9 m/s progress pin stays (measured cruise averaged ~5 m/s), so the cruise time side is conservative by design.
 2. Entry speed: only reachable grid points (v1, v2). v3 stays out. (The v3 failure was recorded under 1 Hz HEARTBEAT confirmation; PR 253 asks for 10 Hz, so v3 should be re-measured, not declared permanently unreachable.)
 3. Heights: h1 and h2 both covered at ~63 m (r1-h2-v1, r1-h2-v2) and h2 at ~150 m by one cell (r2-h2-v2; r2-h2-v1 unknown).
 4. Wind: SITL still air only; `wind_upper_mps` must be certified separately.
