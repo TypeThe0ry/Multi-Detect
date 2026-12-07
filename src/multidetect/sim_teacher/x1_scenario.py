@@ -1700,24 +1700,9 @@ class CollectorScenario:
         self.record(row)
 
     def _compact_goal_decider(self, compact_reply, config):
-        """Decider that asks the model for one compact goal reply; a bad or failed reply returns."""
-        from multidetect.autonomy.goal_session import GoalDecision, GoalMove
-        from multidetect.autonomy.x1_compact_turn import CompactTurnError, compact_json_schema, decode_compact_goal_turn
-        from multidetect.autonomy.x1_goal_action import GoalActionLimits, compact_goal_prompt
+        from multidetect.autonomy.goal_compact_decider import make_compact_goal_decider
 
-        limits = GoalActionLimits(max_wait_s=int(config.max_wait_s), degrade_scopes=tuple(config.degrade_scopes))
-        prompt, schema = compact_goal_prompt(limits), compact_json_schema({}, goal_mode=True, goal_limits=limits)
-
-        def decide(obs, session):
-            try:
-                raw = compact_reply(obs, session, system_prompt=prompt, response_schema=schema)
-                action = decode_compact_goal_turn(raw, goal_limits=limits, audit=self.record)
-            except (CompactTurnError, TimeoutError) as exc:
-                return GoalDecision(GoalMove.RETURN, f"compact goal reply unusable: {exc}"[:80])
-            return GoalDecision(GoalMove(action.kind), "compact goal reply", dict(action.params))
-
-        decide.compact_reply = compact_reply
-        return decide
+        return make_compact_goal_decider(compact_reply, config, self.record)
 
     def _goal_zone_relation(self):
         """"inside": the uploaded no-fly circle covers the mission destination (the last repositioned target);
