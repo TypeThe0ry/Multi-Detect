@@ -639,3 +639,32 @@ def test_finish_flight_scores_a_confirmed_native_return(tmp_path, terrain, profi
     assert summary["native_handoff"]["landing_offset_from_first_sample_m"] == 3.0
     assert flight(30.0)[0] is False  # Landed outside the surveyed pad: not a return home.
     assert flight(3.0, status="unconfirmed")[0] is False
+
+
+def test_rtl_already_active_is_unverifiable_unless_the_goal_backstop_opts_in():
+    fx = _port(mode_before=AUTO_RTL, confirm_timeout_s=1.0)
+    fx.port.claim()
+    fx.port.rtl()
+    _advance(fx, 100, custom_mode=_custom(AUTO_RTL))
+    assert fx.port.poll() == "pending"
+    _advance(fx, 1500, custom_mode=_custom(AUTO_RTL))
+    assert fx.port.poll() == "unconfirmed" and fx.rows[-1]["reason"] == "mode_unchanged_unverifiable"
+
+
+def test_goal_backstop_rtl_confirms_an_already_active_rtl_only_with_accepted_ack_and_fresh_heartbeat():
+    fx = _port(mode_before=AUTO_RTL, confirm_timeout_s=1.0)
+    fx.port.claim()
+    fx.port.rtl(accept_active=True)
+    assert fx.port.poll() == "pending"  # no heartbeat after the ACK yet
+    _advance(fx, 100, custom_mode=_custom(AUTO_RTL))
+    assert fx.port.poll() == "confirmed" and fx.rows[-1]["reason"] == "already_active_ack_accepted"
+    # a rejected command is still not confirmed, and a different mode never confirms
+    nack = _port(mode_before=AUTO_RTL, ack=4, confirm_timeout_s=1.0)
+    nack.port.claim()
+    nack.port.rtl(accept_active=True)
+    assert nack.port.status == "unconfirmed"
+    other = _port(mode_before=OFFBOARD, confirm_timeout_s=1.0)
+    other.port.claim()
+    other.port.rtl(accept_active=True)
+    _advance(other, 100, custom_mode=_custom(OFFBOARD))
+    assert other.port.poll() == "pending"

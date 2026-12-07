@@ -83,7 +83,7 @@ class _Native:
     def claim(self):
         self.claims += 1
 
-    def rtl(self):
+    def rtl(self, accept_active=False):
         from types import SimpleNamespace
         self.rtls += 1
         self.action = "return"
