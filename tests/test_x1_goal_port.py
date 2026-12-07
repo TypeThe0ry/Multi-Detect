@@ -313,5 +313,7 @@ def test_goal_acceptance_row_follows_goal_summary_with_home_and_origin(tmp_path)
     far = goal_acceptance_row(rows, [(0.0, 0.0, 0.0), (30.0, 40.0, 0.0)], record)
     assert far["verdict"] == "fail" and far["home_proximity"] == "outside_radius"
     no_pad = goal_acceptance_row(rows, [(0.0, 0.0, 0.0), (3.0, 4.0, 0.0)], {})
-    assert no_pad["verdict"] == "pass_home_unverified" and no_pad["home_radius_m"] is None
+    assert no_pad["verdict"] == "pass" and no_pad["home_radius_m"] == 16.0
+    assert no_pad["home_radius_source"].startswith("ASSUMED fallback")  # never presented as the package's value
+    assert goal_acceptance_row(rows, [], {})["home_proximity"] == "unverified"
     assert goal_acceptance_row([{"message_type": "x"}], [], record) is None

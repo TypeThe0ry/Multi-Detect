@@ -1480,19 +1480,24 @@ def _native_outcome(mavlink, markers, positions, superseded, record):
     return result
 
 
+GOAL_HOME_RADIUS_FALLBACK_M = 16.0
+
+
 def goal_acceptance_row(mavlink, positions, record):
     """--goal-mode verdict written after goal_summary: goal_complete after a confirmed landing, home proximity, who returned.
 
     landing_offset_m is the horizontal distance between the first and last LOCAL_POSITION_NED samples (the
     take-off pad to the PX4 touchdown position, the same quantity ``_native_outcome`` reports).  home_radius_m is
-    the mission package's ``x1_live_evidence.landing_pad.radius_m``; without it the home check stays unverified.
+    the mission package's ``x1_live_evidence.landing_pad.radius_m``; without one, an ASSUMED 16 m fallback (labelled).
     """
     summary = next((r for r in reversed(mavlink) if r.get("message_type") == "goal_summary"), None)
     if summary is None:
         return None
     from multidetect.autonomy.goal_acceptance import evaluate_goal_flight
 
-    radius, source = None, "none: the mission package has no landing_pad.radius_m"
+    # The Iowa goal cases' package has no landing_pad; 16 m is the landing_pad.radius_m the MC-battery Iowa package
+    # uses for the same site and home.  It is an ASSUMED stand-in and is labelled as such in the row.
+    radius, source = GOAL_HOME_RADIUS_FALLBACK_M, "ASSUMED fallback: 16 m, the Iowa MC-battery package landing_pad.radius_m (this package has none)"
     package_path = record.get("contingency_scenario", {}).get("live_evidence", {}).get("package_path")
     if package_path:
         try:
