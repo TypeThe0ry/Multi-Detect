@@ -13,6 +13,9 @@ RETASK_EVENT_WATCHDOG_MARGIN_S = 330
 
 MC_BATTERY_PROFILE_ID = "x1-mission-first-mc-battery-v1"
 FL17_CPU_DECISION_MS = 15_000
+# SITL-only, --decision-device orin-emu: an event ticket may take up to this long at the estimated Orin Nano rates
+# (measured 8.2-10.4 s for one ~950-1020 token event turn).  The default 3 s MAX_DECISION_AGE_MS is unchanged.
+ORIN_EMU_DECISION_MS = 12_000
 # SITL-only: CPU llama needs up to three serial turns (two tool calls + final) for the target_found retask ticket.
 RETASK_CPU_DECISION_MS = 30_000
 # SITL-only: a deferred retask ticket stays open from its opening tick to the retask boundary (up to ~46 s of flight).

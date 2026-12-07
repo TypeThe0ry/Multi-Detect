@@ -561,9 +561,11 @@ class X1ContingencyExecutor:
                  capabilities: frozenset[str] = frozenset(),
                  sitl_transport: bool = False, session_wire_version: int = 1,
                  fl17_cpu_decision: bool = False, retask_cpu_decision: bool = False,
-                 retask_deferred: bool = False):
+                 retask_deferred: bool = False, orin_emu_decision: bool = False):
         from .x1_sitl_policy import MC_RETURN_57_PROFILES, RETASK_EVENT_PROFILE_ID, matches_package
 
+        if orin_emu_decision and (fl17_cpu_decision or retask_cpu_decision):
+            raise ValueError("the orin-emu event deadline is SITL-only and excludes the CPU decision budgets")
         self.visible_wire_enabled = (
             sitl_transport is True and type(session_wire_version) is int and session_wire_version == 2
             and matches_package(getattr(envelope, '_mission_first_policy', None), package)
@@ -577,6 +579,7 @@ class X1ContingencyExecutor:
         if retask_deferred and not retask_cpu_decision:
             raise ValueError("deferred retask tickets require the retask CPU decision budget")
         self.retask_deferred = retask_deferred
+        self.orin_emu_decision = orin_emu_decision
         self.fl17_cpu_decision = fl17_cpu_decision
         self.retask_cpu_decision = retask_cpu_decision
         self.mission = mission
@@ -638,6 +641,11 @@ class X1ContingencyExecutor:
             from .x1_sitl_policy import FL17_CPU_DECISION_MS
 
             deadline = event["t_ms"] + FL17_CPU_DECISION_MS
+        elif self.orin_emu_decision and ticket_kind == "event":
+            from .x1_sitl_policy import ORIN_EMU_DECISION_MS
+
+            # Every action is judged against the same relaxed deadline, not only return (SITL-only, orin-emu).
+            deadline = standard_deadline = event["t_ms"] + ORIN_EMU_DECISION_MS
         elif (self.retask_cpu_decision and ticket_kind == "event" and event["type"] == "target_found"):
             from .x1_sitl_policy import RETASK_CPU_DECISION_MS, RETASK_DEFERRED_DECISION_MS
 

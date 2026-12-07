@@ -1489,6 +1489,31 @@ def _native_outcome(mavlink, markers, positions, superseded, record):
 GOAL_HOME_RADIUS_FALLBACK_M = 16.0
 
 
+def orin_deadline_report(audit_path, standard_ms=3000):
+    """orin-emu with the relaxed event deadline: how many model turns would also have fit the default 3 s.
+
+    Uses the audited model-call latency of every ``turn_result`` row.  A turn that failed or was cut by the
+    HTTP timeout counts as not within the standard deadline.
+    """
+    turns = []
+    try:
+        with Path(audit_path).open(encoding="utf-8") as handle:
+            for line in handle:
+                row = json.loads(line)
+                if row.get("kind") == "turn_result":
+                    ok = row.get("backend_error") is None and row.get("pacing_complete") is not False
+                    turns.append((row.get("latency_ms"), ok))
+    except (OSError, ValueError):
+        return None
+    within = sum(1 for latency, ok in turns if ok and type(latency) in (int, float) and latency <= standard_ms)
+    from multidetect.autonomy.x1_sitl_policy import ORIN_EMU_DECISION_MS
+
+    return {"orin_deadline_relaxed": True, "relaxed_event_deadline_ms": ORIN_EMU_DECISION_MS,
+            "standard_deadline_ms": standard_ms, "turns": len(turns), "within_standard_deadline": within,
+            "within_standard_ratio": (within / len(turns)) if turns else None,
+            "max_latency_ms": max((latency for latency, _ in turns if type(latency) in (int, float)), default=None)}
+
+
 def goal_acceptance_row(mavlink, positions, record):
     """--goal-mode verdict written after goal_summary: goal_complete after a confirmed landing, home proximity, who returned.
 
@@ -1572,7 +1597,10 @@ def run(args, *, post, launch=fly):
     result = args.output / "result.json"
     orin_emu = getattr(args, "orin_emu", None)
     if orin_emu is not None:
-        record.update(decision_device="orin-emu", **orin_emu.provenance())
+        from multidetect.autonomy.x1_sitl_policy import ORIN_EMU_DECISION_MS
+
+        record.update(decision_device="orin-emu", **orin_emu.provenance(),
+                      orin_deadline_relaxed=True, orin_event_deadline_ms=ORIN_EMU_DECISION_MS)
     if getattr(args, "orin_emu_basis", None) is not None:
         record.update(decision_device="orin-emu", orin_emu_basis=args.orin_emu_basis)
     try:
@@ -1908,6 +1936,8 @@ def run(args, *, post, launch=fly):
             if goal_summary is not None:
                 goal_summary["orin_emu_basis"] = args.orin_emu_basis
         record["flight"]["status"] = "pass" if passed else "fail"
+        if getattr(args, "orin_emu", None) is not None and getattr(args, "decision_audit", None) is not None:
+            record["orin_decision_deadline"] = orin_deadline_report(args.decision_audit)
         acceptance = record["flight"].get("goal_acceptance")
         if acceptance is not None:
             with (args.output / "goal_acceptance.jsonl").open("a", encoding="utf-8") as handle:

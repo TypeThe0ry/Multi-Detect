@@ -124,6 +124,10 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
 
         decision_device = DEVICE
         orin_provenance = orin_emu.provenance()
+        from multidetect.autonomy.x1_sitl_policy import ORIN_EMU_DECISION_MS as _orin_deadline_ms
+
+        # The event deadline is relaxed for orin-emu only; every audit row says so.
+        orin_provenance.update(orin_deadline_relaxed=True, orin_event_deadline_ms=_orin_deadline_ms)
         if retask_deferred_gpu:
             from .x1_scenario import deferred_open_timing
 
@@ -176,14 +180,15 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
         req = Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
                       {"Content-Type": "application/json"})
         timeout_s = 2.5
-        if fl17_cpu_decision or retask_budget:
+        if fl17_cpu_decision or retask_budget or orin_emu is not None:
             # Leave time to parse and return the decision before the absolute ticket deadline.
-            remaining_s = (request["deadline_ms"] - time.monotonic_ns() // 1_000_000) / 1000
+            remaining_s = ((request["deadline_ms"] - time.monotonic_ns() // 1_000_000) / 1000
+                           if orin_emu is None or "deadline_ms" in request else float("inf"))
             from multidetect.autonomy.x1_sitl_policy import (
-                FL17_CPU_DECISION_MS, RETASK_CPU_DECISION_MS, RETASK_DEFERRED_DECISION_MS)
+                FL17_CPU_DECISION_MS, ORIN_EMU_DECISION_MS, RETASK_CPU_DECISION_MS, RETASK_DEFERRED_DECISION_MS)
 
             budget_ms = ((RETASK_DEFERRED_DECISION_MS if deferred else RETASK_CPU_DECISION_MS)
-                         if retask_budget else FL17_CPU_DECISION_MS)
+                         if retask_budget else FL17_CPU_DECISION_MS if fl17_cpu_decision else ORIN_EMU_DECISION_MS)
             timeout_s = min(budget_ms / 1000, remaining_s) - 0.25
             if timeout_s <= 0:
                 raise TimeoutError("no HTTP budget remains on the ticket")
@@ -221,7 +226,7 @@ def llama_decisions(port, sentence, *, audit=None, wire_version=1, fl17_cpu_deci
             if audit is not None:
                 _emit_audit(audit, kind="turn_result", **identity,
                             latency_ms=latency_ms,
-                            **({"http_timeout_s": timeout_s} if fl17_cpu_decision or retask_budget else {}),
+                            **({"http_timeout_s": timeout_s} if fl17_cpu_decision or retask_budget or orin_emu is not None else {}),
                             **({"decision_device": decision_device} if decision_device is not None else {}),
                             model_output=wire if backend_error is None else None, backend_error=backend_error,
                             **pacing, **_compact_turn_audit(wire, request))
@@ -394,6 +399,7 @@ class DecisionTick:
             session_wire_version=getattr(backend, 'x1_wire_version', 1) if visible_wire is True else 1,
             fl17_cpu_decision=fl17_cpu_decision, retask_cpu_decision=retask_budget,
             retask_deferred=deferred,
+            orin_emu_decision=decision_device == "orin-emu",
         )
         if self.executor.visible_wire_enabled and self.native is not None:
             self.native.audit_wire_v2 = True
