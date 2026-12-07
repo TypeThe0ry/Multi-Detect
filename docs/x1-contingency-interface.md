@@ -58,6 +58,8 @@ Gazebo Harmonic 的 X1 风情景可通过 `run_x1_autonomy_demo.py --wind-airspe
 
 给推理器的固定上下文还应带原始任务句子、当前计划摘要和已授权引用。`remaining_plan_sha256` 绑定宿主所提供的摘要来源。将事实快照作为单独的紧凑 JSON，编译器已有的消息模板继续承载原始任务和静态上下文。`actions` 是可序列化的动作词表，当前阶段和证据决定每个动作能否准入。保留约束、候选和数据缺口供模型判断。以实测分词器记录输入/输出 token 和首动作延迟。3 秒事件截止与 500 毫秒执行帧新鲜度是 v1 软件上限，具体场景可有更早的物理截止。
 
+**SITL 专属放宽（orin-emu）**：仅在 `--decision-device orin-emu`（按估计的 Orin Nano 速率给模型回合限速）下，事件票据的截止为 `x1_sitl_policy.ORIN_EMU_DECISION_MS`（12 s），模型调用的 HTTP 超时随票据推导；默认的 3 秒事件截止、2.5 s HTTP 超时与 500 毫秒帧新鲜度不变，也不与 FL17/retask 的 CPU 决策预算同时使用。放宽期间飞机沿已准入的航线继续飞（没有“等待中悬停”的准入动作），按 16 m/s 约每秒 16 m。使用此放宽的结果必须标注“orin 期限放宽”，并同时报告 3 s 内本该完成的回合比例（`orin_decision_deadline`）。这是评估用的 SITL 配置，不是对 v1 软件上限的修改。
+
 ## 输出
 
 只接受一个 UTF-8 JSON 对象，最多 6144 字节。回显 `request_id`、`event_id`、`mission_id` 和当前 `revision`。以下消息在对应请求还有效时，提议继续当前计划。
