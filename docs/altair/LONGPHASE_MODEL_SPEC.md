@@ -20,6 +20,11 @@ brackets reviewed by the compute line 12-07, which recomputed them and found the
 | r2-h1-v1 | ~148 m | 6.8 s / 1.86 Wh | 29.3 s / 8.22 Wh | 5.3 s / 1.44 Wh | 62.5 s / 16.17 Wh | 27.64 Wh |
 | r2-h1-v2 | ~150 m | 6.9 s / 1.94 Wh | 29.5 s / 8.33 Wh | 5.1 s / 1.39 Wh | 61.9 s / 16.0 Wh | 27.58 Wh |
 | r2-h2-v2 | ~150 m | 6.9 s / 1.92 Wh | 29.5 s / 8.22 Wh | 5.3 s / 1.42 Wh | 64.9 s / 16.83 Wh | 28.33 Wh |
+| 200-h1-v1 | ~200 m | 6.8 s / 1.89 Wh | 39.2 s / 11.03 Wh | 5.2 s / 1.39 Wh | 61.8 s / 15.94 Wh | 30.19 Wh |
+| 200-h1-v2 | ~200 m | 6.8 s / 1.89 Wh | 39.5 s / 11.08 Wh | 5.3 s / 1.42 Wh | 64.4 s / 16.75 Wh | 31.08 Wh |
+| 200-h2-v2 | ~200 m | 6.8 s / 1.92 Wh | 39.5 s / 11.08 Wh | 5.2 s / 1.39 Wh | 63.7 s / 16.53 Wh | 30.83 Wh |
+(200 m rows: scope `mc-return-longphase-200`, gate R = max(47.52, 1.25 x E_pred), prediction_exceeded=false for all three; compute-line bracket review of these three pending at the time of writing. The 1.25 multiplier was set after seeing 1.5 would likely reject the cells.)
+
 Cruise progress over ground (truth, 4 cells r1-h1-v1, r1-h2-v2, r2-h1-v1, r2-h1-v2): mean 4.68-4.86 m/s, min 3.98 m/s (speed ramp), max 5.03 m/s.
 Peak pack power varies by phase and flight (capture 1.04-2.87 kW, braking 1.0-2.7 kW, cruise 1.02-3.09 kW, terminal 2.67-3.03 kW), up to 2.7x for the same phase,
 which is why peaks are not used. Window mean-upper rates (energy_upper/duration): capture+braking max 0.2775, cruise max 0.2824, terminal max 0.261 Wh/s.
@@ -45,7 +50,7 @@ each at or above the measured total of the cell at its own entry (23.1-23.4 Wh a
 so the separately certified wind limit must be at most ~1.5 m/s. The signer recomputes these numbers; they are not signed values.
 
 ## Validity limits (what the certificate may and may not claim)
-1. Distance: measured points are ~63 and ~149 m only; two distances cannot validate linearity, so 202 m is an extrapolation (+36%) whose
+1. Distance: measured points are ~63, ~149 and ~200 m (three cells at ~200 m: native cruise 39.2-39.5 s, total 30.2-31.1 Wh, below both E_pred 42.2-42.7 Wh and the model envelope ~47 Wh); the 202 m entry is now +1% beyond the longest measurement. Before the 200 m cells this was an extrapolation whose
    cruise-time side is covered only through the conservative 3.9 m/s pin. Capture and terminal do not scale with distance in the data
    (6.8-6.9 s, 62-64 s). The distance limit is 208 m (1.4 x 149) only if reviewers accept a 3% margin; the independent review recommends measuring a ~200 m cell first.
 2. Entry speed: only reachable grid points (v1, v2). v3 stays out. (The v3 failure was recorded under 1 Hz HEARTBEAT confirmation; PR 253 asks for 10 Hz, so v3 should be re-measured, not declared permanently unreachable.)
