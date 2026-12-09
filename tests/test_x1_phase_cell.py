@@ -2413,3 +2413,14 @@ def test_v3_direct_rtl_write_and_confirm(monkeypatch, mutation, rejection, scena
     loiter = dict(message_type='phase_cell_stage_mode_send', requested=[4, 3])
     with pytest.raises(ValueError, match='phase_cell_direct_rtl_handover_unproven'):
         _direct_handover_ns(rows + [loiter], command, handoff, *times)
+
+
+def test_prearm_anchor_wait_covers_observed_truth_start_latency():
+    # G12: first truth arrived 61.6-101.0 s after episode creation while prepare() may start 33 s after creation.
+    from scripts import x1_phase_cell_scenario as scenario
+    assert scenario.PREARM_ANCHOR_WAIT_S >= 101.0 - 33.0
+    assert scenario.PREARM_ANCHOR_WAIT_S > scenario.CONFIRM_TIMEOUT_S
+    source = Path(scenario.__file__).read_text()
+    assert source.count('max(CONFIRM_TIMEOUT_S, PREARM_ANCHOR_WAIT_S)') == 1
+    # The post-command confirmation windows keep their own bound.
+    assert source.count('time.monotonic() + CONFIRM_TIMEOUT_S') >= 2

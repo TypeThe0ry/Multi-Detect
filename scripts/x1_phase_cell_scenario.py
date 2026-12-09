@@ -21,6 +21,11 @@ from scripts.x1_phase_cell_scope import (
     battery_sufficiency_required_wh, finite,
 )
 PREARM_STATIONARY_MPS = 0.01  # Existing touchdown certificate stationary-spawn predicate.
+# Pre-command only: the prearm anchor needs the first truth sample, which in 50 archived passing runs first arrived
+# 61.6-101.0 s after episode creation (median 67 s), while prepare() can be entered 33-41 s after creation. The old
+# 10 s wait therefore expired before any truth could exist in 5 aborted runs (docs: G12 truth-arrival analysis).
+# 90 s covers the observed worst case (101 - 33 = 68 s) with a 32% margin. No predicate or later gate changes.
+PREARM_ANCHOR_WAIT_S = 90.0
 
 OFFBOARD = (6, 0)
 STREAM_PERIOD_S = 0.05  # Existing SetpointStreamer default cadence.
@@ -441,7 +446,7 @@ class PhaseCellScenario(CollectorScenario):
                 self.abort('nominal_battery_parameters_unverified')
         else:
             self.transport.visible_battery_change = lambda: self.provider.battery_change(self.transport._get_param)
-        deadline = time.monotonic() + CONFIRM_TIMEOUT_S
+        deadline = time.monotonic() + max(CONFIRM_TIMEOUT_S, PREARM_ANCHOR_WAIT_S)
         anchor = None
         while time.monotonic() < deadline:
             with self.provider.lock:
