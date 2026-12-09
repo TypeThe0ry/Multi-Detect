@@ -175,7 +175,8 @@ def test_full_pack_quote_provenance_and_radius_monotonicity(inputs):
 
 
 def test_plan_boot_origin_quote_carries_prearm_margin():
-    assert plans.quoted_boot_origin([72_624, 70_000]) == 102.624
+    assert plans.PREARM_ORIGIN_MARGIN_S == plans.PREARM_ANCHOR_TIMEOUT_S == 90.0
+    assert plans.quoted_boot_origin([72_624, 70_000]) == 162.624
     with pytest.raises(ValueError, match='origin boot samples are required'):
         plans.quoted_boot_origin([])
 

@@ -26,7 +26,7 @@ from scripts.realworld import long_range_flight as long_range, x1_site_evidence
 from scripts.x1_long57_transit_audit import PEER, read_attempt
 from scripts.x1_phase_cell_collect import check_static_geometry
 from scripts.x1_phase_cell_scenario import (
-    ACK_TIMEOUT_S, AUTO_LOITER, CONFIRM_TIMEOUT_S, OFFBOARD, PRESTREAM_S, STREAM_PERIOD_S,
+    ACK_TIMEOUT_S, AUTO_LOITER, CONFIRM_TIMEOUT_S, OFFBOARD, PREARM_ANCHOR_TIMEOUT_S, PRESTREAM_S, STREAM_PERIOD_S,
     StageFrame, reserve_rejection, rtl_runup_screen, stage_rejection,
 )
 
@@ -40,7 +40,10 @@ TRACKING = 'evidence.json tracking witnesses (same-peer, same-boot controller se
 # Full-pack moving-cell radial acceptance covers 1 Hz HEARTBEAT AUTO.LOITER confirm latency plus margin
 # (archived moving flights: median 1.013-1.044 s, pooled 1.025 s; PX4 rejected 10 Hz SET_MESSAGE_INTERVAL).
 MOVING_RADIUS_TOLERANCE_LATENCY_S = Fraction('1.2')
-PREARM_ORIGIN_MARGIN_S = 30
+# Cover any additional delay permitted by the collector's pre-arm readiness wait.
+# Existing origin samples already include provider.prepare(); this margin covers the
+# subsequent wait, whose full bound can affect a successful late-anchor plan.
+PREARM_ORIGIN_MARGIN_S = PREARM_ANCHOR_TIMEOUT_S
 
 
 def quoted_boot_origin(origin_boot_ms_values):
@@ -833,8 +836,8 @@ def generate(args):
     if full_pack:
         phase.update(rtl_witness=rtl_witness(old, handoff, direction, scope['parameters']),
                      rtl_vertical_padding_m=transit_leg['padding_alt_m'], pad_radius_m=scope['pad']['radius_m'])
-    # The pre-arm readiness wait can shift the runtime origin beyond the
-    # archived maximum. Carry a 30 s bound into every newly generated plan.
+    # The pre-arm wait follows provider preparation and can shift the runtime
+    # origin by up to its full timeout. Carry that same bound into each plan.
     boot_origin = quoted_boot_origin(row['timing']['origin_boot_ms'] for row in stats)
     fault_seen = max(row['timing']['observed_ms'] for row in stats) / 1000
     evidence = dict(schema='x1.phase-cell-plan-evidence.v1', basis=scope['basis'], scope=scope['scope'],

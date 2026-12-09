@@ -98,3 +98,21 @@ def test_prearm_anchor_wait_aborts_early_when_truth_poller_is_terminal(monkeypat
         instance.prepare()
 
     assert elapsed[0] == 0.0
+
+
+def test_prearm_anchor_wait_rejects_terminal_poller_even_with_cached_stationary_truth(monkeypatch):
+    elapsed = [0.0]
+    truth = [SimpleNamespace(row=dict(vx=0.0, vy=0.0, vz=0.0, timestamp=123))]
+    electrical = SimpleNamespace(_prearm=True, _invalid=False, _boot="boot")
+
+    def sleep(_):
+        elapsed[0] += 5.0
+
+    _clock(monkeypatch, elapsed, sleep)
+    instance, emitted = _instance(truth, electrical, truth_exited_us=123456)
+
+    with pytest.raises(scenario_module.PhaseAbort, match="stationary_prearm_truth_or_esc_anchor_missing"):
+        instance.prepare()
+
+    assert elapsed[0] == 0.0
+    assert emitted == []
