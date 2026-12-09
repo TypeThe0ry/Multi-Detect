@@ -21,6 +21,13 @@ from scripts.x1_phase_cell_scope import (
     battery_sufficiency_required_wh, finite,
 )
 PREARM_STATIONARY_MPS = 0.01  # Existing touchdown certificate stationary-spawn predicate.
+# In the 50 passing archives, prepare() began 61.4-100.6 s after episode creation,
+# with truth already flowing; in five aborts it began at 32.7-41.2 s with empty
+# truth windows. A 90 s bound starts after provider.prepare() and conservatively
+# waits for a pre-command anchor without changing any anchor predicate or abort
+# reason. No early-prepare run has succeeded, so readiness time is untested and
+# this bound is not a guarantee of eventual truth availability.
+PREARM_ANCHOR_TIMEOUT_S = 90.0
 
 OFFBOARD = (6, 0)
 STREAM_PERIOD_S = 0.05  # Existing SetpointStreamer default cadence.
@@ -441,7 +448,7 @@ class PhaseCellScenario(CollectorScenario):
                 self.abort('nominal_battery_parameters_unverified')
         else:
             self.transport.visible_battery_change = lambda: self.provider.battery_change(self.transport._get_param)
-        deadline = time.monotonic() + CONFIRM_TIMEOUT_S
+        deadline = time.monotonic() + PREARM_ANCHOR_TIMEOUT_S
         anchor = None
         while time.monotonic() < deadline:
             with self.provider.lock:
@@ -454,6 +461,15 @@ class PhaseCellScenario(CollectorScenario):
                     anchor['truth_stationary'] = (
                         hypot(*(samples[-1].row[k] for k in ('vx', 'vy', 'vz'))) <= PREARM_STATIONARY_MPS
                     )
+                truth_exited_us = getattr(self.provider, '_truth_exited_us', None)
+                truth_terminal = truth_exited_us is not None
+                if truth_terminal:
+                    anchor['truth_terminal'] = True
+                    anchor['truth_thread'] = self.provider._truth_thread_state()
+                if anchor.get('truth_terminal'):
+                    # A dead poller cannot establish a live pre-arm truth anchor, even if
+                    # its cache still contains an otherwise stationary sample.
+                    self.abort('stationary_prearm_truth_or_esc_anchor_missing', prearm_predicates=anchor)
                 if anchor['truth_stationary'] is True:
                     battery = {}
                     if self.full_pack:

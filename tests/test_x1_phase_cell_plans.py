@@ -174,6 +174,13 @@ def test_full_pack_quote_provenance_and_radius_monotonicity(inputs):
             assert a[0] < b[0] and a[1] <= b[1] and a[2] <= b[2]
 
 
+def test_plan_boot_origin_quote_carries_prearm_margin():
+    assert plans.PREARM_ORIGIN_MARGIN_S == plans.PREARM_ANCHOR_TIMEOUT_S == 90.0
+    assert plans.quoted_boot_origin([72_624, 70_000]) == 162.624
+    with pytest.raises(ValueError, match='origin boot samples are required'):
+        plans.quoted_boot_origin([])
+
+
 def test_full_scope_and_counter_pin_battery_sufficiency():
     scope = pins.checked_scope(scenario_id=pins.FULL_SCENARIO)
     legacy = pins.checked_scope()
