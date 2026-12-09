@@ -21,10 +21,12 @@ from scripts.x1_phase_cell_scope import (
     battery_sufficiency_required_wh, finite,
 )
 PREARM_STATIONARY_MPS = 0.01  # Existing touchdown certificate stationary-spawn predicate.
-# Startup census: first collected positive-HRT position arrived by 45.413 s
-# from server-log origin. This 60 s pre-command bound adds 14.587 s while
-# retaining every existing truth/ESC/battery predicate and abort reason.
-PREARM_ANCHOR_TIMEOUT_S = 60.0
+# Startup census bounds prepare() entry at 61.4-100.6 s after episode creation
+# in successful runs. This 90 s pre-command bound covers the observed early-start
+# gap while retaining every existing truth/ESC/battery predicate and abort reason.
+# No early-prepare run has yet succeeded, so the underlying truth-readiness
+# interval remains an observed bound rather than a proven fixed startup time.
+PREARM_ANCHOR_TIMEOUT_S = 90.0
 
 OFFBOARD = (6, 0)
 STREAM_PERIOD_S = 0.05  # Existing SetpointStreamer default cadence.
@@ -458,6 +460,11 @@ class PhaseCellScenario(CollectorScenario):
                     anchor['truth_stationary'] = (
                         hypot(*(samples[-1].row[k] for k in ('vx', 'vy', 'vz'))) <= PREARM_STATIONARY_MPS
                     )
+                truth_exited_us = getattr(self.provider, '_truth_exited_us', None)
+                truth_terminal = truth_exited_us is not None
+                if truth_terminal:
+                    anchor['truth_terminal'] = True
+                    anchor['truth_thread'] = self.provider._truth_thread_state()
                 if anchor['truth_stationary'] is True:
                     battery = {}
                     if self.full_pack:
@@ -484,6 +491,8 @@ class PhaseCellScenario(CollectorScenario):
                                   identity_boot_sha256=sha256(self.provider.identity.boot.encode()).hexdigest(),
                                   truth_hrt_us=samples[-1].row['timestamp'], **battery)
                         return
+                if anchor.get('truth_terminal') and anchor.get('truth_stationary') is not True:
+                    self.abort('stationary_prearm_truth_or_esc_anchor_missing', prearm_predicates=anchor)
             time.sleep(STREAM_PERIOD_S)
         self.abort('stationary_prearm_truth_or_esc_anchor_missing', prearm_predicates=anchor)
 

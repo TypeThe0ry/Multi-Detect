@@ -40,6 +40,15 @@ TRACKING = 'evidence.json tracking witnesses (same-peer, same-boot controller se
 # Full-pack moving-cell radial acceptance covers 1 Hz HEARTBEAT AUTO.LOITER confirm latency plus margin
 # (archived moving flights: median 1.013-1.044 s, pooled 1.025 s; PX4 rejected 10 Hz SET_MESSAGE_INTERVAL).
 MOVING_RADIUS_TOLERANCE_LATENCY_S = Fraction('1.2')
+PREARM_ORIGIN_MARGIN_S = 30
+
+
+def quoted_boot_origin(origin_boot_ms_values):
+    """Bound the plan's origin quote for pre-arm readiness delay."""
+    values = tuple(origin_boot_ms_values)
+    if not values:
+        raise ValueError('origin boot samples are required')
+    return max(values) / 1000 + PREARM_ORIGIN_MARGIN_S
 
 
 def receipt(path, expected=None):
@@ -824,7 +833,9 @@ def generate(args):
     if full_pack:
         phase.update(rtl_witness=rtl_witness(old, handoff, direction, scope['parameters']),
                      rtl_vertical_padding_m=transit_leg['padding_alt_m'], pad_radius_m=scope['pad']['radius_m'])
-    boot_origin = max(row['timing']['origin_boot_ms'] for row in stats) / 1000
+    # The pre-arm readiness wait can shift the runtime origin beyond the
+    # archived maximum. Carry a 30 s bound into every newly generated plan.
+    boot_origin = quoted_boot_origin(row['timing']['origin_boot_ms'] for row in stats)
     fault_seen = max(row['timing']['observed_ms'] for row in stats) / 1000
     evidence = dict(schema='x1.phase-cell-plan-evidence.v1', basis=scope['basis'], scope=scope['scope'],
         scope_sha256=scope['scope_sha256'], sources=sources, provenance=PROVENANCE,
@@ -835,7 +846,8 @@ def generate(args):
         geometry=dict(home_ne_amsl_m=physical['home_ne_amsl_m'], home_wgs84=site.source['mission_compile_runtime']['home_position'],
                       pad=scope['pad'], certified_contact=contact['conversion_constants'],
                       yard_ne_m=yard, route_unit_ne=direction, geofence=site.source['mission_compile_runtime']['safety_policy']),
-        model=dict(**phase, boot_origin_quote_s=boot_origin, fault_seen_quote_s=fault_seen,
+        model=dict(**phase, boot_origin_quote_s=boot_origin, prearm_origin_margin_s=PREARM_ORIGIN_MARGIN_S,
+                   fault_seen_quote_s=fault_seen,
                    stage_clock=dict(prestream_s=PRESTREAM_S, stream_period_s=STREAM_PERIOD_S,
                                     ack_timeout_s=ACK_TIMEOUT_S, confirm_timeout_s=CONFIRM_TIMEOUT_S),
                    legacy_entry_speed_mps=stress.ENTRY_SPEED_MPS, land_entry_speed_mps=stress.LAND_ENTRY_SPEED_MPS,
