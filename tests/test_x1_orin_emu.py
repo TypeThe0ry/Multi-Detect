@@ -4,7 +4,8 @@ import io
 import json
 from pathlib import Path
 import subprocess
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from urllib.request import Request
 
 import pytest
@@ -283,6 +284,37 @@ def test_backend_records_orin_device_and_timing_without_affecting_control(monkey
         decision.llama_decisions(1, "survey", orin_emu=profile, retask_cpu_decision=True)
 
 
+def test_rq2t_changes_only_model_messages_and_expands_against_original_ticket(monkeypatch, profile):
+    observed, audit = [], []
+    request = {"request_id": "original", "event_id": 2, "actions": ["return"],
+               "state": {"mission_id": "mission", "revision": 7}}
+
+    def compact_user(user):
+        assert user == {"task": "survey", "request": request}
+        return '{"request":{"actions":["return"]}}'
+
+    def complete(http, **_):
+        observed.append(json.loads(http.data))
+        return '{"a":"return"}'
+
+    monkeypatch.setattr(orin, "paced_completion", complete)
+    common = dict(audit=audit.append, orin_emu=profile, compact_output=True, constrained_json=True)
+    post = decision.llama_decisions(1, "survey", **common)
+    compact_post = decision.llama_decisions(1, "survey", **common, rq2t_prompt=("static", compact_user))
+    assert post(request) == compact_post(request) == '{"a":"return"}'
+    assert observed[1]["messages"] == [
+        {"role": "system", "content": "static"},
+        {"role": "user", "content": '{"request":{"actions":["return"]}}'},
+    ]
+    assert {k: v for k, v in observed[0].items() if k != "messages"} == {
+        k: v for k, v in observed[1].items() if k != "messages"}
+    assert audit[2]["request"] == request and audit[2]["request_format"] == "rq2t"
+    assert audit[1]["expanded_decision"] == audit[3]["expanded_decision"] == {
+        "schema": "x1.contingency.decision.v1", "request_id": "original", "event_id": 2,
+        "mission_id": "mission", "revision": 7, "action": "return", "params": {},
+    }
+
+
 def test_deferred_orin_failure_audits_charge_and_open_timing_on_both_turn_rows(monkeypatch, profile):
     rows = []
     full = orin.Profile.load(profile.path, prefill_charge="full")
@@ -306,6 +338,23 @@ def test_deferred_orin_failure_audits_charge_and_open_timing_on_both_turn_rows(m
 
 GOAL_ORIN = ["--goal-mode", "--decision-device", "orin-emu", "--cuda-device", "0"]
 GOAL_SCENARIOS = [("target_lost", "occlusion"), ("wind_step", "weather"), ("no_fly", "nofly")]
+
+
+def test_goal_orin_cli_scopes_rq2t_and_passes_shared_package_to_worker(tmp_path):
+    package = tmp_path / "rq1"
+    package.mkdir()
+    for name in suite.RQ2T_FILES:
+        (package / name).touch()
+    cli = ["--list-cases", "--case", "target_lost", *GOAL_ORIN, "--decision-rq2t-prep", str(tmp_path)]
+    with pytest.raises(SystemExit) as exc:
+        suite.parse_args(cli)
+    assert exc.value.code == 2
+    args, _ = suite.parse_args([*cli, "--decision-compact-output"])
+    args.output = tmp_path / "flight"
+    assert suite.process_environment(args)["PYTHONPATH"].split(suite.os.pathsep)[-1] == str(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        suite.parse_args([*cli, "--decision-compact-output", "--plan-only"])
+    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize("fault,scenario", GOAL_SCENARIOS)
@@ -348,7 +397,7 @@ def test_empty_allowlist_retires_relaxed_admission(monkeypatch):
 
 
 @pytest.mark.parametrize("fault,scenario", GOAL_SCENARIOS)
-@pytest.mark.parametrize("cap_status", ["pass", "over", "missing", "wrong_scope", "wrong_charge"])
+@pytest.mark.parametrize("cap_status", ["pass", "over", "missing", "wrong_scope", "wrong_charge", "rq2t"])
 def test_goal_orin_worker_uses_goal_flags_and_fails_closed(profile, tmp_path, monkeypatch, fault, scenario, cap_status):
     from scripts import run_x1_autonomy_demo as demo
     from scripts.realworld import x1_site_evidence
@@ -361,6 +410,18 @@ def test_goal_orin_worker_uses_goal_flags_and_fails_closed(profile, tmp_path, mo
     inventory = tmp_path / "inventory.json"
     inventory.write_text('{}')
     args.site_inventory = inventory
+    codec = None
+    if cap_status == "rq2t":
+        args.decision_rq2t_prep = tmp_path
+        args.decision_compact_output = True
+        package = tmp_path / "rq1"
+        package.mkdir()
+        for name in suite.RQ2T_FILES:
+            (package / name).touch()
+        codec = ModuleType("rq1")
+        codec.compact_req_v2t = SimpleNamespace(__file__=package / "compact_req_v2t.py",
+                                               RQ2T_SYSTEM="static", compact_user=json.dumps)
+        monkeypatch.setitem(sys.modules, "rq1", codec)
     spec = {"case": asdict(cases[0]), "slot": 6, "attempt_dir": str(attempt), "args": {
         key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}}
     spec = json.loads(json.dumps(spec))  # worker.json serializes tuple fields as lists
@@ -373,8 +434,12 @@ def test_goal_orin_worker_uses_goal_flags_and_fails_closed(profile, tmp_path, mo
     suite.write_json(suiteroot / "orin-emu.json", receipt)
     calls = []
 
-    def fake_demo(argv, *, shared_post, orin_emu, orin_emu_goal_case):
+    def fake_demo(argv, *, shared_post, orin_emu, orin_emu_goal_case, rq2t_prompt=None):
         assert orin_emu == profile and orin_emu_goal_case == fault
+        if codec is not None:
+            assert rq2t_prompt == ("static", json.dumps) and "--decision-compact-output" in argv
+        else:
+            assert rq2t_prompt is None
         assert argv[argv.index("--goal-scenario") + 1] == scenario
         assert argv[argv.index("--inject-fault") + 1] == fault
         assert "--goal-mode" in argv and "--assumed-sim-bounds" not in argv
@@ -389,14 +454,14 @@ def test_goal_orin_worker_uses_goal_flags_and_fails_closed(profile, tmp_path, mo
 
     monkeypatch.setattr(demo, "main", fake_demo)
     monkeypatch.setattr(x1_site_evidence, "write_bounds", lambda *_: None)
-    memory = {"pid": 42, "passed": cap_status == "pass", "error": cap_status}
+    memory = {"pid": 42, "passed": cap_status in ("pass", "rq2t"), "error": cap_status}
     monkeypatch.setattr(orin, "verify_gpu_memory", lambda pid: memory if pid == 42 else pytest.fail("wrong PID"))
     if cap_status in ("wrong_scope", "wrong_charge"):
         with pytest.raises(ValueError, match="admitted server and profile"):
             suite.run_worker(spec)
         assert not calls
         return
-    if cap_status == "pass":
+    if memory["passed"]:
         assert suite.run_worker(spec) == 0
         assert len(calls) == 2 and "--decision-audit" in calls[-1]
     else:
@@ -404,10 +469,15 @@ def test_goal_orin_worker_uses_goal_flags_and_fails_closed(profile, tmp_path, mo
             suite.run_worker(spec)
         assert len(calls) == 1 and "--plan-only" in calls[0]
     after_planner = suite.read_json(attempt / "orin-emu-after-planner.json")
-    assert after_planner["passed"] is (cap_status == "pass")
+    assert after_planner["passed"] is memory["passed"]
     assert after_planner["orin_emu_basis"] == orin.UNBOUND_GOAL_BASIS
     assert after_planner["prefill_charge"] == "computed"
     assert after_planner["prefix_cache_assumption"] == orin.PREFIX_CACHE_ASSUMPTION
+    if codec is not None:
+        encoder = suite.read_json(attempt / "rq2t-encoder.json")
+        assert encoder["path"] == str(package)
+        assert encoder["system_sha256"] == hashlib.sha256(b"static").hexdigest()
+        assert encoder["source_sha256"] == {name: hashlib.sha256(b"").hexdigest() for name in suite.RQ2T_FILES}
 
 
 def test_goal_orin_bound_worker_cannot_use_unbound_receipt(tmp_path):

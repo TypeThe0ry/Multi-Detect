@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -35,6 +36,7 @@ INSTALL = Path("/data/projects/Multi-Detect-env/Multi-Detect")
 LLAMA = INSTALL / "artifacts/cache/llama-cpp/b11552/llama-server"
 ORIN_LLAMA = Path("/data/scratch/llama-b11998/build-cuda/bin/llama-server")
 ORIN_PROFILE = ROOT / "configs/simulation/orin-emu-throughput-v1.json"
+RQ2T_FILES = ("__init__.py", "compact_req_v2.py", "compact_req_v2t.py")
 ARCHIVE = Path("/data/scratch/x1-scn-run")
 ASSETS = Path("/data/datasets/multidetect-sim-assets/wide-collect/assets") / SITE
 WORLD_ROOT = Path("/data/scratch/cx-wc-sampling/.tmp/x1-iowa-world")
@@ -376,6 +378,21 @@ def run_worker(spec):
         demo_options["orin_emu"] = profile
         if goal_orin:
             demo_options["orin_emu_goal_case"] = case["id"]
+    if args.get("decision_rq2t_prep"):
+        if not goal_orin or args["plan_only"] or not args.get("decision_compact_output"):
+            raise ValueError("RQ2T requires a live Orin goal case and compact decision output")
+        from rq1 import compact_req_v2t
+
+        package = Path(args["decision_rq2t_prep"]) / "rq1"
+        if Path(compact_req_v2t.__file__).resolve().parent != package.resolve():
+            raise ValueError("RQ2T converter was not imported from the selected FL18-prep directory")
+        write_json(output / "rq2t-encoder.json", {
+            "path": str(package),
+            "source_sha256": {name: hashlib.sha256((package / name).read_bytes()).hexdigest()
+                              for name in RQ2T_FILES},
+            "system_sha256": hashlib.sha256(compact_req_v2t.RQ2T_SYSTEM.encode()).hexdigest(),
+        })
+        demo_options["rq2t_prompt"] = (compact_req_v2t.RQ2T_SYSTEM, compact_req_v2t.compact_user)
     wire_v2 = args.get('decision_wire_v2', False)
     mc_profile = assumptions.MC_BATTERY_CASE_PROFILES.get(case['id']) if wire_v2 else None
     mc_battery = mc_profile is not None
@@ -1069,6 +1086,8 @@ def parse_args(argv=None):
                         help="opt in to the bounded evidence-follow-event-v2 ASSUMED_SIM CPU decision budget")
     parser.add_argument("--decision-compact-output", action="store_true", default=argparse.SUPPRESS,
                         help="Use the compact X1 model output profile (SITL).")
+    parser.add_argument("--decision-rq2t-prep", type=lambda path: Path(path).resolve(), metavar="FL18_PREP",
+                        help="use the FL18-prep RQ2T event converter in a live Orin goal SITL case")
     parser.add_argument("--decision-constrained-json", action="store_true",
                         help="SITL decode option: constrain each model turn with a llama.cpp JSON schema (default off)")
     parser.add_argument("--retask-deferred", action="store_true",
@@ -1179,6 +1198,12 @@ def parse_args(argv=None):
     seconds = (args.startup_timeout_s, args.planner_timeout_s, args.case_budget_s, args.retry_interval_s)
     if any(value is not None and (not math.isfinite(value) or value <= 0) for value in seconds):
         parser.error("durations must be positive and finite")
+    if args.decision_rq2t_prep is not None:
+        if (getattr(args, "orin_emu_basis", None) != orin.UNBOUND_GOAL_BASIS or args.plan_only
+                or not getattr(args, "decision_compact_output", False)):
+            parser.error("--decision-rq2t-prep requires a live Orin goal case and compact decision output")
+        if not all((args.decision_rq2t_prep / "rq1" / name).is_file() for name in RQ2T_FILES):
+            parser.error("--decision-rq2t-prep must contain the FL18-prep rq1 converter package")
     if args.list_cases:
         return args, selected
     if args.output is None or not args.output.is_relative_to(ROOT / ".tmp") or args.output == ROOT / ".tmp":
@@ -1217,6 +1242,8 @@ def process_environment(args):
     env = dict(os.environ, PYTHONPATH=f"{ROOT / 'src'}:{ROOT}", PYTHONUTF8="1", TMPDIR=str(args.output / "tmp"),
                MULTIDETECT_RTF_WORLD_ROOT=str(args.output / "world"),
                MULTIDETECT_SIM_FUEL_RESOLVED_ROOT=str(args.models_root), MULTIDETECT_SITL_SLOTS="8")
+    if getattr(args, "decision_rq2t_prep", None) is not None:
+        env["PYTHONPATH"] += os.pathsep + str(args.decision_rq2t_prep)
     env.pop("MULTIDETECT_RTF_MODEL_ROOT", None)
     no_proxy = env.get("no_proxy", env.get("NO_PROXY", ""))
     env["no_proxy"] = ",".join(filter(None, (no_proxy, "127.0.0.1", "localhost")))
