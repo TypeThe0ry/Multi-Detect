@@ -21,6 +21,10 @@ from scripts.x1_phase_cell_scope import (
     battery_sufficiency_required_wh, finite,
 )
 PREARM_STATIONARY_MPS = 0.01  # Existing touchdown certificate stationary-spawn predicate.
+# Startup census: first collected positive-HRT position arrived by 45.413 s
+# from server-log origin. This 60 s pre-command bound adds 14.587 s while
+# retaining every existing truth/ESC/battery predicate and abort reason.
+PREARM_ANCHOR_TIMEOUT_S = 60.0
 
 OFFBOARD = (6, 0)
 STREAM_PERIOD_S = 0.05  # Existing SetpointStreamer default cadence.
@@ -441,7 +445,7 @@ class PhaseCellScenario(CollectorScenario):
                 self.abort('nominal_battery_parameters_unverified')
         else:
             self.transport.visible_battery_change = lambda: self.provider.battery_change(self.transport._get_param)
-        deadline = time.monotonic() + CONFIRM_TIMEOUT_S
+        deadline = time.monotonic() + PREARM_ANCHOR_TIMEOUT_S
         anchor = None
         while time.monotonic() < deadline:
             with self.provider.lock:
