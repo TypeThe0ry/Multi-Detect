@@ -47,7 +47,7 @@ MC_RETURN_57_PROFILES = MC_SHORT_RETURN_PROFILES | {MC_LONG_RETURN_PROFILE}
 MC_SHORT_RETURN_ALTITUDE_AGL_M = 70.0
 MC_SHORT_RETURN_TRANSIT_AMSL_M = 388.23
 # The historical case/profile identifiers remain stable across floor changes.
-_MC_BATTERY_VARIANTS = (("return-40", 76), ("low-10", 10),
+_MC_BATTERY_VARIANTS = (("return-40", 76), ("low-10", 10), ("low-20", 20),
                         ("return-40-near", 76), ("return-40-far", 76))
 MC_BATTERY_CASE_PROFILES = MappingProxyType({
     "mc-battery-drop": MC_BATTERY_PROFILE_ID,

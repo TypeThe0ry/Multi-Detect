@@ -936,7 +936,9 @@ def test_new_scope_live_battery_path_rejects_wrong_floor_and_holds(inputs, scene
     wrong_pct = 40 if pct == 10 else 10
     scope = replace(proof.capture.scope, parameters=replace(provider.parameters, floor_pct=wrong_pct))
     assert not scope.verified()
-    assert request['recovery']['b'] == {10: [9.5, 9.7], 57: [54.1, 54.3], 76: [72.2, 72.4]}[pct]
+    expected_b = (stress_ticket(pct, 0)['recovery']['b'] if pct == 20
+                  else {10: [9.5, 9.7], 57: [54.1, 54.3], 76: [72.2, 72.4]}[pct])
+    assert request['recovery']['b'] == expected_b
     assert request['recovery']['q'] == [19.6, 120]
     assert not request['recovery']['f'] & (4 | 32)
     assert select_v2(request).key is None
@@ -1040,6 +1042,7 @@ def test_stress_low_battery_emergency_requires_full_delay_and_landing_energy():
     ('x1-mission-first-mc-battery-return-40-far-v1', 420192360, [72.2, 72.4], None, None, None),
     ('x1-mission-first-mc-battery-low-10-v1', 420178820, [9.5, 9.7], 52.5, None, None),
     ('x1-mission-first-mc-battery-low-10-v1', 420150000, [9.5, 9.7], 30.4, None, None),
+    ('x1-mission-first-mc-battery-low-20-v1', 420150000, None, 30.4, None, None),
 ], indirect=['inputs'])
 def test_phase_caps_scoped_cpu_replay(scene, inputs, latitude, expected_b, expected_wh, expected, previous_floor):
     from multidetect.sim_teacher import x1_mc_stress as stress
@@ -1073,6 +1076,8 @@ def test_phase_caps_scoped_cpu_replay(scene, inputs, latitude, expected_b, expec
     request, proof, _ = render(scene, frame)
     capture = proof.capture
     rec = request['recovery']
+    if expected_b is None:
+        expected_b = stress_ticket(provider.fault_pct, 0)['recovery']['b']
     # Replay authorizations explicitly, without changing any producer flags or the oracle.
     authorized = {**request, 'recovery': {**rec, 'f': 38}}
     selected = select_v2(authorized).key
@@ -1099,6 +1104,16 @@ def test_phase_caps_scoped_cpu_replay(scene, inputs, latitude, expected_b, expec
         assert capture.path.mc_descent.provenance == stress.PROVENANCE
         assert rec['n'] == [0, 0, 25.4, 0, 73, 143]
         print('PHASE_AUTO_LAND', rec['n'])
+        if provider.fault_pct in (10, 20):
+            # Even with independent emergency proof, the scoped wire caps
+            # require more energy than either fault floor proves available.
+            emergency = {**rec, 'u': [1, 90, 100, 96, 10]}
+            landing = (Action.LAND_NOW, 0)
+            replay = select_v2({**request, 'recovery': emergency})
+            assert replay.key is None and Code.ENERGY_UNKNOWN in {
+                reason.code for reason in replay.diagnoses[landing].reasons
+            }
+            assert 'u' not in rec
     if previous_floor is not None:
         def outcome(pct):
             b = stress_ticket(pct, 0)['recovery']['b']
